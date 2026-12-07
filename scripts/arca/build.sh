@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Build the OS image in the builder (as root, from the top of a checkout).
 #
-#   build.sh [--local-kernel <dir>] [--iso] [--no-latest]
+#   build.sh [--ca <test|prod>] [--local-kernel <dir>] [--iso] [--no-latest]
+#
+# ARCA_CA_MODE defaults to test. Production requires a verified ARCA_PROD_CA_DIR.
 #
 # It removes mkosi.output/arca* first, because upstream's build target cleans
 # only base*, debug* and incus*, so a stale arca sysext would otherwise ship.
@@ -10,8 +12,8 @@
 # (debs/ and BUILDINFO, as kernel/build-kernel.sh writes it): its debs are
 # copied into mkosi.packages/, mkosi's local repository, for the build only,
 # and removed again on exit. It then runs `make build` (or `make build-iso`);
-# upstream's inject-system-certs target makes test certificates when there is
-# no mkosi.crt. The outputs (the image .raw, the .efi, the usr images, every
+# the selected CA is injected before make can generate certificates.
+# The outputs (the image .raw, the .efi, the usr images, every
 # sysext .raw, the manifests and the .iso if built) are copied to
 # /srv/artifacts/os/<version>/, with this tree's test/metadata.tar.xz for
 # vm-test.sh, the kernel's BUILDINFO as kernel.BUILDINFO with --local-kernel,
@@ -36,8 +38,9 @@ USR_MAX_MIB=900
 target=build
 kdir=''
 set_latest=1
+ca_mode=${ARCA_CA_MODE:-test}
 
-usage() { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,/^set -euo/ { /^set -euo/d; s/^# \{0,1\}//; p; }' "$0" >&2; exit 2; }
 log() { printf 'build: %s\n' "$*" >&2; }
 die() { printf 'build: %s\n' "$*" >&2; exit 1; }
 
@@ -45,6 +48,10 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 	--iso) target=build-iso; shift ;;
 	--no-latest) set_latest=0; shift ;;
+	--ca)
+		[ $# -ge 2 ] || usage
+		ca_mode=$2
+		shift 2 ;;
 	--local-kernel)
 		[ $# -ge 2 ] || usage
 		kdir=$(readlink -f -- "$2") || die "no kernel directory $2"
@@ -54,6 +61,11 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
+case "$ca_mode" in
+test | prod) ;;
+*) die "invalid CA mode '$ca_mode' (expected test or prod)" ;;
+esac
+
 [ "$(id -u)" -eq 0 ] || die "run as root (inside the builder)"
 cd "$(dirname "$0")/../.."
 if [ ! -f mkosi.conf ] || [ ! -f Makefile ]; then die "not at the top of an Arca OS checkout"; fi
@@ -61,13 +73,9 @@ command -v mkosi >/dev/null || die "mkosi is not on PATH"
 osname=$(sed -n 's/^ImageId=//p' mkosi.conf)
 [ -n "$osname" ] || die "no ImageId in mkosi.conf"
 
-# Embed the persistent test CA. This copies the one, stable CA into the
-# checkout before `make`, so upstream's generate-test-certs never regenerates
-# one, and every build embeds the same update CA and Secure Boot signing key
-# that nodes already installed from an earlier build trust. It refuses the
-# build when the CA set is missing rather than silently making a throwaway one.
-log "injecting the persistent test CA"
-scripts/arca/inject-test-ca.sh
+# Inject the selected CA before make can generate throwaway certificates.
+log "injecting the persistent $ca_mode CA"
+"scripts/arca/inject-$ca_mode-ca.sh"
 
 shopt -s nullglob
 kdebs=()

@@ -5,7 +5,7 @@
 #
 # It takes no arguments. It reads the arca tag from scripts/arca/arca.version
 # and the commit that tag must point to from scripts/arca/arca.commit. It
-# clones https://github.com/weunfold/arca.git at that tag into app-build/arca
+# clones https://github.com/automagik-si/arca.git at that tag into app-build/arca
 # (a path upstream's .gitignore already covers), refuses to build when the
 # tag points anywhere else (a moved tag), and builds it with
 # `cargo build --release --locked --target x86_64-unknown-linux-musl -p arca`,
@@ -18,7 +18,7 @@
 # CARGO_TARGET_DIR, when set, moves cargo's build directory out of the clone.
 set -euo pipefail
 
-REPO=https://github.com/weunfold/arca.git
+REPO=https://github.com/automagik-si/arca.git
 TARGET=x86_64-unknown-linux-musl
 SRC=app-build/arca
 DEST=mkosi.images/arca/mkosi.extra
@@ -53,7 +53,7 @@ printf '%s' "$pin" | grep -Eqx '[0-9a-f]{40}' \
 # --- Source ----------------------------------------------------------------
 if [ -d "$SRC/.git" ]; then
 	log "updating $SRC to $tag"
-	git -C "$SRC" fetch -q --depth 1 origin "refs/tags/$tag:refs/tags/$tag"
+	git -C "$SRC" fetch -q --depth 1 "$REPO" "refs/tags/$tag:refs/tags/$tag"
 	git -C "$SRC" checkout -q -f --detach "refs/tags/$tag"
 	git -C "$SRC" clean -q -ffdx -e /target/
 else
