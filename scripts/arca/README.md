@@ -77,6 +77,10 @@ signing certificate against the fingerprints pinned in the CA set's `FINGERPRINT
 is missing or a fingerprint does not match, rather than falling back to a throwaway CA. `inject-test-ca.sh --check`
 verifies the CA set without touching a checkout.
 
+For production Secure Boot, use `inject-prod-ca.sh --check --expect-fingerprints <file>`
+to verify the offline bundle, then build with `build.sh --ca prod --prod-fingerprints <file>`.
+See the [production Secure Boot guide](../../doc/reference/arca-secure-boot.md) for provisioning and signing.
+
 ## Building and booting
 
 ```sh

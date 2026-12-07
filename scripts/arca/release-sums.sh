@@ -3,6 +3,7 @@
 #
 #   release-sums.sh write <dir>
 #   release-sums.sh check <dir> <file>[=<name>]...
+#   release-sums.sh check-test-ca <dir> <update-ca.crt>
 #
 # write records the SHA-256 of every file in <dir> in <dir>/SHA256SUMS, by name, sorted, and
 # makes the folder and its files read-only (mode 555 and 444). Root ignores those modes, so the
@@ -12,7 +13,8 @@
 # or when <dir> has no SHA256SUMS. It exits 2 on bad usage.
 set -euo pipefail
 
-usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+die() { printf '%s\n' "$*" >&2; exit 1; }
 
 case "${1:-}" in
 write)
@@ -50,6 +52,25 @@ check)
 		fi
 	done
 	exit "$bad"
+	;;
+check-test-ca)
+	[ $# -eq 3 ] || usage
+	dir=$2
+	info=$dir/ca.info
+	if [ ! -e "$info" ] && [ ! -L "$info" ]; then
+		if [ -f "$dir/SHA256SUMS" ] && grep -Eq '^.{64} [ *]ca\.info$' "$dir/SHA256SUMS"; then
+			die "build is missing the ca.info listed in SHA256SUMS"
+		fi
+		exit 0
+	fi
+	[ -f "$info" ] && [ ! -L "$info" ] || die "ca.info must be a regular file"
+	"$0" check "$dir" "$info" >&2
+	mapfile -t metadata < "$info"
+	[ "${#metadata[@]}" -eq 2 ] || die "invalid ca.info"
+	[ "${metadata[0]}" = ca_mode=test ] || die "ca.info does not identify a test CA build; production requires dedicated signing"
+	[[ ${metadata[1]} =~ ^update_ca_sha256=[0-9a-f]{64}$ ]] || die "invalid update CA SHA-256 in ca.info"
+	want=$(sha256sum < "$3")
+	[ "${metadata[1]}" = "update_ca_sha256=${want%% *}" ] || die "ca.info Update CA does not match the signing CA"
 	;;
 *) usage ;;
 esac

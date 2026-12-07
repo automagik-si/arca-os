@@ -9,6 +9,7 @@ org='Arca OS'
 ms_2011=$here/../test/dbx/MicCorUEFCA2011_2011-06-27.crt
 ms_2023=''
 dbx=''
+allow_empty_dbx=false
 extra_db=()
 force=false
 owner=433f8160-9ab6-4407-8e38-12d70e1d54e5
@@ -17,11 +18,12 @@ usage() {
 	cat <<'EOF'
 Usage: provision-prod-ca.sh [--ca-dir DIR] [--org NAME] [--force]
                             [--ms-uefi-2011-cert PEM] [--ms-uefi-2023-cert PEM]
-                            [--extra-db-cert PEM]... [--dbx-esl FILE]
+                            [--extra-db-cert PEM]... (--dbx-esl FILE | --allow-empty-dbx)
 
 Generate an offline production CA. The default directory is ARCA_PROD_CA_DIR
-or /srv/arca-prod-ca. --force atomically replaces an existing CA and changes
-the trust anchors. Use it only when no enrolled system depends on that CA.
+or /srv/arca-prod-ca. --force atomically replaces an existing CA, preserving
+the old bundle in a private backup. Use it only when no enrolled system
+depends on that CA. --allow-empty-dbx can clear firmware revocations.
 EOF
 }
 die() { printf 'provision-prod-ca: %s\n' "$*" >&2; exit 1; }
@@ -29,6 +31,7 @@ die() { printf 'provision-prod-ca: %s\n' "$*" >&2; exit 1; }
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--force) force=true; shift; continue ;;
+	--allow-empty-dbx) allow_empty_dbx=true; shift; continue ;;
 	-h | --help) usage; exit 0 ;;
 	--ca-dir | --org | --ms-uefi-2011-cert | --ms-uefi-2023-cert | --extra-db-cert | --dbx-esl)
 		[ "$#" -ge 2 ] && [ -n "$2" ] && [[ $2 != --* ]] || die "$1 requires a value"
@@ -45,6 +48,15 @@ while [ "$#" -gt 0 ]; do
 	esac
 	shift 2
 done
+
+if [ -n "$dbx" ]; then
+	! $allow_empty_dbx || die "choose one of --dbx-esl or --allow-empty-dbx"
+	dbx_arg=(--dbx "$dbx")
+else
+	$allow_empty_dbx || die "--dbx-esl is required (or explicitly pass --allow-empty-dbx)"
+	printf 'provision-prod-ca: WARNING: enrolling an empty DBX can clear firmware revocations\n' >&2
+	dbx_arg=(--allow-empty-dbx)
+fi
 
 for tool in openssl python3 cert-to-efi-sig-list sign-efi-sig-list; do
 	command -v "$tool" >/dev/null || die "$tool is not on PATH (EFI tools are provided by efitools)"
@@ -65,8 +77,9 @@ if [ -e "$ca_dir" ] || [ -L "$ca_dir" ]; then
 		|| die "refusing to replace a directory without a production CA bundle"
 fi
 
-stage=$(mktemp -d -- "$parent/.$name.XXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
+scratch=$(mktemp -d -- "$parent/.$name.XXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+stage=$scratch/bundle
 files=$stage/files
 keys=$stage/certs
 updates=$keys/efi/updates
@@ -159,8 +172,6 @@ for index in "${!extra_db[@]}"; do
 	add_to_esl "$cert" "$stage/DB.esl"
 done
 
-dbx_arg=()
-if [ -n "$dbx" ]; then dbx_arg=(--dbx "$dbx"); fi
 python3 "$here/prod-ca.py" prepare "$stage" "${dbx_arg[@]}"
 sign_var PK PK-R1 "$stage/PK.esl" "$files/PK.auth"
 sign_var KEK PK-R1 "$stage/KEK.esl" "$files/KEK.auth"
@@ -180,7 +191,12 @@ chmod -R go-rwx "$stage"
 
 if [ -d "$ca_dir" ]; then
 	$force && [ ! -L "$ca_dir" ] && [ -f "$ca_dir/FINGERPRINTS" ] || die "$ca_dir appeared during provisioning"
-	mv -T --exchange --no-copy -- "$stage" "$ca_dir"
+	backup=$parent/.$name.replaced-$(date -u +%Y%m%dT%H%M%SZ)-$$
+	chmod 0700 "$ca_dir"
+	chmod -R go-rwx "$ca_dir"
+	mv -T --update=none-fail --no-copy -- "$stage" "$backup"
+	mv -T --exchange --no-copy -- "$backup" "$ca_dir"
+	printf 'provision-prod-ca: preserved replaced CA at %s\n' "$backup" >&2
 else
 	mv -T --update=none-fail --no-copy -- "$stage" "$ca_dir"
 fi

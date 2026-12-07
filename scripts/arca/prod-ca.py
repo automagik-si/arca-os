@@ -12,9 +12,7 @@ from tempfile import TemporaryDirectory
 from uuid import UUID
 
 MS_2011_SHA256 = "48E99B991F57FC52F76149599BFF0A58C47154229B9F8D603AC40D3500248507"
-MS_2023_CN = "Microsoft Corporation UEFI CA 2023"
-MS_2023_RELEASED_CN = "Microsoft UEFI CA 2023"
-MS_2023_RELEASED_SHA256 = "F6124E34125BEE3FE6D79A574EAA7B91C0E7BD9D929C1A321178EFD611DAD901"
+MS_2023_SHA256 = "F6124E34125BEE3FE6D79A574EAA7B91C0E7BD9D929C1A321178EFD611DAD901"
 CAS = ("root-E1", "secureboot-E1", "update-E1", "hotfix-E1", "support-E1")
 PK = "secureboot-PK-R1"
 KEKS = ("secureboot-KEK-R1", "secureboot-KEK-R2")
@@ -58,15 +56,8 @@ def certificate_inventory(files):
     certs = {name: certificate_der(files / f"{name}.crt") for name in arca_and_vendor_names}
     if sha256(certs["ms-uefi-2011"]) != MS_2011_SHA256:
         raise ValueError("Microsoft UEFI CA 2011 fingerprint mismatch")
-    if "ms-uefi-2023" in certs:
-        subject = openssl("x509", "-in", files / "ms-uefi-2023.crt", "-noout",
-                          "-subject", "-nameopt", "sep_multiline,sname,utf8,esc_ctrl")
-        names = [name.decode().strip() for name in re.findall(rb"^\s*CN\s*=([^\r\n]*)", subject, flags=re.MULTILINE)]
-        if names == [MS_2023_RELEASED_CN]:
-            if sha256(certs["ms-uefi-2023"]) != MS_2023_RELEASED_SHA256:
-                raise ValueError("Microsoft UEFI CA 2023 fingerprint mismatch")
-        elif names != [MS_2023_CN]:
-            raise ValueError(f"expected certificate CN={MS_2023_CN} or the published {MS_2023_RELEASED_CN}")
+    if "ms-uefi-2023" in certs and sha256(certs["ms-uefi-2023"]) != MS_2023_SHA256:
+        raise ValueError("Microsoft UEFI CA 2023 fingerprint mismatch")
     return certs, db_names
 
 
@@ -123,11 +114,16 @@ def der_encode(tag, data):
     return bytes((tag, 0x80 | len(encoded))) + encoded + data
 
 
-def verify_dbx(esl, certs, names):
+def verify_dbx(esl, bundle, certs, db_names):
+    if not esl:
+        return
     for _ in signature_entries(esl):
         pass
-    for name in names:
-        der = certs[name]
+    protected_certs = {name: certs[name] for name in (*db_names, "root-E1", "secureboot-E1")}
+    rotation = bundle / "certs/efi/updates/secureboot-DB-3-R1.crt"
+    if rotation.exists():
+        protected_certs[rotation.stem] = certificate_der(rotation)
+    for name, der in protected_certs.items():
         tbs_start, _ = der_value(der, 0)
         _, tbs_end = der_value(der, tbs_start)
         tbs = der[tbs_start:tbs_end]
@@ -174,10 +170,12 @@ def verify_auth(files, variable, signer, work):
     return esl
 
 
-def check_bundle(bundle, certs, db_names, fingerprints, skis):
+def dbx_metadata(esl):
+    return b"" if esl else b"dbx_mode=empty_opt_in\n"
+
+
+def check_bundle(bundle, certs, db_names, fingerprints, skis, expected_pin):
     files = bundle / "files"
-    if fingerprints != (bundle / "FINGERPRINTS").read_bytes():
-        raise ValueError("FINGERPRINTS does not match the production certificate inventory")
     if skis != (files / "production-cert-subject-key-ids.txt").read_bytes():
         raise ValueError("production subject key IDs do not match the certificate inventory")
 
@@ -209,10 +207,18 @@ def check_bundle(bundle, certs, db_names, fingerprints, skis):
             esl = verify_auth(files, variable, signer, work)
             verify_allowlist(esl, certs, names, variable)
         esl = verify_auth(files, "dbx", kek, work)
-        verify_dbx(esl, certs, db_names)
+        verify_dbx(esl, bundle, certs, db_names)
+    stored = (bundle / "FINGERPRINTS").read_bytes()
+    if not esl and b"dbx_mode=empty_opt_in" not in stored.splitlines():
+        raise ValueError("empty DBX requires an explicit opt-in in FINGERPRINTS")
+    fingerprints += dbx_metadata(esl)
+    if fingerprints != stored:
+        raise ValueError("FINGERPRINTS does not match the production certificate inventory and DBX mode")
+    if expected_pin is not None and fingerprints != expected_pin.read_bytes():
+        raise ValueError("trusted FINGERPRINTS does not match the production CA and DBX mode")
 
 
-def prepare_bundle(bundle, certs, db_names, fingerprints, skis, source):
+def prepare_bundle(bundle, certs, db_names, fingerprints, skis, source, allow_empty_dbx):
     files = bundle / "files"
     db = bundle / "DB.esl"
     verify_allowlist(db.read_bytes(), certs, db_names, "db")
@@ -223,9 +229,11 @@ def prepare_bundle(bundle, certs, db_names, fingerprints, skis, source):
             _, _, revocations = split_auth(revocations)
         if not revocations:
             raise ValueError("the supplied DBX contains no EFI signature lists")
-    verify_dbx(revocations, certs, db_names)
+    elif not allow_empty_dbx:
+        raise ValueError("DBX is required unless empty DBX was explicitly allowed")
+    verify_dbx(revocations, bundle, certs, db_names)
     (bundle / "DBX.esl").write_bytes(revocations)
-    (bundle / "FINGERPRINTS").write_bytes(fingerprints)
+    (bundle / "FINGERPRINTS").write_bytes(fingerprints + dbx_metadata(revocations))
     (files / "production-cert-subject-key-ids.txt").write_bytes(skis)
 
 
@@ -233,16 +241,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "check"))
     parser.add_argument("bundle", type=Path)
-    parser.add_argument("--dbx", type=Path)
+    dbx = parser.add_mutually_exclusive_group()
+    dbx.add_argument("--dbx", type=Path)
+    dbx.add_argument("--allow-empty-dbx", action="store_true")
+    parser.add_argument("--expect-fingerprints", type=Path)
     args = parser.parse_args()
     files = args.bundle / "files"
     try:
         certs, db_names = certificate_inventory(files)
         fingerprints, skis = inventory_metadata(files, certs, db_names)
         if args.action == "prepare":
-            prepare_bundle(args.bundle, certs, db_names, fingerprints, skis, args.dbx)
+            prepare_bundle(args.bundle, certs, db_names, fingerprints, skis, args.dbx, args.allow_empty_dbx)
         else:
-            check_bundle(args.bundle, certs, db_names, fingerprints, skis)
+            check_bundle(args.bundle, certs, db_names, fingerprints, skis, args.expect_fingerprints)
     except subprocess.CalledProcessError as error:
         print(f"production CA: {error.cmd[1]} failed: {error.stderr.decode().strip()}", file=sys.stderr)
         return 1
