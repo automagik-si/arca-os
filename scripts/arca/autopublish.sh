@@ -142,6 +142,12 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
+prod_ca_args='(^|[[:space:]])(--ca[[:space:]]+prod|--ca=prod|ARCA_CA_MODE=prod)($|[[:space:]])'
+if [ "${ARCA_CA_MODE:-}" = prod ] || [[ $build_args =~ $prod_ca_args ]]; then
+	die "automated publishing signs with the test Update CA; production requires offline or dedicated signing"
+fi
+read -r -a build_options <<<"$build_args"
+
 case "$project" in arcaos-*) ;; *) refuse "project '$project' does not start with arcaos-" ;; esac
 case "$builder_tree" in /srv/artifacts/*) ;; *) refuse "builder tree '$builder_tree' is not under /srv/artifacts/" ;; esac
 printf '%s' "$branch" | grep -Eqx '[A-Za-z0-9._/-]+' || refuse "bad branch '$branch'"
@@ -500,7 +506,7 @@ elif [ "$plan" = publish ]; then
 	fi
 	log "building ${target:0:12} in $builder (builder ${bfree} GiB free, pool $pool ${pfree} GiB free)"
 	# shellcheck disable=SC2086  # BUILD_ARGS is a word list
-	in_builder "$checkout" -- scripts/arca/build.sh --no-latest $build_args || abandon "the build failed"
+	in_builder "$checkout" -- scripts/arca/build.sh --no-latest "${build_options[@]}" || abandon "the build failed"
 	version=$(sed -n 's/^version: \([0-9]\{12\}\)$/\1/p' "$run_log" | tail -1)
 	[ -n "$version" ] || abandon "the build printed no version"
 	# Marked at once, so retention can remove it even if this run stops here.

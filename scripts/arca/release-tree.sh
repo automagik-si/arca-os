@@ -68,6 +68,24 @@ for c in jq openssl; do command -v "$c" >/dev/null || die "missing tool: $c"; do
 sig_key=$CA_DIR/certs/update-E1.key
 sig_cert=$CA_DIR/certs/update-E1.crt
 sig_chain=$CA_DIR/files/update-E1.crt
+guard_build_ca() {
+	scripts/arca/release-sums.sh check-test-ca "$OS_ARTIFACTS/$1" "$sig_chain" \
+		|| die "refusing to sign release $1 with the test Update CA"
+}
+if [ "$cmd" = prune ]; then
+	IFS=, read -r -a vs <<<"$remove"
+	for v in "${vs[@]}"; do guard_build_ca "$v"; done
+else
+	guard_build_ca "$version"
+fi
+if [ "$cmd" != notes ]; then
+	index_versions=$(jq -r '.updates[].version' "$tree/index.json")
+	while IFS= read -r v; do
+		[ -n "$v" ] || continue
+		is_version "$v" || die "invalid version in $tree/index.json"
+		guard_build_ca "$v"
+	done <<<"$index_versions"
+fi
 for f in "$sig_key" "$sig_cert" "$sig_chain"; do
 	[ -f "$f" ] || die "persistent CA file missing: $f"
 done
@@ -145,7 +163,6 @@ fail)
 	echo "failed: $version (channels: $(channels_of "$version" | sed 's/^$/none/'))"
 	;;
 prune)
-	IFS=, read -r -a vs <<<"$remove"
 	newest=$(jq -r '[.updates[] | .channels // [] | .[]] | unique | .[]' "$tree/index.json" | while read -r c; do
 		jq -r --arg c "$c" '[.updates[] | select((.channels // []) | index($c) != null)][0].version' "$tree/index.json"
 	done)

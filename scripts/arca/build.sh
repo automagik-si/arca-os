@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Build the OS image in the builder (as root, from the top of a checkout).
 #
-#   build.sh [--local-kernel <dir>] [--iso] [--no-latest]
+#   build.sh [--ca <test|prod>] [--prod-fingerprints <file>]
+#            [--local-kernel <dir>] [--iso] [--no-latest]
+#
+# ARCA_CA_MODE defaults to test. Production requires a trusted pin file via
+# --prod-fingerprints or ARCA_PROD_CA_FINGERPRINTS.
 #
 # It removes mkosi.output/arca* first, because upstream's build target cleans
 # only base*, debug* and incus*, so a stale arca sysext would otherwise ship.
@@ -10,8 +14,8 @@
 # (debs/ and BUILDINFO, as kernel/build-kernel.sh writes it): its debs are
 # copied into mkosi.packages/, mkosi's local repository, for the build only,
 # and removed again on exit. It then runs `make build` (or `make build-iso`);
-# upstream's inject-system-certs target makes test certificates when there is
-# no mkosi.crt. The outputs (the image .raw, the .efi, the usr images, every
+# the selected CA is injected before make can generate certificates.
+# The outputs (the image .raw, the .efi, the usr images, every
 # sysext .raw, the manifests and the .iso if built) are copied to
 # /srv/artifacts/os/<version>/, with this tree's test/metadata.tar.xz for
 # vm-test.sh, the kernel's BUILDINFO as kernel.BUILDINFO with --local-kernel,
@@ -36,8 +40,10 @@ USR_MAX_MIB=900
 target=build
 kdir=''
 set_latest=1
+ca_mode=${ARCA_CA_MODE:-test}
+prod_fingerprints=${ARCA_PROD_CA_FINGERPRINTS:-}
 
-usage() { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,/^set -euo/ { /^set -euo/d; s/^# \{0,1\}//; p; }' "$0" >&2; exit 2; }
 log() { printf 'build: %s\n' "$*" >&2; }
 die() { printf 'build: %s\n' "$*" >&2; exit 1; }
 
@@ -45,6 +51,14 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 	--iso) target=build-iso; shift ;;
 	--no-latest) set_latest=0; shift ;;
+	--ca)
+		[ $# -ge 2 ] || usage
+		ca_mode=$2
+		shift 2 ;;
+	--prod-fingerprints)
+		[ "$#" -ge 2 ] && [ -n "$2" ] && [[ $2 != --* ]] || die "$1 requires a file"
+		prod_fingerprints=$2
+		shift 2 ;;
 	--local-kernel)
 		[ $# -ge 2 ] || usage
 		kdir=$(readlink -f -- "$2") || die "no kernel directory $2"
@@ -54,20 +68,21 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
+case "$ca_mode" in
+test) ;;
+prod)
+	[ -n "$prod_fingerprints" ] || die "production builds require a trusted pin file (--prod-fingerprints or ARCA_PROD_CA_FINGERPRINTS)"
+	[[ $prod_fingerprints = /* ]] || prod_fingerprints=$PWD/$prod_fingerprints
+	;;
+*) die "invalid CA mode '$ca_mode' (expected test or prod)" ;;
+esac
+
 [ "$(id -u)" -eq 0 ] || die "run as root (inside the builder)"
 cd "$(dirname "$0")/../.."
 if [ ! -f mkosi.conf ] || [ ! -f Makefile ]; then die "not at the top of an Arca OS checkout"; fi
 command -v mkosi >/dev/null || die "mkosi is not on PATH"
 osname=$(sed -n 's/^ImageId=//p' mkosi.conf)
 [ -n "$osname" ] || die "no ImageId in mkosi.conf"
-
-# Embed the persistent test CA. This copies the one, stable CA into the
-# checkout before `make`, so upstream's generate-test-certs never regenerates
-# one, and every build embeds the same update CA and Secure Boot signing key
-# that nodes already installed from an earlier build trust. It refuses the
-# build when the CA set is missing rather than silently making a throwaway one.
-log "injecting the persistent test CA"
-scripts/arca/inject-test-ca.sh
 
 shopt -s nullglob
 kdebs=()
@@ -80,13 +95,27 @@ if [ -n "$kdir" ]; then
 	done
 fi
 # shellcheck disable=SC2317,SC2329  # called from the EXIT trap
-remove_kernel_debs() {
+cleanup() {
 	local d
+	if [ "$ca_mode" = prod ]; then
+		rm -rf -- certs
+		rm -f -- mkosi.key mkosi.crt mkosi.images/base/mkosi.extra/boot/EFI/mkosi.der
+	fi
 	for d in "${kdebs[@]}"; do
 		rm -f -- "mkosi.packages/$(basename "$d")"
 	done
 }
-trap remove_kernel_debs EXIT
+trap cleanup EXIT
+
+# Inject the selected CA before make can generate throwaway certificates.
+log "injecting the persistent $ca_mode CA"
+if [ "$ca_mode" = prod ]; then
+	scripts/arca/inject-prod-ca.sh --expect-fingerprints "$prod_fingerprints"
+else
+	scripts/arca/inject-test-ca.sh
+fi
+update_ca_sha256=$(sha256sum < incus-osd/certs/files/update-E1.crt)
+update_ca_sha256=${update_ca_sha256%% *}
 
 start=$(date +%s)
 log "removing stale arca outputs"
@@ -161,6 +190,7 @@ install -d -m 0755 "$dest.tmp"
 cp --sparse=always -- "${files[@]}" "$dest.tmp/"
 cp -- "$fwlist" "$dest.tmp/wifi-firmware.txt"
 cp -- "$gpulist" "$dest.tmp/gpu-firmware.txt"
+printf 'ca_mode=%s\nupdate_ca_sha256=%s\n' "$ca_mode" "$update_ca_sha256" > "$dest.tmp/ca.info"
 if [ -n "$kdir" ]; then
 	cp -- "$kdir/BUILDINFO" "$dest.tmp/kernel.BUILDINFO"
 fi

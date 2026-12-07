@@ -76,6 +76,7 @@ src=$OS_ARTIFACTS/$version
 sig_key=$CA_DIR/certs/update-E1.key
 sig_cert=$CA_DIR/certs/update-E1.crt
 sig_chain=$CA_DIR/files/update-E1.crt
+scripts/arca/release-sums.sh check-test-ca "$src" "$sig_chain" || die "refusing to sign build $version with the test Update CA"
 for f in "$sig_key" "$sig_cert" "$sig_chain"; do
 	[ -f "$f" ] || die "persistent CA file missing: $f"
 done
