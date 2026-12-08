@@ -98,5 +98,5 @@ in `mkosi.sandbox/etc/apt/sources.list.d/linbit-drbd9.sources`.
 It also includes `thin-provisioning-tools` and `iperf3`. The image presets disable
 `drbd.service` and `iperf3.service` at boot. Arca Storage manages DRBD
 resources explicitly, and operators can invoke `iperf3` for diagnostics.
-The embedded `arca` binary is built from the tagged and commit-pinned
-`v0.96.0` release.
+The image build reads the embedded Arca release tag from `scripts/arca/arca.version`
+and verifies it against the commit in `scripts/arca/arca.commit`.
