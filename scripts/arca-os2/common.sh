@@ -6,7 +6,7 @@ die() { printf 'arca-os2: %s\n' "$*" >&2; exit 1; }
 require_vm_budget() {
     local memory disk
     memory=$(awk '/^MemAvailable:/ {print int($2/1048576)}' /proc/meminfo)
-    disk=$(df -BG --output=avail / | awk 'NR==2 {sub(/G$/, ""); print}')
+    disk=$(df -BG --output=avail / | awk 'NR==2 {sub(/G$/, "", $1); print $1}')
     [[ $memory =~ ^[0-9]+$ && $disk =~ ^[0-9]+$ && $memory -ge 20 && $disk -ge 60 ]] ||
         die "VM requires 20 GiB memory and 60 GiB root disk free (have ${memory:-unknown} GiB and ${disk:-unknown} GiB)"
 }
