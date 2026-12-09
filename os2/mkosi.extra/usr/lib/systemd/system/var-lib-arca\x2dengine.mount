@@ -1,0 +1,11 @@
+[Unit]
+Description=Encrypted Arca engine storage
+
+[Mount]
+What=/dev/mapper/arca-engine
+Where=/var/lib/arca-engine
+Type=xfs
+Options=exec,dev,nosuid
+
+[Install]
+RequiredBy=local-fs.target

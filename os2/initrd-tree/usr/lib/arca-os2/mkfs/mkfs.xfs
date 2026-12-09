@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+
+# systemd 257 adds a standalone reflink=1 that mkfs.xfs rejects alongside our explicit pin.
+args=()
+while (( $# > 0 )); do
+    if [[ $1 == -m && ${2:-} == reflink=1 ]]; then
+        shift 2
+    else
+        args+=("$1")
+        shift
+    fi
+done
+exec /usr/sbin/mkfs.xfs "${args[@]}"

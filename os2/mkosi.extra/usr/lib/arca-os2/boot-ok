@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+
+die() { printf 'arca-boot-ok: %s\n' "$*" >&2; exit 1; }
+engine=/var/lib/arca-engine
+options=$(findmnt -n -M "$engine" -t xfs -o OPTIONS) || die 'engine is not mounted as XFS'
+case ",$options," in *,noexec,* | *,nodev,*) die 'engine requires exec,dev' ;; esac
+case ",$options," in *,nosuid,*) ;; *) die 'engine requires nosuid' ;; esac
+geometry=$(xfs_info "$engine") || die 'cannot read XFS geometry'
+printf '%s\n' "$geometry" | grep -Eq '(^|[[:space:]])reflink=1([[:space:],]|$)' || die 'engine requires XFS reflink=1'
+
+if grep -Eq '^(flags|Features)[[:space:]]*:.*[[:space:]](vmx|svm)([[:space:]]|$)' /proc/cpuinfo; then
+    if grep -Eq '^flags[[:space:]]*:.*[[:space:]]vmx([[:space:]]|$)' /proc/cpuinfo; then
+        modprobe kvm_intel
+    else
+        modprobe kvm_amd
+    fi
+    [ -c /dev/kvm ] && runuser -u arca -- test -r /dev/kvm && runuser -u arca -- test -w /dev/kvm ||
+        die 'KVM is advertised but /dev/kvm is unavailable to arca'
+fi
+
+# The helper's read-only list verb checks its root-owned settings and jail store.
+answer=$(runuser -u arca -- sudo -n /usr/local/sbin/arca-fc-helper list os2-health) ||
+    die 'Firecracker helper self-test failed'
+[ "$answer" = '[]' ] || die 'unexpected Firecracker helper self-test response'
+
+for _ in $(seq 1 30); do
+    status=$(curl --silent --max-time 1 --unix-socket /run/arca/arca.sock --output /dev/null \
+        --write-out '%{http_code}' http://localhost/ || :)
+    case "$status" in
+        [234][0-9][0-9]) exit 0 ;;
+    esac
+    sleep 1
+done
+die 'Arca socket did not answer'

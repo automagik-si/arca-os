@@ -1,0 +1,16 @@
+[Unit]
+Description=Arca enrollment console
+After=arca.service
+Wants=arca.service
+ConditionPathExists=/dev/tty1
+
+[Service]
+ExecStart=/usr/lib/arca-os2/enrollment-console
+Restart=on-failure
+RestartSec=5s
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/tty1
+
+[Install]
+WantedBy=multi-user.target

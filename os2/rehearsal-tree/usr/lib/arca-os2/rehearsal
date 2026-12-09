@@ -1,0 +1,67 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+umask 077
+
+say() { printf 'ARCA_OS2_TEST %s\n' "$*" >/dev/ttyS0; }
+trap 'say "FAIL"; systemctl --no-block poweroff' EXIT
+. /usr/lib/os-release
+
+fixture=/run/arca-os2-fixture
+state=/var/lib/arca-os2
+mkdir -p "$fixture"
+dev=/dev/disk/by-id/virtio-arca-os2-fixtures
+udevadm wait --timeout=45 "$dev"
+mount -o ro,noload,nodev,nosuid,noexec "$dev" "$fixture"
+a=$(cat "$fixture/A")
+b=$(cat "$fixture/B")
+c=$(cat "$fixture/C")
+for volume in root arca-state arca-engine; do
+    backing=$(cryptsetup status "$volume" | awk '/device:/ {print $2}')
+    [ -b "$backing" ]
+    cryptsetup luksDump --dump-json-metadata "$backing" |
+        grep -Eq '"type"[[:space:]]*:[[:space:]]*"systemd-tpm2"'
+done
+say "TPM_UNLOCK $IMAGE_VERSION"
+
+update() {
+    from=$fixture/$1
+    (
+        cd "$from"
+        sha256sum -c --quiet SHA256SUMS
+    )
+    for file in "$from"/ArcaOS_*.efi "$from"/ArcaOS_*.raw; do
+        cp --sparse=always "$file" "$state/update/"
+    done
+    /usr/lib/arca-os2/apply-update "$1"
+    [ -s "/boot/EFI/Linux/ArcaOS_$1+3-0.efi" ]
+    # Subsequent USR partitions have their own UUIDs referenced by the new UKI.
+    for file in "$state"/update/ArcaOS_*; do rm -f -- "$file"; done
+    sync
+    trap - EXIT
+    systemctl --no-block reboot
+}
+
+case "$IMAGE_VERSION" in
+    "$a")
+        [ ! -e "$state/good-b" ]
+        /usr/lib/arca-os2/rehearsal-microvm
+        say "JAILER_BOOT $a"
+        say "UPDATE $a $b"
+        update "$b" ;;
+    "$b")
+        [ -s "/boot/EFI/Linux/ArcaOS_$b.efi" ]
+        if [ ! -e "$state/good-b" ]; then
+            touch "$state/good-b"
+            say "BLESS $b"
+            say "UPDATE $b $c"
+            update "$c"
+        else
+            [ -s "/boot/EFI/Linux/ArcaOS_$c+0-3.efi" ]
+            say "ROLLBACK $c $b"
+            say 'PASS'
+            trap - EXIT
+            systemctl --no-block poweroff
+        fi ;;
+    *) exit 1 ;;
+esac

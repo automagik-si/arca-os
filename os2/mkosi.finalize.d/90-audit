@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+export LC_ALL=C
+
+root=$BUILDROOT
+die() { printf 'Arca OS 2 image audit: %s\n' "$*" >&2; exit 1; }
+
+# Verify the final /usr tree after mkosi cleans the bootstrap package tools.
+for directory in bin sbin libexec; do
+    [[ -d $root/usr/$directory ]] || continue
+    candidate=$(find -H "$root/usr/$directory" \( \
+        -name 'apt*' -o -name 'dpkg*' -o -name gcc -o -name 'gcc-*' -o -name '*-gcc*' -o \
+        -name cc -o -name 'c++' -o -name 'clang*' -o -name 'python*' -o -name 'incus*' -o \
+        -name 'lxc*' -o -name 'qemu*' -o -name 'docker*' -o -name 'containerd*' -o \
+        -name 'kube*' -o -name dropbear -o -name 'sshd*' \) -print -quit)
+    [[ -z $candidate ]] || die "forbidden executable: ${candidate#"$root"}"
+done
+for file in apt dpkg python3; do
+    [[ ! -e $root/usr/lib/$file ]] || die "forbidden directory /usr/lib/$file"
+done
+[[ -f $root/usr/lib/credstore/passwd.hashed-password.root ]] || die 'missing first-boot root password credential'
+
+tools=(systemd-cryptenroll systemd-cryptsetup systemd-boot.efi systemd-udevd systemd-networkd systemd-resolved
+       systemd-timesyncd systemd-repart systemd-sysupdate systemd-cryptsetup systemd-sysext systemd-bless-boot
+       nft ip wg mkfs.xfs xfs_info mkfs.ext4 mkfs.vfat cryptsetup modprobe findmnt
+       smartctl nvme ethtool mkfs.erofs ipmitool dmidecode lspci thin_check sfdisk)
+for tool in "${tools[@]}"; do
+    case "$tool" in
+        systemd-boot.efi) candidate=$(find "$root/usr/lib/systemd/boot/efi" -name 'systemd-bootx64.efi' -print -quit) ;;
+        *) candidate=$(find "$root/usr/bin" "$root/usr/sbin" "$root/usr/lib/systemd" -name "$tool" -print -quit) ;;
+    esac
+    [[ -n $candidate && -f $candidate ]] || die "missing required tool $tool"
+done
+
+module_dir=("$root"/usr/lib/modules/6.18.*)
+[[ ${#module_dir[@]} == 1 && -d ${module_dir[0]} ]] || die 'expected exactly one 6.18 LTS module tree'
+find "${module_dir[0]}/kernel" -type f -name '*.ko*' -printf '%f\n' |
+    sed -E 's/\.ko(\..*)?$//; s/-/_/g' > "$OUTPUTDIR/modules.txt"
+sed -E 's|.*/||; s/\.ko$//; s/-/_/g' "${module_dir[0]}/modules.builtin" >>"$OUTPUTDIR/modules.txt"
+sort -u -o "$OUTPUTDIR/modules.txt" "$OUTPUTDIR/modules.txt"
+(
+    cd "$root/usr/lib/firmware"
+    find . -type f -print0 | sort -z | xargs -0 -r sha256sum --
+) > "$OUTPUTDIR/firmware.txt"
+[[ -s $OUTPUTDIR/firmware.txt ]] || die 'empty firmware inventory'
+for family in amd-ucode intel-ucode; do
+    grep -F "./$family/" "$OUTPUTDIR/firmware.txt" >/dev/null || die "missing $family microcode"
+done
+(
+    cd "$root"
+    sha256sum -c --quiet < <(tail -n +4 usr/share/arca/firecracker/artifacts.txt)
+)
+cp "$root/usr/share/arca/firecracker/artifacts.txt" "$OUTPUTDIR/arcapack.info"

@@ -1,0 +1,14 @@
+enable arca.service
+enable arca-boot-ok.service
+enable arca-console.service
+enable var-lib-arca.mount
+enable var-lib-arca\x2dengine.mount
+enable systemd-networkd.service
+enable systemd-resolved.service
+enable systemd-timesyncd.service
+disable getty@.service
+disable serial-getty@.service
+disable console-getty.service
+disable systemd-sysupdate.timer
+disable systemd-sysupdate-reboot.timer
+disable systemd-repart.service

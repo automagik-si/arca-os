@@ -1,0 +1,63 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+umask 077
+
+die() { printf 'arca-os2-provision: %s\n' "$*" >&2; exit 1; }
+
+# LoaderDevicePartUUID names the ESP actually used by systemd-boot.
+var=/sys/firmware/efi/efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+[ -r "$var" ] || die 'no UEFI boot disk'
+uuid=$(cat "$var" | tail -c +5 | tr -d '\000' | tr 'A-F' 'a-f')
+printf '%s\n' "$uuid" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || die 'invalid ESP identity'
+esp=/dev/disk/by-partuuid/$uuid
+udevadm wait --timeout=90 "$esp"
+disk=/dev/$(lsblk -ndo PKNAME "$esp")
+[ -b "$disk" ] || die 'ESP has no parent block device'
+[ "$(lsblk -ndo PARTN,PARTLABEL "$esp" | xargs)" = '1 esp' ] || die 'unexpected ESP partition'
+[ "$(cat /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c | od -An -tu1 -j4 -N1 | tr -d ' ')" = 1 ] ||
+    die 'enable Secure Boot or enter UEFI setup mode to enroll the image keys'
+[ -c /dev/tpmrm0 ] || udevadm wait --timeout=30 /dev/tpmrm0 || die 'TPM 2.0 resource manager missing; enable or install TPM 2.0 before provisioning'
+[ -d /sys/class/tpm/tpm0/pcr-sha256 ] || die "TPM 2.0 SHA-256 PCR bank is not allocated; enable SHA-256 bank in UEFI setup before installing"
+
+mkdir -p /run/arca-os2 /run/udev/rules.d
+printf 'SUBSYSTEM=="block", ENV{ID_PART_ENTRY_UUID}=="%s", SYMLINK+="arca-os2-esp", OPTIONS+="db_persist"\n' \
+    "$uuid" > /run/udev/rules.d/99-arca-os2-esp.rules
+udevadm control --reload
+udevadm trigger --action=change "/sys$(udevadm info --query=path --name "$esp")"
+udevadm wait --timeout=30 /dev/arca-os2-esp
+printf '%s\n' "$disk" >/run/arca-os2/disk
+part() {
+    lsblk -nrpo NAME,PARTN "$disk" | awk -v n="$1" '$2 == n { print $1 }'
+}
+if [ -z "$(part 10)" ]; then
+    pcr_key=/run/systemd/tpm2-pcr-public-key.pem
+    [ -s "$pcr_key" ] || pcr_key=/.extra/tpm2-pcr-public-key.pem
+    [ -s "$pcr_key" ] || die 'signed PCR public key missing from UKI'
+    PATH="/usr/lib/arca-os2/mkfs:$PATH" SYSTEMD_REPART_MKFS_OPTIONS_XFS="-m reflink=1,crc=1" \
+    systemd-repart --dry-run=no --empty=refuse --definitions=/usr/lib/arca-os2/repart.d \
+        --tpm2-device=auto --tpm2-pcrs=7 --tpm2-public-key="$pcr_key" --tpm2-public-key-pcrs=11 "$disk"
+    udevadm settle --timeout=30
+fi
+
+unlock() {
+    device=$(part "$1")
+    name=$2
+    [ -b "$device" ] || die "missing $name partition on boot disk"
+    [ "$(lsblk -ndo PARTLABEL "$device")" = "$name" ] || die "unexpected label for $name"
+    /usr/lib/systemd/systemd-cryptsetup attach "$name" "$device" - 'tpm2-device=auto,headless'
+    metadata=$(cryptsetup luksDump --dump-json-metadata "$device")
+    if ! printf '%s\n' "$metadata" | grep -Eq '"type"[[:space:]]*:[[:space:]]*"systemd-recovery"'; then
+        key=$(systemd-cryptenroll --unlock-tpm2-device=auto --recovery-key "$device" 2>/dev/null) ||
+            die "could not enroll the recovery key for $name"
+        printf '\nRecord the recovery key for %s: %s\n' "$name" "$key" >/dev/console
+        if [ -c /dev/tty0 ]; then
+            printf '\nRecord the recovery key for %s: %s\n' "$name" "$key" >/dev/tty0
+        fi
+        unset key
+    fi
+}
+
+unlock 8 root
+unlock 9 arca-state
+unlock 10 arca-engine

@@ -1,0 +1,17 @@
+[Transfer]
+ProtectVersion=%A
+Verify=no
+
+[Source]
+Type=regular-file
+Path=/var/lib/arca-os2/update
+MatchPattern=ArcaOS_@v.usr-x86-64-verity.@u.raw
+
+[Target]
+Type=partition
+Path=auto
+MatchPattern=ArcaOS_@v-verity
+MatchPartitionType=usr-verity
+PartitionFlags=0
+ReadOnly=yes
+InstancesMax=2

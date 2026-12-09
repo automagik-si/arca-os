@@ -1,0 +1,20 @@
+[Unit]
+Description=Arca node
+RequiresMountsFor=/var/lib/arca /var/lib/arca-engine
+After=systemd-tmpfiles-setup.service systemd-user-sessions.service
+
+[Service]
+User=arca
+Group=arca
+SupplementaryGroups=kvm
+ExecStart=/usr/local/bin/arca serve --config /etc/arca/node.json
+Restart=on-failure
+RestartSec=5s
+StateDirectory=arca arca/tokens
+StateDirectoryMode=0700
+RuntimeDirectory=arca
+RuntimeDirectoryMode=0700
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

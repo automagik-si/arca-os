@@ -1,0 +1,11 @@
+[Unit]
+Description=Encrypted Arca node state
+
+[Mount]
+What=/dev/mapper/arca-state
+Where=/var/lib/arca
+Type=ext4
+Options=noexec,nodev,nosuid
+
+[Install]
+RequiredBy=local-fs.target

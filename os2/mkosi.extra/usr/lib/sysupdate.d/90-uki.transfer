@@ -1,0 +1,17 @@
+[Transfer]
+ProtectVersion=%A
+Verify=no
+
+[Source]
+Type=regular-file
+Path=/var/lib/arca-os2/update
+MatchPattern=ArcaOS_@v.efi
+
+[Target]
+Type=regular-file
+Path=/EFI/Linux
+PathRelativeTo=boot
+MatchPattern=ArcaOS_@v+@l-@d.efi ArcaOS_@v+@l.efi ArcaOS_@v.efi
+TriesLeft=3
+TriesDone=0
+InstancesMax=2
