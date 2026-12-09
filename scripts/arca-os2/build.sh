@@ -140,7 +140,7 @@ signature=("$work/stage/ArcaOS_$version.usr-x86-64-verity-sig".*.raw)
 [[ ${#signature[@]} == 1 && -s ${signature[0]} && $(stat -c %s "${signature[0]}") -le $((16 * 1024**2)) ]] ||
     die 'unexpected verity signature partition'
 truncate -s 16M "${signature[0]}"
-"$here/audit-build.sh" "$work/stage" "$version" "$media"
+"$here/audit-build.sh" "$work/stage" "$version" "$media" "$work/initrd-artifacts/initrd.cpio.zst"
 cp -- "$kernel/kernel.info" "$work/stage/kernel.info"
 {
     printf 'ca_mode=%s\nprofile=%s\nimage_version=%s\n' "$ca" "$profile" "$version"

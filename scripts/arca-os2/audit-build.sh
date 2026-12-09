@@ -6,8 +6,8 @@ export LC_ALL=C
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=scripts/arca-os2/common.sh
 source "$here/common.sh"
-[[ $# == 3 ]] || die "usage: $0 BUILD_DIR VERSION MKOSI_PROJECT"
-build=$1 prefix=ArcaOS_$2 media=$3
+[[ $# == 4 ]] || die "usage: $0 BUILD_DIR VERSION MKOSI_PROJECT BASE_INITRD"
+build=$1 prefix=ArcaOS_$2 media=$3 initrd=$4
 python3 "$here/audit.py" "$build/$prefix.manifest"
 for suffix in raw efi initrd kernel-modules-initrd; do
     [[ -s $build/$prefix.$suffix ]] || die "missing split artifact $suffix"
@@ -34,9 +34,20 @@ bytes=$(awk -F: '
     END {if (size>0 && blocks>0) printf "%.0f", size*blocks; else exit 1}
 ' "$build/erofs.txt")
 [[ $bytes -lt $((3 * 1024**3)) ]] || die 'the EROFS filesystem needs headroom in the 3 GiB slot'
-lsinitramfs "$build/$prefix.kernel-modules-initrd" |
+modules_initrd=$build/$prefix.kernel-modules-initrd
+python3 - "$build/$prefix.initrd" "$initrd" "$modules_initrd" <<'PYINITRD'
+import mmap
+from pathlib import Path
+import sys
+
+with open(sys.argv[1], "rb") as uki_initrd, mmap.mmap(uki_initrd.fileno(), 0, access=mmap.ACCESS_READ) as payload:
+    for path in map(Path, sys.argv[2:]):
+        if payload.find(path.read_bytes()) < 0:
+            raise SystemExit(f"UKI initrd lacks {path.name}")
+PYINITRD
+zstd -dc "$modules_initrd" | cpio --quiet -it |
     sed -nE 's|.*/([^/]+)\.ko(\..*)?$|\1|p' | tr '-' '_' | sort -u >"$build/initrd-modules.txt"
-lsinitramfs "$build/$prefix.initrd" >"$build/initrd-contents.txt"
+zstd -dc "$initrd" | cpio --quiet -it >"$build/initrd-contents.txt"
 if grep -Eq '(^|/)(bin|sbin)/(apt[^/]*|dpkg[^/]*|python3[^/]*|sshd|incus[^/]*)$' "$build/initrd-contents.txt"; then
     die 'forbidden package tool or executable in the initrd'
 fi

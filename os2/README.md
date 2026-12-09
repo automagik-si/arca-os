@@ -11,7 +11,7 @@ artifact checks and initrd overlay.
 Run as root inside the Debian Trixie `arcaos-builder`. Before starting the
 builder or a QEMU VM, verify 20 GiB of available RAM and 60 GiB of free space
 on the host root filesystem. The builder needs mkosi 27.1, the kernel package
-build dependencies, curl, e2fsprogs, erofs-utils, initramfs-tools-core and
+build dependencies, curl, e2fsprogs, erofs-utils, cpio, zstd and
 sbsigntool. Scratch lives under `/var/tmp/arca/tmp-s0-arca-os-2`. Direct outputs
 to a separate artifacts directory.
 
