@@ -56,4 +56,4 @@ engine=$media/repart.d/50-arca-engine.conf
 grep -qxF 'Format=xfs' "$engine"
 grep -qxF 'MountPoint=/var/lib/arca-engine:exec,dev,nosuid' "$engine"
 grep -qxF 'Options=exec,dev,nosuid' "$media/mkosi.extra/usr/lib/systemd/system/var-lib-arca\x2dengine.mount"
-grep -q 'SYSTEMD_REPART_MKFS_OPTIONS_xfs=.*reflink=1' "$media/initrd-tree/usr/lib/arca-os2/provision"
+grep -qxF '# systemd-repart formats XFS with reflink=1.' "$engine"

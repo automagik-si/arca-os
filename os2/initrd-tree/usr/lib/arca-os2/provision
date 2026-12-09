@@ -30,7 +30,6 @@ part() {
     lsblk -nrpo NAME,PARTN "$disk" | awk -v n="$1" '$2 == n { print $1 }'
 }
 if [ -z "$(part 10)" ]; then
-    export SYSTEMD_REPART_MKFS_OPTIONS_xfs='-m reflink=1'
     pcr_key=/run/systemd/tpm2-pcr-public-key.pem
     [ -s "$pcr_key" ] || pcr_key=/.extra/tpm2-pcr-public-key.pem
     [ -s "$pcr_key" ] || die 'signed PCR public key missing from UKI'

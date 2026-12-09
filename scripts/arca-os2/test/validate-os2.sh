@@ -75,7 +75,9 @@ assert engine["Format"] == "xfs" and engine["Weight"] == engine["PaddingWeight"]
 assert config(os2 / "rehearsal.d/40-arca-state.conf.d/10-size.conf", "Partition")["SizeMaxBytes"] == "4G"
 assert config(os2 / "rehearsal.d/50-arca-engine.conf.d/10-size.conf", "Partition")["SizeMinBytes"] == "4G"
 provision = (os2 / "initrd-tree/usr/lib/arca-os2/provision").read_text()
-assert "--tpm2-pcrs=7" in provision and "--tpm2-public-key-pcrs=11" in provision and "reflink=1" in provision
+assert "--tpm2-pcrs=7" in provision and "--tpm2-public-key-pcrs=11" in provision
+boot_ok = (os2 / "mkosi.extra/usr/lib/arca-os2/boot-ok").read_text()
+assert 'xfs_info "$engine"' in boot_ok and "reflink=1" in boot_ok
 assert provision.index("TPM 2.0 resource manager missing") < provision.index("systemd-repart --dry-run=no")
 units = os2 / "mkosi.extra/usr/lib/systemd/system"
 assert config(units / r"var-lib-arca\x2dengine.mount", "Mount")["Options"] == "exec,dev,nosuid"
