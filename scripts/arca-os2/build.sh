@@ -129,7 +129,11 @@ if [[ $profile == rehearsal-fail ]]; then
 fi
 
 epoch=$(date -u -d "${version:0:4}-${version:4:2}-${version:6:2} ${version:8:2}:${version:10:2}" +%s)
+mkdir -p "$work/initrd-artifacts"
+mkosi -C "$media/initrd" --output-dir "$work/initrd-artifacts" --workspace-dir "$work" \
+    --source-date-epoch "$epoch" build
 mkosi -C "$media" --image-version "$version" --output-dir "$work/stage" \
+    --tools-tree "$media/initrd/mkosi.tools" --initrd "$work/initrd-artifacts/initrd.cpio.zst" \
     --workspace-dir "$work" --package "$kernel_package" --seed 31f81751-c23e-4f83-9450-3fb0f9dbd23a --source-date-epoch "$epoch" build
 # systemd 257 creates a 16 KiB signed partition; provisioning grows its GPT slot.
 signature=("$work/stage/ArcaOS_$version.usr-x86-64-verity-sig".*.raw)

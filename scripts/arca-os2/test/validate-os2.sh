@@ -25,7 +25,12 @@ if command -v mkosi >/dev/null; then
     mkosi -C "$repo/os2" --image-version 202601010001 summary >"$tmp/mkosi"
     grep -q 'Image ID: ArcaOS' "$tmp/mkosi"
     grep -q 'Image Version: 202601010001' "$tmp/mkosi"
-    grep -q "Extra Trees: $repo/os2/initrd-tree" "$tmp/mkosi"
+    mkosi -C "$repo/os2/initrd" summary >"$tmp/initrd"
+    grep -q "Extra Trees: $repo/os2/initrd-tree" "$tmp/initrd"
+    if grep -q 'Remove Packages: dpkg' "$tmp/initrd"; then
+        printf '%s\n' 'initrd would purge dpkg before other maintainer scripts finish' >&2
+        exit 1
+    fi
 else
     printf '%s\n' 'mkosi runtime parser unavailable; checking committed config text'
 fi
