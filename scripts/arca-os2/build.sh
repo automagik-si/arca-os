@@ -117,7 +117,7 @@ for file in "$repo/kernel/os2.config" "$repo/kernel/arca.config"; do
 done
 kernel_package=$(dpkg-deb -f "${debs[0]}" Package)
 [[ $kernel_package == linux-image-6.18.65-arca-os2 ]] || die 'unexpected kernel package name'
-install -D -m0644 "${debs[0]}" "$media/mkosi.packages/${debs[0]##*/}"
+install -D -m0644 "${debs[0]}" "$media/kernel-package/${debs[0]##*/}"
 install -d "$media/initrd-tree/usr/lib/arca-os2/repart.d"
 cp -a "$media/repart.d/." "$media/initrd-tree/usr/lib/arca-os2/repart.d/"
 if [[ $profile == rehearsal* ]]; then
@@ -134,7 +134,7 @@ mkosi -C "$media/initrd" --output-dir "$work/initrd-artifacts" --workspace-dir "
     --source-date-epoch "$epoch" build
 mkosi -C "$media" --image-version "$version" --output-dir "$work/stage" \
     --tools-tree "$media/initrd/mkosi.tools" --initrd "$work/initrd-artifacts/initrd.cpio.zst" \
-    --workspace-dir "$work" --package "$kernel_package" --seed 31f81751-c23e-4f83-9450-3fb0f9dbd23a --source-date-epoch "$epoch" build
+    --workspace-dir "$work" --seed 31f81751-c23e-4f83-9450-3fb0f9dbd23a --source-date-epoch "$epoch" build
 # systemd 257 creates a 16 KiB signed partition; provisioning grows its GPT slot.
 signature=("$work/stage/ArcaOS_$version.usr-x86-64-verity-sig".*.raw)
 [[ ${#signature[@]} == 1 && -s ${signature[0]} && $(stat -c %s "${signature[0]}") -le $((16 * 1024**2)) ]] ||

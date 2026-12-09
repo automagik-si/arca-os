@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+
+kernel=("$SRCDIR"/kernel-package/linux-image-*.deb)
+[[ ${#kernel[@]} == 1 && -s ${kernel[0]} ]] || { echo 'missing audited Arca OS 2 kernel package' >&2; exit 1; }
+mkosi-chroot /usr/bin/dpkg --install "$CHROOT_SRCDIR/kernel-package/${kernel[0]##*/}"
