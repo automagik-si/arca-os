@@ -1,0 +1,11 @@
+[Unit]
+Description=Arca OS EFI System Partition
+
+[Mount]
+What=/dev/arca-os2-esp
+Where=/boot
+Type=vfat
+Options=umask=0077,nosuid,nodev,noexec
+
+[Install]
+RequiredBy=local-fs.target

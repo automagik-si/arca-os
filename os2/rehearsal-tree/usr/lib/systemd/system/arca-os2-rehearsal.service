@@ -1,0 +1,10 @@
+[Unit]
+Description=Exercise Arca OS 2 updates and rollback in a test VM
+After=arca.service local-fs.target
+RequiresMountsFor=/var/lib/arca-engine
+ConditionVirtualization=kvm
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/arca-os2/rehearsal
+TimeoutStartSec=20min

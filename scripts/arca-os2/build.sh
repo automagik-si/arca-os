@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+umask 077
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+# shellcheck source=scripts/arca-os2/common.sh
+source "$here/common.sh"
+
+usage() {
+    cat <<'USAGE'
+Usage: build.sh [--ca test|prod] [--prod-fingerprints FILE] --check
+       build.sh --version YYYYMMDDHHMM --artifacts DIR --out DIR --update-ed25519-pub PEM
+                [--ca test|prod] [--prod-fingerprints FILE] [--kernel-dir DIR]
+                [--rehearsal | --rehearsal-fail]
+Run image builds as root in the Debian Trixie arcaos-builder. See os2/README.md.
+USAGE
+}
+
+ca=test pin='' version='' artifacts='' out='' kernel='' pub='' profile=bare-metal check=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --check) check=true; shift ;;
+        --rehearsal) profile=rehearsal; shift ;;
+        --rehearsal-fail) profile=rehearsal-fail; shift ;;
+        --ca|--prod-fingerprints|--version|--artifacts|--out|--kernel-dir|--update-ed25519-pub)
+            [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 needs a value"
+            case "$1" in
+                --ca) ca=$2 ;;
+                --prod-fingerprints) pin=$2 ;;
+                --version) version=$2 ;;
+                --artifacts) artifacts=$2 ;;
+                --out) out=$2 ;;
+                --kernel-dir) kernel=$2 ;;
+                --update-ed25519-pub) pub=$2 ;;
+            esac
+            shift 2 ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+case "$ca" in
+    test) [[ -z $pin ]] || die 'fingerprints require --ca prod' ;;
+    prod) [[ -n $pin ]] || die '--ca prod requires --prod-fingerprints'; pin=$(realpath -e "$pin")
+          [[ $profile == bare-metal ]] || die 'rehearsals require the test CA' ;;
+    *) die "unknown CA mode: $ca" ;;
+esac
+
+if $check; then
+    ca_check "$repo" "$ca" "$pin"
+    exit
+fi
+
+valid_version "$version" || die '--version must be YYYYMMDDHHMM'
+[[ -n $artifacts && -n $out && -n $pub ]] || die '--artifacts, --out and --update-ed25519-pub are required'
+artifacts=$(realpath -e "$artifacts")
+for input in arca arca-fc-helper arca-fc-agent vmlinux workload.ext4 empty.ext4 ARCA_COMMIT SHA256SUMS; do
+    [[ -s $artifacts/$input && ! -L $artifacts/$input ]] || die "missing pinned artifact $input"
+done
+pub=$(realpath -e "$pub")
+out=$(realpath -m "$out")
+[[ $out != "$repo" && $out != "$repo/"* && ! -e $out ]] || die 'use a new output directory outside the checkout'
+[[ $(id -u) == 0 && $(uname -m) == x86_64 ]] || die 'run as root in the amd64 builder'
+[[ $(mkosi --version) == 'mkosi 27.1' ]] || die 'mkosi 27.1 is required'
+
+work=$(make_workdir build)
+trap 'remove_workdir "$work"' EXIT
+export TMPDIR=$work/tmp
+mkdir -p "$TMPDIR" "$work/media" "$work/stage"
+cp -a "$repo/os2/." "$work/media/"
+media=$work/media
+checkout=$work/ca-checkout
+mkdir -p "$checkout/scripts/arca"
+cp "$repo"/scripts/arca/{inject-prod-ca.sh,inject-test-ca.sh,prod-ca.py} "$checkout/scripts/arca/"
+cp "$repo"/{Makefile,mkosi.conf} "$checkout/"
+if [[ $ca == prod ]]; then
+    "$checkout/scripts/arca/inject-prod-ca.sh" --expect-fingerprints "$pin" >"$work/ca-pins"
+    certs=$checkout/incus-osd/certs/files
+    install -m0600 "$checkout/mkosi.key" "$media/mkosi.key"
+else
+    ca_check "$repo" test ''
+    bundle=${ARCA_TEST_CA_DIR:-/srv/arca-test-ca}
+    certs=$bundle/files
+    install -m0600 "$bundle/certs/secureboot-DB-1-R1.key" "$media/mkosi.key"
+fi
+install -m0644 "$certs/secureboot-DB-1-R1.crt" "$media/mkosi.crt"
+install -D -m0644 "$certs/update-E1.crt" "$media/mkosi.extra/usr/lib/arca-os2/update-ca.crt"
+efi=$media/mkosi.extra/boot/loader/keys/auto
+install -d -m0755 "$efi"
+for var in PK KEK DB DBX; do
+    install -m0644 "$certs/$var.auth" "$efi/$var.auth"
+done
+printf '\nsecure-boot-enroll force\n' >>"$media/mkosi.extra/boot/loader/loader.conf"
+openssl pkey -pubin -in "$pub" -outform DER >"$work/update.der"
+[[ $(od -An -v -tx1 -N12 "$work/update.der" | tr -d ' \n') == 302a300506032b6570032100 &&
+   $(stat -c %s "$work/update.der") == 44 ]] || die 'expected an Ed25519 public key'
+tail -c 32 "$work/update.der" >"$media/mkosi.extra/usr/lib/arca-os2/update-ed25519.pub"
+chmod 0644 "$media/mkosi.extra/usr/lib/arca-os2/update-ed25519.pub"
+
+"$here/stage-arca.sh" "$artifacts" "$media/mkosi.extra" "$work"
+if [[ -z $kernel ]]; then
+    kernel=$work/kernel-package
+    "$repo/kernel/build-os2-kernel.sh" "$work/kernel-build" "$kernel" "$media/mkosi.crt"
+fi
+kernel=$(realpath -e "$kernel")
+debs=("$kernel"/linux-image-6.18.65-arca-os2_*.deb)
+[[ ${#debs[@]} == 1 && -s ${debs[0]} ]] || die 'expected a single Arca OS 2 kernel package'
+(cd "$kernel" && sha256sum --check --quiet SHA256SUMS)
+[[ $(sed -n 's/^verity_ca_sha256=//p' "$kernel/kernel.info") == "$(cert_hash "$media/mkosi.crt")" ]] ||
+    die 'kernel was prepared for a different verity signing certificate'
+for file in "$repo/kernel/os2.config" "$repo/kernel/arca.config"; do
+    while IFS= read -r line; do
+        [[ $line != CONFIG_LOCALVERSION=* ]] || continue
+        grep -qxF "$line" "$kernel/kernel.config" || die "kernel config lacks $line"
+    done < <(grep '^CONFIG_' "$file")
+done
+kernel_package=$(dpkg-deb -f "${debs[0]}" Package)
+[[ $kernel_package == linux-image-6.18.65-arca-os2 ]] || die 'unexpected kernel package name'
+install -D -m0644 "${debs[0]}" "$media/mkosi.packages/${debs[0]##*/}"
+install -d "$media/initrd-tree/usr/lib/arca-os2/repart.d"
+cp -a "$media/repart.d/." "$media/initrd-tree/usr/lib/arca-os2/repart.d/"
+if [[ $profile == rehearsal* ]]; then
+    cp -a "$media/rehearsal.d/." "$media/initrd-tree/usr/lib/arca-os2/repart.d/"
+    cp -a "$media/rehearsal-tree/." "$media/mkosi.extra/"
+fi
+if [[ $profile == rehearsal-fail ]]; then
+    touch "$media/mkosi.extra/usr/lib/arca-os2/force-unhealthy"
+fi
+
+epoch=$(date -u -d "${version:0:4}-${version:4:2}-${version:6:2} ${version:8:2}:${version:10:2}" +%s)
+mkosi -C "$media" --image-version "$version" --output-dir "$work/stage" \
+    --workspace-dir "$work" --package "$kernel_package" --seed 31f81751-c23e-4f83-9450-3fb0f9dbd23a --source-date-epoch "$epoch" build
+"$here/audit-build.sh" "$work/stage" "$version" "$media"
+cp -- "$kernel/kernel.info" "$work/stage/kernel.info"
+{
+    printf 'ca_mode=%s\nprofile=%s\nimage_version=%s\n' "$ca" "$profile" "$version"
+    printf 'update_ca_sha256=%s\n' "$(cert_hash "$certs/update-E1.crt")"
+    printf 'update_ed25519_sha256=%s\n' "$(sha256sum "$work/update.der" | awk '{print $1}')"
+} >"$work/stage/ca.info"
+(cd "$work/stage" && find . -maxdepth 1 -type f -printf '%P\0' | sort -z | xargs -0 sha256sum -- >"$work/SHA256SUMS")
+install -m0644 "$work/SHA256SUMS" "$work/stage/SHA256SUMS"
+mkdir -p "$(dirname "$out")"
+mv -T "$work/stage" "$out"
+printf 'Arca OS 2 %s: %s\n' "$version" "$out"

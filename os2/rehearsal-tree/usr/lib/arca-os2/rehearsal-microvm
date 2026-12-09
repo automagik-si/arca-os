@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+umask 077
+
+images=/usr/share/arca/firecracker
+engine=/var/lib/arca-engine
+config=$engine/jails/firecracker/os2proof/root
+install -d -m0750 "$config"
+cp --reflink=auto --sparse=always "$images/workload.ext4" "$engine/test-workload.ext4"
+cp --reflink=always "$engine/test-workload.ext4" "$config/workload.ext4"
+cp --reflink=auto "$images/vmlinux" "$config/vmlinux"
+chmod 0600 "$config/workload.ext4"
+cat >"$config/microvm.json" <<'JSON'
+{
+  "machine-config": {"vcpu_count": 1, "mem_size_mib": 256, "smt": false},
+  "boot-source": {"kernel_image_path": "vmlinux", "boot_args": "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw"},
+  "drives": [{"drive_id": "root", "path_on_host": "workload.ext4", "is_root_device": true, "is_read_only": false}]
+}
+JSON
+chown -R 100000:874 "$config"
+log=/run/arca-os2/microvm.log
+"$images/jailer" --id os2proof --exec-file "$images/firecracker" --uid 100000 --gid 874 \
+    --chroot-base-dir "$engine/jails" --cgroup-version 2 --parent-cgroup arca-os2-proof \
+    -- --no-api --config-file microvm.json >"$log" 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :' EXIT
+for _ in $(seq 1 90); do
+    if grep -Fq 'Run /sbin/init as init process' "$log"; then exit 0; fi
+    kill -0 "$pid"
+    sleep 1
+done
+exit 1

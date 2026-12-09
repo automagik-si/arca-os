@@ -1,0 +1,12 @@
+[Unit]
+Description=Provision and unlock the Arca OS system disk
+DefaultDependencies=no
+Requires=systemd-udev-trigger.service
+After=systemd-udev-trigger.service systemd-pcrphase-initrd.service
+Before=initrd-root-device.target sysroot.mount
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/arca-os2/provision
+TimeoutStartSec=5min
+RemainAfterExit=yes

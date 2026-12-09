@@ -1,0 +1,15 @@
+[Unit]
+Description=Verify Arca and encrypted engine storage before blessing this boot
+Requires=arca.service
+After=arca.service
+RequiresMountsFor=/var/lib/arca-engine
+Before=boot-complete.target systemd-bless-boot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/arca-os2/boot-ok
+RemainAfterExit=yes
+TimeoutStartSec=90s
+
+[Install]
+RequiredBy=boot-complete.target

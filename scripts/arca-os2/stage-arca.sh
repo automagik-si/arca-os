@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=scripts/arca-os2/common.sh
+source "$here/common.sh"
+[[ $# == 3 ]] || die "usage: $0 ARTIFACT_DIR EXTRA_TREE SCRATCH"
+src=$(realpath -e "$1")
+tree=$2
+work=$3
+dest=$tree/usr/share/arca/firecracker
+version=v1.18.0
+archive_sha=1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd
+files=(arca arca-fc-helper arca-fc-agent vmlinux workload.ext4 empty.ext4 ARCA_COMMIT)
+for file in "${files[@]}" SHA256SUMS; do
+    [[ -s $src/$file && ! -L $src/$file ]] || die "missing regular input $file"
+done
+# Use only digests for the named inputs, never arbitrary paths supplied by a manifest.
+for file in "${files[@]}"; do
+    sum=$(awk -v name="$file" '$2 == name || $2 == "*" name {print $1}' "$src/SHA256SUMS")
+    [[ $sum =~ ^[0-9a-f]{64}$ ]] || die "missing or ambiguous SHA-256 for $file"
+    printf '%s  %s\n' "$sum" "$src/$file" | sha256sum -c --quiet -
+done
+commit=$(cat "$src/ARCA_COMMIT")
+[[ $commit =~ ^[0-9a-f]{40}$ ]] || die 'ARCA_COMMIT must pin the exact Arca source revision'
+for file in arca arca-fc-helper arca-fc-agent vmlinux; do
+    LC_ALL=C readelf -h "$src/$file" | grep -F 'Advanced Micro Devices X86-64' >/dev/null ||
+        die "$file is not an x86-64 ELF"
+done
+for file in workload.ext4 empty.ext4; do
+    [[ $(blkid -p -s TYPE -o value "$src/$file") = ext4 ]] || die "$file is not ext4"
+done
+# Check the packaged guest agent's bytes without mounting the workload image.
+debugfs -R "dump /usr/local/sbin/arca-fc-agent $work/guest-agent" "$src/workload.ext4" >/dev/null 2>&1
+cmp "$src/arca-fc-agent" "$work/guest-agent" || die 'workload.ext4 does not contain the pinned guest agent'
+
+install -D -m0755 "$src/arca" "$tree/usr/local/bin/arca"
+install -m0755 "$here/arca-witness" "$tree/usr/local/bin/arca-witness"
+install -D -m0755 "$src/arca-fc-helper" "$tree/usr/local/sbin/arca-fc-helper"
+install -d -m0755 "$dest"
+for file in vmlinux workload.ext4 empty.ext4; do
+    cp --reflink=auto --sparse=always "$src/$file" "$dest/"
+    chmod 0644 "$dest/$file"
+done
+archive=firecracker-$version-x86_64.tgz
+curl -fsSL --proto '=https' --retry 3 -o "$work/$archive" \
+    "https://github.com/firecracker-microvm/firecracker/releases/download/$version/$archive"
+printf '%s  %s\n' "$archive_sha" "$work/$archive" | sha256sum -c --quiet -
+for program in firecracker jailer; do
+    tar -xOzf "$work/$archive" "release-$version-x86_64/$program-$version-x86_64" > "$dest/$program"
+    chmod 0755 "$dest/$program"
+done
+{
+    printf 'arca_commit=%s\nfirecracker_version=%s\nfirecracker_archive_sha256=%s\n' "$commit" "$version" "$archive_sha"
+    cd "$tree"
+    sha256sum -- usr/local/bin/{arca,arca-witness} usr/local/sbin/arca-fc-helper \
+        usr/share/arca/firecracker/{firecracker,jailer,vmlinux,workload.ext4,empty.ext4}
+} > "$dest/artifacts.txt"

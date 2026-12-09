@@ -1,0 +1,9 @@
+{
+  "stateDir": "/var/lib/arca",
+  "identityPhones": [],
+  "approvalOrigin": "http://localhost:7445",
+  "console": {"tokenFile": "/run/arca/console.token"},
+  "listen": {"unix": "/run/arca/arca.sock", "loopback": "[::1]:7445", "tailnet": null, "proxy": null},
+  "tokens": {"hashDir": "/var/lib/arca/tokens"},
+  "kernel": {"projects": [], "scratch": false, "droiddProjects": [], "reservedCidrs": []}
+}

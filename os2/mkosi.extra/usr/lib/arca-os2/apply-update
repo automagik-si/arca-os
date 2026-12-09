@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+
+die() { printf 'arca-os2-update: %s\n' "$*" >&2; exit 1; }
+[ "$#" -eq 1 ] || die 'pass one verified staged version'
+version=$1
+printf '%s\n' "$version" | grep -Eq '^[0-9]{12}$' || die 'invalid target version'
+disk=$(cat /run/arca-os2/disk)
+[ -b "$disk" ] || die 'boot disk unavailable'
+mountpoint -q /boot || die 'ESP is not mounted'
+exec 9>/run/arca-os2/update.lock
+flock -n 9 || die 'another update is running'
+
+# Use exact factory slot labels until the first sysupdate transaction.
+. /usr/lib/os-release
+for definition in '2 usr-a ' '3 usr-a-verity -verity' '4 usr-a-verity-sig -verity-sig' \
+                  '5 usr-b ' '6 usr-b-verity ' '7 usr-b-verity-sig '; do
+    set -- $definition
+    number=$1
+    label=$2
+    suffix=${3:-}
+    current=$(lsblk -nrpo PARTN,PARTLABEL "$disk" | awk -v n="$number" '$1 == n {print $2}')
+    [ -n "$current" ] || die "slot $number has no GPT label"
+    [ "$current" = "$label" ] || continue
+    case "$label" in
+        usr-a*) replacement=ArcaOS_${IMAGE_VERSION}${suffix} ;;
+        usr-b*) replacement=_empty ;;
+    esac
+    sfdisk --no-reread --no-tell-kernel --part-label "$disk" "$number" "$replacement" >/dev/null
+done
+
+exec /usr/lib/systemd/systemd-sysupdate update "$version"

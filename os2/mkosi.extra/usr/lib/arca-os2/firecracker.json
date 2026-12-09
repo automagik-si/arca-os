@@ -1,0 +1,9 @@
+{
+  "firecracker": "/usr/share/arca/firecracker/firecracker",
+  "jailer": "/usr/share/arca/firecracker/jailer",
+  "jails": "/var/lib/arca-engine/jails",
+  "store": "/var/lib/arca-engine/store",
+  "images": "/usr/share/arca/firecracker",
+  "uidBase": 100000,
+  "gid": 874
+}

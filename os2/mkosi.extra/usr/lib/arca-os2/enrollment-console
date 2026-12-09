@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+
+printf '\nArca OS 2 enrollment\nPress Enter to request the first-passkey setup code.\n'
+while IFS= read -r _; do
+    if result=$(runuser -u arca -- /usr/local/bin/arca setup-code --config /etc/arca/node.json 2>/dev/null); then
+        printf '%s\n' "$result" | jq -r '"Setup code: " + .code + "\nApproval page: " + .page'
+        page=$(printf '%s\n' "$result" | jq -er .page)
+        qrencode -t ANSIUTF8 "$page"
+    else
+        printf '%s\n' 'Setup code unavailable. Check that Arca is up and awaiting its first passkey.'
+    fi
+    printf '\nPress Enter to request a new code.\n'
+done
