@@ -1,7 +1,7 @@
 [Unit]
 Description=Arca node
 RequiresMountsFor=/var/lib/arca /var/lib/arca-engine
-After=systemd-tmpfiles-setup.service
+After=systemd-tmpfiles-setup.service systemd-user-sessions.service
 
 [Service]
 User=arca

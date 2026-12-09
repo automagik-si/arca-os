@@ -7,16 +7,19 @@ root=$BUILDROOT
 die() { printf 'Arca OS 2 image audit: %s\n' "$*" >&2; exit 1; }
 
 # Verify the final /usr tree after mkosi cleans the bootstrap package tools.
-for glob in 'apt*' 'dpkg*' 'gcc' 'clang*' 'python*' 'incus*' 'lxc*' 'qemu*' 'docker*' 'containerd*' 'kube*' 'sshd'; do
-    for directory in bin sbin libexec; do
-        if compgen -G "$root/usr/$directory/$glob" >/dev/null; then
-            die "forbidden executable matches /usr/$directory/$glob"
-        fi
-    done
+for directory in bin sbin libexec; do
+    [[ -d $root/usr/$directory ]] || continue
+    candidate=$(find -H "$root/usr/$directory" \( \
+        -name 'apt*' -o -name 'dpkg*' -o -name gcc -o -name 'gcc-*' -o -name '*-gcc*' -o \
+        -name cc -o -name 'c++' -o -name 'clang*' -o -name 'python*' -o -name 'incus*' -o \
+        -name 'lxc*' -o -name 'qemu*' -o -name 'docker*' -o -name 'containerd*' -o \
+        -name 'kube*' -o -name dropbear -o -name 'sshd*' \) -print -quit)
+    [[ -z $candidate ]] || die "forbidden executable: ${candidate#"$root"}"
 done
 for file in apt dpkg python3; do
     [[ ! -e $root/usr/lib/$file ]] || die "forbidden directory /usr/lib/$file"
 done
+[[ -f $root/usr/lib/credstore/passwd.hashed-password.root ]] || die 'missing first-boot root password credential'
 
 tools=(systemd-cryptenroll systemd-cryptsetup systemd-boot.efi systemd-udevd systemd-networkd systemd-resolved
        systemd-timesyncd systemd-repart systemd-sysupdate systemd-cryptsetup systemd-sysext systemd-bless-boot

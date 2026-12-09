@@ -18,6 +18,7 @@ disk=/dev/$(lsblk -ndo PKNAME "$esp")
 [ "$(cat /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c | od -An -tu1 -j4 -N1 | tr -d ' ')" = 1 ] ||
     die 'enable Secure Boot or enter UEFI setup mode to enroll the image keys'
 [ -c /dev/tpmrm0 ] || udevadm wait --timeout=30 /dev/tpmrm0 || die 'TPM 2.0 resource manager missing; enable or install TPM 2.0 before provisioning'
+[ -d /sys/class/tpm/tpm0/pcr-sha256 ] || die "TPM 2.0 SHA-256 PCR bank is not allocated; enable SHA-256 bank in UEFI setup before installing"
 
 mkdir -p /run/arca-os2 /run/udev/rules.d
 printf 'SUBSYSTEM=="block", ENV{ID_PART_ENTRY_UUID}=="%s", SYMLINK+="arca-os2-esp", OPTIONS+="db_persist"\n' \
@@ -33,6 +34,7 @@ if [ -z "$(part 10)" ]; then
     pcr_key=/run/systemd/tpm2-pcr-public-key.pem
     [ -s "$pcr_key" ] || pcr_key=/.extra/tpm2-pcr-public-key.pem
     [ -s "$pcr_key" ] || die 'signed PCR public key missing from UKI'
+    PATH="/usr/lib/arca-os2/mkfs:$PATH" SYSTEMD_REPART_MKFS_OPTIONS_XFS="-m reflink=1,crc=1" \
     systemd-repart --dry-run=no --empty=refuse --definitions=/usr/lib/arca-os2/repart.d \
         --tpm2-device=auto --tpm2-pcrs=7 --tpm2-public-key="$pcr_key" --tpm2-public-key-pcrs=11 "$disk"
     udevadm settle --timeout=30

@@ -9,7 +9,7 @@ while [ "$#" -gt 0 ]; do
         --sanitized) sanitized=true; shift ;;
         --cert-dir) [ "$#" -ge 2 ] || exit 2; cert_dir=$2; shift 2 ;;
         -h|--help)
-            printf '%s\n' 'Usage: hardware-intake.sh [--sanitized] [--cert-dir NEW_DIR]'
+            printf '%s\n' 'Usage: hardware-intake.sh [--sanitized] [--cert-dir DIR]'
             exit 0 ;;
         *) printf 'Unknown argument: %s\n' "$1" >&2; exit 2 ;;
     esac
@@ -101,11 +101,18 @@ for tpm in /sys/class/tpm/tpm[0-9]*; do
     [ -d "$tpm" ] || continue
     printf '%s\n' "$tpm"
     one "$tpm/tpm_version_major"
+    one "$tpm/device/description"
     driver "$tpm/device"
     for bank in "$tpm"/pcr-*; do [ ! -d "$bank" ] || printf 'pcr_bank=%s\n' "${bank##*/}"; done
 done
 if available tpm2_getcap && [ -c /dev/tpmrm0 ]; then
     tpm2_getcap -T device:/dev/tpmrm0 pcrs 2>/dev/null || :
+fi
+if available tpm2_getcap; then
+    tpm2_getcap properties-fixed 2>/dev/null || :
+fi
+if [ ! -d /sys/class/tpm/tpm0/pcr-sha256 ]; then
+    printf '%s\n' 'pcr-sha256=missing (production provisioning requires the SHA-256 PCR bank)'
 fi
 
 section 'UEFI Secure Boot, SetupMode and factory dbDefault certificates'
@@ -121,7 +128,7 @@ for var in SetupMode SecureBoot; do
 done
 db=$uefi/dbDefault-$global
 if [ -r "$db" ]; then
-    if [ -n "$cert_dir" ]; then mkdir -m700 -- "$cert_dir"; fi
+    if [ -n "$cert_dir" ]; then mkdir -p -- "$cert_dir"; fi
     # ESL offsets are relative to the variable payload after the four attribute bytes.
     cat "$db" | od -An -v -tu1 -j4 | awk '
         function le(i) { return b[i] + 256*b[i+1] + 65536*b[i+2] + 16777216*b[i+3] }
@@ -142,12 +149,14 @@ if [ -r "$db" ]; then
         while read -r offset bytes; do
             count=$((count + 1))
             printf 'dbDefault X.509 entry %d (%d bytes)\n' "$count" "$bytes"
-            if available openssl; then
-                cat "$db" | dd bs=1 skip="$offset" count="$bytes" status=none |
-                    openssl x509 -inform DER -noout -subject -issuer -fingerprint -sha256
+            if available openssl && ! cat "$db" | dd bs=1 skip="$offset" count="$bytes" status=none |
+                openssl x509 -inform DER -noout -subject -issuer -fingerprint -sha256 2>/dev/null; then
+                printf 'Warning: could not parse dbDefault X.509 entry %d\n' "$count" >&2
             fi
             if [ -n "$cert_dir" ]; then
-                cat "$db" | dd bs=1 skip="$offset" count="$bytes" status=none > "$cert_dir/dbDefault-$count.der"
+                if ! (set -C; cat "$db" | dd bs=1 skip="$offset" count="$bytes" status=none > "$cert_dir/dbDefault-$count.der"); then
+                    printf 'Warning: could not export dbDefault X.509 entry %d\n' "$count" >&2
+                fi
             fi
         done
         printf 'dbDefault X.509 entries reported: %d\n' "$count"
@@ -157,6 +166,7 @@ else
 fi
 
 section 'IPMI and BMC'
+modprobe -a ipmi_si ipmi_devintf 2>/dev/null || true
 for dev in /dev/ipmi* /sys/class/ipmi/ipmi*; do [ ! -e "$dev" ] || printf '%s\n' "$dev"; done
 if available ipmitool; then
     ipmitool mc info 2>/dev/null || printf '%s\n' 'IPMI controller unavailable to this user'

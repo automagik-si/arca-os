@@ -6,13 +6,6 @@ umask 077
 say() { printf 'ARCA_OS2_TEST %s\n' "$*" >/dev/ttyS0; }
 trap 'say "FAIL"; systemctl --no-block poweroff' EXIT
 . /usr/lib/os-release
-if [ -f /usr/lib/arca-os2/force-unhealthy ]; then
-    if systemctl start arca-boot-ok.service; then exit 1; fi
-    say "FAILED_BOOT $IMAGE_VERSION"
-    trap - EXIT
-    systemctl --no-block reboot
-    exit 0
-fi
 
 fixture=/run/arca-os2-fixture
 state=/var/lib/arca-os2
@@ -23,7 +16,6 @@ mount -o ro,noload,nodev,nosuid,noexec "$dev" "$fixture"
 a=$(cat "$fixture/A")
 b=$(cat "$fixture/B")
 c=$(cat "$fixture/C")
-systemctl start arca-boot-ok.service
 for volume in root arca-state arca-engine; do
     backing=$(cryptsetup status "$volume" | awk '/device:/ {print $2}')
     [ -b "$backing" ]
@@ -58,7 +50,6 @@ case "$IMAGE_VERSION" in
         say "UPDATE $a $b"
         update "$b" ;;
     "$b")
-        systemctl start systemd-bless-boot.service
         [ -s "/boot/EFI/Linux/ArcaOS_$b.efi" ]
         if [ ! -e "$state/good-b" ]; then
             touch "$state/good-b"

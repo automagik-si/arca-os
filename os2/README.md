@@ -52,18 +52,21 @@ also removes the scheduled orchestrator and its unit files.
 From the server's KVM or live Linux console, run
 `scripts/arca-os2/hardware-intake.sh --sanitized`. Use root to include DMI
 and BMC details. For the OEM option ROM trust inventory, add
-`--cert-dir NEW_DIR` to export DER certificates from UEFI `dbDefault`.
+`--cert-dir DIR` to export DER certificates from UEFI `dbDefault`. Existing
+exports are preserved.
 Production CA tooling accepts selected OEM certificates via
 `provision-prod-ca.sh --extra-db-cert`. Check both `SetupMode` and
 `SecureBoot` before commissioning.
 
 The X11 BigTwin uses AST graphics for the BMC console and has explicit
-`ast`, `i2c_i801`, `skx_edac`, `vmd`, IPMI and SIOM driver coverage in the
-initrd and host. If intake shows the TPM resource manager is absent, enable
-TPM 2.0 in firmware or install the compatible physical module. Provisioning
-stops before changing the partition table until `/dev/tpmrm0` is available.
-The production profile requires TPM 2.0. A recovery-key-only profile would
-require a separate owner decision.
+`ast`, `skx_edac`, `vmd`, IPMI and SIOM driver coverage in the initrd and
+host, with `i2c_i801` built into the kernel for the Intel watchdog. If intake
+shows the TPM resource manager is absent, enable TPM 2.0 in firmware or
+install the compatible physical module. Provisioning
+stops before changing the partition table until `/dev/tpmrm0` is available
+and the SHA-256 PCR bank is allocated. Enable the bank in UEFI setup if
+intake reports it missing. A recovery-key-only profile would require a
+separate owner decision.
 
 The seed disk contains the 1 GiB ESP and the signed A slot. The initrd
 resolves the ESP's parent using the actual UEFI boot-loader device UUID. It
@@ -75,12 +78,17 @@ weight give the engine half of the remaining space when the disk is large
 enough. Padding remains unallocated. Rehearsal reduces state and the engine
 minimum to 4 GiB each.
 
+Both production and rehearsal use 1 MiB verity signature slots. This leaves
+room for the 16 KiB signature partition mkosi produces and meets the 4 MiB
+ceiling enforced by systemd's image tools. The 16 MiB draft size in RFC §6.3
+exceeds that ceiling.
+
 All writable Linux volumes enroll LUKS2 against PCR 7 and the signed PCR 11
 policy. Capture each recovery key when it appears on the local console and
 keep it in the operator's recovery store. Recover with trusted maintenance
 media and the corresponding key if TPM unlock becomes unavailable. The
-engine uses XFS with reflink and mounts with `exec,dev,nosuid`. Root and Arca
-state mount with `noexec,nodev,nosuid`.
+engine uses XFS with reflink and metadata CRCs and mounts with
+`exec,dev,nosuid`. Root and Arca state mount with `noexec,nodev,nosuid`.
 
 Arca runs as the `arca` user. The console requests a first-passkey setup code
 and shows the approval URL. For access from another device, commission
@@ -102,11 +110,13 @@ metadata and artifact verification, the native updater invokes
 transfers write the inactive data, hash and signature partitions first, then
 install a three-try UKI on the ESP. Boot assessment requires a responsive
 Arca socket, a read-only Firecracker helper probe through the Arca user,
-accessible KVM when advertised, and a correctly mounted engine. The native
-Arca client, its update window and promotion control are cross-repository
-integration points. The OS 2 image provides the staging and boot contract.
+accessible KVM when advertised, and a correctly mounted engine. A failed
+health check reboots an unblessed entry so systemd-boot can try again and fall
+back after three failures. The native Arca client, its update window and
+promotion control are cross-repository integration points. The OS 2 image
+provides the staging and boot contract.
 
-Run `scripts/arca-os2/test/validate-os2.sh` on HX470 and in the builder. For
+Run `scripts/arca-os2/test/validate-os2.sh` locally and in the builder. For
 the boot rehearsal, build versions A and B with `--rehearsal` and a greater
 version C with `--rehearsal-fail`, all using the test CA. Run
 `scripts/arca-os2/vm-test.sh A B C OVMF_CODE.secboot.fd OVMF_VARS.fd` with

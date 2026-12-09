@@ -42,7 +42,7 @@ while [[ $# -gt 0 ]]; do
 done
 case "$ca" in
     test) [[ -z $pin ]] || die 'fingerprints require --ca prod' ;;
-    prod) [[ -n $pin ]] || die '--ca prod requires --prod-fingerprints'; pin=$(realpath -e "$pin")
+    prod) [[ -n $pin ]] || die '--ca prod requires --prod-fingerprints'
           [[ $profile == bare-metal ]] || die 'rehearsals require the test CA' ;;
     *) die "unknown CA mode: $ca" ;;
 esac
@@ -137,9 +137,9 @@ mkosi -C "$media" --image-version "$version" --output-dir "$work/stage" \
     --workspace-dir "$work" --seed 31f81751-c23e-4f83-9450-3fb0f9dbd23a --source-date-epoch "$epoch" build
 # systemd 257 creates a 16 KiB signed partition; provisioning grows its GPT slot.
 signature=("$work/stage/ArcaOS_$version.usr-x86-64-verity-sig".*.raw)
-[[ ${#signature[@]} == 1 && -s ${signature[0]} && $(stat -c %s "${signature[0]}") -le $((16 * 1024**2)) ]] ||
+[[ ${#signature[@]} == 1 && -s ${signature[0]} && $(stat -c %s "${signature[0]}") -le $((1024**2)) ]] ||
     die 'unexpected verity signature partition'
-truncate -s 16M "${signature[0]}"
+truncate -s 1M "${signature[0]}"
 "$here/audit-build.sh" "$work/stage" "$version" "$media" "$work/initrd-artifacts/initrd.cpio.zst"
 cp -- "$kernel/kernel.info" "$work/stage/kernel.info"
 {

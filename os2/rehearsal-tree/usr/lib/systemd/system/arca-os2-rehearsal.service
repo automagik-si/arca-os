@@ -1,8 +1,10 @@
 [Unit]
 Description=Exercise Arca OS 2 updates and rollback in a test VM
-After=arca.service local-fs.target
+Requires=arca-boot-ok.service
+After=arca-boot-ok.service systemd-bless-boot.service
 RequiresMountsFor=/var/lib/arca-engine
 ConditionVirtualization=kvm
+ConditionPathExists=!/usr/lib/arca-os2/force-unhealthy
 
 [Service]
 Type=oneshot

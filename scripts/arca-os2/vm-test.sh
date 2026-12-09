@@ -87,7 +87,9 @@ if ! timeout 45m qemu-system-x86_64 -machine q35,smm=on,accel=kvm -cpu host -smp
     -device tpm-tis,tpmdev=tpm0; then
     die 'QEMU rehearsal timed out or failed'
 fi
-tr -d '\r' <"$work/serial.log" | sed -n 's/^ARCA_OS2_TEST //p' >"$work/proof"
+tr -d '\r' <"$work/serial.log" | sed -n \
+    -e 's/^ARCA_OS2_TEST //p' \
+    -e 's/^.*Arca boot health check failed for \([0-9]\{12\}\); rebooting unblessed boot$/FAILED_BOOT \1/p' >"$work/proof"
 cat "$work/proof"
 grep -qxF "TPM_UNLOCK $a" "$work/proof"
 grep -qxF "TPM_UNLOCK $b" "$work/proof"

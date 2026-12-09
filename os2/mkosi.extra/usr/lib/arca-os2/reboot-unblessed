@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+
+status=$(/usr/lib/systemd/systemd-bless-boot status)
+[ "$status" = indeterminate ] || exit 0
+
+. /usr/lib/os-release
+printf 'Arca boot health check failed for %s; rebooting unblessed boot\n' "$IMAGE_VERSION"
+systemctl --no-block reboot

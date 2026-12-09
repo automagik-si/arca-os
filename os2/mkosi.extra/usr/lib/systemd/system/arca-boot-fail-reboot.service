@@ -1,0 +1,8 @@
+[Unit]
+Description=Reboot an unblessed Arca boot after a failed health check
+RequiresMountsFor=/boot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/arca-os2/reboot-unblessed
+StandardOutput=journal+console

@@ -23,7 +23,7 @@ for name in usr-x86-64 usr-x86-64-verity usr-x86-64-verity-sig; do
     case "$name" in
         usr-x86-64) limit=$((3 * 1024**3)); usr=${files[0]} ;;
         usr-x86-64-verity) limit=$((256 * 1024**2)) ;;
-        *) limit=$((16 * 1024**2)) ;;
+        *) limit=$((1024**2)) ;;
     esac
     [[ $(stat -c %s "${files[0]}") -eq $limit ]] || die "$name does not fit its slot"
 done
@@ -51,8 +51,9 @@ zstd -dc "$initrd" | cpio --quiet -it >"$build/initrd-contents.txt"
 if grep -Eq '(^|/)(bin|sbin)/(apt[^/]*|dpkg[^/]*|python3[^/]*|sshd|incus[^/]*)$' "$build/initrd-contents.txt"; then
     die 'forbidden package tool or executable in the initrd'
 fi
-grep -E -x 'usr/lib/arca-os2/provision|\./usr/lib/arca-os2/provision' "$build/initrd-contents.txt" >/dev/null ||
-    die 'provisioning unit payload is absent from the UKI initrd'
+for file in usr/lib/arca-os2/provision usr/lib/arca-os2/mkfs/mkfs.xfs; do
+    grep -qxF -e "$file" -e "./$file" "$build/initrd-contents.txt" || die "$file is absent from the UKI initrd"
+done
 modules=$(sed -n '/^KernelInitrdModules=/,/^RemoveFiles=/{ /^        /p; }' "$media/mkosi.conf")
 for driver in $modules; do
     grep -qxF "$driver" "$build/modules.txt" || die "missing installed module $driver"
@@ -67,4 +68,3 @@ engine=$media/repart.d/50-arca-engine.conf
 grep -qxF 'Format=xfs' "$engine"
 grep -qxF 'MountPoint=/var/lib/arca-engine:exec,dev,nosuid' "$engine"
 grep -qxF 'Options=exec,dev,nosuid' "$media/mkosi.extra/usr/lib/systemd/system/var-lib-arca\x2dengine.mount"
-grep -qxF '# systemd-repart formats XFS with reflink=1.' "$engine"
