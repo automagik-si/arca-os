@@ -42,7 +42,10 @@ package manager executables and support files with `RemoveFiles=` before
 serializing `/usr`. The manifest gate rejects runtime packages such as Incus,
 LXC, QEMU, SSH servers and compilers. The final-tree gate checks for forbidden
 executables after package manager removal. A `gcc-N-base` runtime metadata
-package may appear in the manifest.
+package may appear in the manifest. Debian xfsprogs pulls Python for its
+optional scheduled scrub orchestrator. A post-install script purges those
+Python packages with dpkg while retaining the native XFS tools. The build
+also removes the scheduled orchestrator and its unit files.
 
 ## Hardware intake and first boot
 

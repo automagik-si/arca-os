@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+
+# Debian xfsprogs needs Python for xfs_scrub_all; mkfs.xfs and xfs_info are native.
+installed=$(dpkg-query --admindir="$BUILDROOT/var/lib/dpkg" -W -f='${db:Status-Abbrev}\t${binary:Package}\n')
+mapfile -t python_packages < <(awk '$1=="ii" && $2 ~ /^(lib)?python3([.-]|$)/ {print $2}' <<<"$installed")
+if (( ${#python_packages[@]} )); then
+    mkosi-chroot /usr/bin/dpkg --force-depends --purge "${python_packages[@]}"
+fi
