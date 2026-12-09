@@ -131,6 +131,11 @@ fi
 epoch=$(date -u -d "${version:0:4}-${version:4:2}-${version:6:2} ${version:8:2}:${version:10:2}" +%s)
 mkosi -C "$media" --image-version "$version" --output-dir "$work/stage" \
     --workspace-dir "$work" --package "$kernel_package" --seed 31f81751-c23e-4f83-9450-3fb0f9dbd23a --source-date-epoch "$epoch" build
+# systemd 257 creates a 16 KiB signed partition; provisioning grows its GPT slot.
+signature=("$work/stage/ArcaOS_$version.usr-x86-64-verity-sig".*.raw)
+[[ ${#signature[@]} == 1 && -s ${signature[0]} && $(stat -c %s "${signature[0]}") -le $((16 * 1024**2)) ]] ||
+    die 'unexpected verity signature partition'
+truncate -s 16M "${signature[0]}"
 "$here/audit-build.sh" "$work/stage" "$version" "$media"
 cp -- "$kernel/kernel.info" "$work/stage/kernel.info"
 {

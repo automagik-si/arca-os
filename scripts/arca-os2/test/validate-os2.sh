@@ -62,7 +62,8 @@ slots = [
 ]
 layout = [config(p, "Partition") for p in sorted((os2 / "repart.d").glob("*.conf"))]
 assert [(p["Label"], p["Type"], p["SizeMinBytes"]) for p in layout] == slots
-assert all(p["SizeMinBytes"] == p["SizeMaxBytes"] for p in layout[:-1])
+assert all(p["SizeMinBytes"] == p["SizeMaxBytes"] and p["Weight"] == "0" for p in layout[:-1])
+assert "SizeMinBytes" not in config(os2 / "mkosi.repart/12-usr-verity-sig.conf", "Partition")
 assert all(p["NoAuto"] == "yes" and "Format" not in p for p in layout[4:7])
 assert all(p["Encrypt"] == "tpm2" for p in layout[-3:])
 assert [p["MountPoint"] for p in layout[-3:]] == [
