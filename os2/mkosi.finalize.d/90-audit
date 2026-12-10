@@ -24,7 +24,7 @@ done
 tools=(systemd-cryptenroll systemd-cryptsetup systemd-boot.efi systemd-udevd systemd-networkd systemd-resolved
        systemd-timesyncd systemd-repart systemd-sysupdate systemd-cryptsetup systemd-sysext systemd-bless-boot
        nft ip wg mkfs.xfs xfs_info mkfs.ext4 mkfs.vfat cryptsetup modprobe findmnt
-       smartctl nvme ethtool mkfs.erofs ipmitool dmidecode lspci thin_check sfdisk)
+       smartctl nvme ethtool mkfs.erofs ipmitool dmidecode lspci thin_check sfdisk lvm dmsetup drbdadm drbdsetup)
 for tool in "${tools[@]}"; do
     case "$tool" in
         systemd-boot.efi) candidate=$(find "$root/usr/lib/systemd/boot/efi" -name 'systemd-bootx64.efi' -print -quit) ;;
@@ -39,6 +39,10 @@ find "${module_dir[0]}/kernel" -type f -name '*.ko*' -printf '%f\n' |
     sed -E 's/\.ko(\..*)?$//; s/-/_/g' > "$OUTPUTDIR/modules.txt"
 sed -E 's|.*/||; s/\.ko$//; s/-/_/g' "${module_dir[0]}/modules.builtin" >>"$OUTPUTDIR/modules.txt"
 sort -u -o "$OUTPUTDIR/modules.txt" "$OUTPUTDIR/modules.txt"
+# be2net runs from adapter flash and requests a file only for an operator's ethtool flash.
+be2net=$(find "${module_dir[0]}/kernel" -name 'be2net.ko*' -print -quit)
+[[ -n $be2net ]] || die 'missing be2net module'
+[[ -z $(modinfo -F firmware "$be2net") ]] || die 'be2net declares firmware; ship it and update this audit'
 (
     cd "$root/usr/lib/firmware"
     find . -type f -print0 | sort -z | xargs -0 -r sha256sum --

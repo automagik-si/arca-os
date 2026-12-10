@@ -13,8 +13,8 @@ FORBIDDEN = re.compile(
 NEEDED = {
     "systemd", "systemd-boot", "systemd-boot-efi", "udev", "systemd-repart",
     "systemd-container", "systemd-cryptsetup", "systemd-resolved",
-    "systemd-timesyncd", "nftables", "iproute2", "wireguard-tools", "xfsprogs",
-    "e2fsprogs", "dosfstools", "cryptsetup-bin", "kmod", "util-linux",
+    "systemd-timesyncd", "nftables", "iproute2", "wireguard-tools", "lvm2",
+    "drbd-utils", "xfsprogs", "e2fsprogs", "dosfstools", "cryptsetup-bin", "kmod", "util-linux",
     "smartmontools", "nvme-cli", "ethtool", "erofs-utils", "ipmitool",
     "dmidecode", "pciutils", "thin-provisioning-tools", "intel-microcode",
     "amd64-microcode", "firmware-linux", "firmware-bnx2x", "firmware-intel-misc",
