@@ -17,8 +17,11 @@ disk=/dev/$(lsblk -ndo PKNAME "$esp")
 [ "$(lsblk -ndo PARTN,PARTLABEL "$esp" | xargs)" = '1 esp' ] || die 'unexpected ESP partition'
 [ "$(cat /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c | od -An -tu1 -j4 -N1 | tr -d ' ')" = 1 ] ||
     die 'enable Secure Boot or enter UEFI setup mode to enroll the image keys'
-[ -c /dev/tpmrm0 ] || udevadm wait --timeout=30 /dev/tpmrm0 || die 'TPM 2.0 resource manager missing; enable or install TPM 2.0 before provisioning'
-[ -d /sys/class/tpm/tpm0/pcr-sha256 ] || die "TPM 2.0 SHA-256 PCR bank is not allocated; enable SHA-256 bank in UEFI setup before installing"
+
+# Refuses before any partitioning unless TPM 2.0 is usable or the image explicitly opted out of it.
+mode=$(/usr/lib/arca-os2/security-mode)
+profile=${mode% *}
+tpm2=${mode#* }
 
 mkdir -p /run/arca-os2 /run/udev/rules.d
 printf 'SUBSYSTEM=="block", ENV{ID_PART_ENTRY_UUID}=="%s", SYMLINK+="arca-os2-esp", OPTIONS+="db_persist"\n' \
@@ -30,22 +33,59 @@ printf '%s\n' "$disk" >/run/arca-os2/disk
 part() {
     lsblk -nrpo NAME,PARTN "$disk" | awk -v n="$1" '$2 == n { print $1 }'
 }
-if [ -z "$(part 10)" ]; then
-    pcr_key=/run/systemd/tpm2-pcr-public-key.pem
-    [ -s "$pcr_key" ] || pcr_key=/.extra/tpm2-pcr-public-key.pem
-    [ -s "$pcr_key" ] || die 'signed PCR public key missing from UKI'
+repart() {
     PATH="/usr/lib/arca-os2/mkfs:$PATH" SYSTEMD_REPART_MKFS_OPTIONS_XFS="-m reflink=1,crc=1" \
-    systemd-repart --dry-run=no --empty=refuse --definitions=/usr/lib/arca-os2/repart.d \
-        --tpm2-device=auto --tpm2-pcrs=7 --tpm2-public-key="$pcr_key" --tpm2-public-key-pcrs=11 "$disk"
+    systemd-repart --dry-run=no --empty=refuse "$@" "$disk"
+}
+if [ -z "$(part 10)" ]; then
+    if $tpm2; then
+        pcr_key=/run/systemd/tpm2-pcr-public-key.pem
+        [ -s "$pcr_key" ] || pcr_key=/.extra/tpm2-pcr-public-key.pem
+        [ -s "$pcr_key" ] || die 'signed PCR public key missing from UKI'
+        repart --definitions=/usr/lib/arca-os2/repart.d \
+            --tpm2-device=auto --tpm2-pcrs=7 --tpm2-public-key="$pcr_key" --tpm2-public-key-pcrs=11
+    else
+        printf '\nArca OS 2: no TPM 2.0; creating unencrypted volumes by explicit opt-in.\n' >/dev/console
+        repart --definitions=/usr/lib/arca-os2/repart-no-tpm2.d
+    fi
     udevadm settle --timeout=30
 fi
+
+# Image-supplied hooks may unlock a volume first, e.g. a future network-bound witness key.
+run_hooks() {
+    [ -d /usr/lib/arca-os/unlock-hook.d ] || return 0
+    for hook in /usr/lib/arca-os/unlock-hook.d/*; do
+        [ -f "$hook" ] && [ -x "$hook" ] || continue
+        ARCA_ENCRYPTION_PROFILE=$profile ARCA_TPM2_PRESENT=$tpm2 "$hook" "$1" "$2" >&2 ||
+            die "unlock hook ${hook##*/} failed for $1"
+        if [ -b "/dev/mapper/$1" ]; then
+            printf '%s\n' "${hook##*/}"
+            return 0
+        fi
+    done
+}
 
 unlock() {
     device=$(part "$1")
     name=$2
     [ -b "$device" ] || die "missing $name partition on boot disk"
     [ "$(lsblk -ndo PARTLABEL "$device")" = "$name" ] || die "unexpected label for $name"
+    hooked=$(run_hooks "$name" "$device")
+    if ! cryptsetup isLuks "$device"; then
+        [ -z "$hooked" ] || die "unlock hook mapped unencrypted $name"
+        [ "$profile" = no-tpm2-opt-in ] || die "$name is not encrypted and this image requires TPM 2.0 encryption"
+        modprobe dm_mod
+        dmsetup create "$name" --table "0 $(blockdev --getsz "$device") linear $device 0"
+        printf 'volume_%s=none-opt-in\n' "$name" >>/run/arca-os2/posture
+        return 0
+    fi
+    if [ -n "$hooked" ]; then
+        printf 'volume_%s=luks2-hook:%s\n' "$name" "$hooked" >>/run/arca-os2/posture
+        return 0
+    fi
+    $tpm2 || die "$name is TPM 2.0 encrypted but no TPM 2.0 is available"
     /usr/lib/systemd/systemd-cryptsetup attach "$name" "$device" - 'tpm2-device=auto,headless'
+    printf 'volume_%s=luks2-tpm2\n' "$name" >>/run/arca-os2/posture
     metadata=$(cryptsetup luksDump --dump-json-metadata "$device")
     if ! printf '%s\n' "$metadata" | grep -Eq '"type"[[:space:]]*:[[:space:]]*"systemd-recovery"'; then
         key=$(systemd-cryptenroll --unlock-tpm2-device=auto --recovery-key "$device" 2>/dev/null) ||
@@ -58,6 +98,11 @@ unlock() {
     fi
 }
 
+printf 'profile=%s\ntpm2_present=%s\n' "$profile" "$tpm2" >/run/arca-os2/posture
 unlock 8 root
 unlock 9 arca-state
 unlock 10 arca-engine
+# Never mix plaintext and encrypted data volumes.
+if grep -q '=none-opt-in$' /run/arca-os2/posture && grep -q '=luks2-' /run/arca-os2/posture; then
+    die 'refusing a disk that mixes encrypted and unencrypted volumes'
+fi

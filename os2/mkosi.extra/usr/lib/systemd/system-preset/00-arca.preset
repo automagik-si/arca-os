@@ -1,6 +1,8 @@
 enable arca.service
 enable arca-boot-ok.service
 enable arca-console.service
+enable arca-perimeter.service
+enable arca-security-profile.service
 enable var-lib-arca.mount
 enable var-lib-arca\x2dengine.mount
 enable systemd-networkd.service
@@ -12,3 +14,5 @@ disable console-getty.service
 disable systemd-sysupdate.timer
 disable systemd-sysupdate-reboot.timer
 disable systemd-repart.service
+disable nftables.service
+disable drbd.service
