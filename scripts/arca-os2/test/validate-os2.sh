@@ -39,6 +39,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 - "$repo" "$tmp" "$here" <<'PY'
 from configparser import ConfigParser
 import json
 from pathlib import Path
+import re
 import sys
 
 repo, tmp, scripts = map(Path, sys.argv[1:])
@@ -80,12 +81,48 @@ assert config(os2 / "rehearsal.d/40-arca-state.conf.d/10-size.conf", "Partition"
 assert config(os2 / "rehearsal.d/50-arca-engine.conf.d/10-size.conf", "Partition")["SizeMinBytes"] == "4G"
 provision = (os2 / "initrd-tree/usr/lib/arca-os2/provision").read_text()
 assert "--tpm2-pcrs=7" in provision and "--tpm2-public-key-pcrs=11" in provision
+opt_in = sorted((os2 / "no-tpm2.d").glob("*/*.conf"))
+assert [(p.parent.name, dict(config(p, "Partition"))) for p in opt_in] == [
+    (f"{name}.conf.d", {"encrypt": "off"}) for name in ("30-root", "40-arca-state", "50-arca-engine")
+]
+assert all((os2 / "repart.d" / p.parent.name.removesuffix(".d")).exists() for p in opt_in)
+assert "--definitions=/usr/lib/arca-os2/repart-no-tpm2.d" in provision
+assert 'die "$name is not encrypted and this image requires TPM 2.0 encryption"' in provision
+assert provision.index('[ "$profile" = no-tpm2-opt-in ] || die') < provision.index("dmsetup create")
+assert "refusing a disk that mixes encrypted and unencrypted volumes" in provision
+assert provision.index("run_hooks") < provision.index("systemd-cryptsetup attach")
 boot_ok = (os2 / "mkosi.extra/usr/lib/arca-os2/boot-ok").read_text()
 assert 'xfs_info "$engine"' in boot_ok and "reflink=1" in boot_ok
-assert provision.index("TPM 2.0 resource manager missing") < provision.index("systemd-repart --dry-run=no")
-assert provision.index("[ -d /sys/class/tpm/tpm0/pcr-sha256 ] || die") < provision.index("systemd-repart --dry-run=no")
+assert provision.index("/usr/lib/arca-os2/security-mode") < provision.index("systemd-repart --dry-run=no")
 assert 'SYSTEMD_REPART_MKFS_OPTIONS_XFS="-m reflink=1,crc=1"' in provision
 units = os2 / "mkosi.extra/usr/lib/systemd/system"
+preset = (units.parent / "system-preset/00-arca.preset").read_text().splitlines()
+assert {"enable arca-perimeter.service", "enable arca-security-profile.service",
+        "disable nftables.service", "disable drbd.service"} <= set(preset)
+assert config(units / "systemd-networkd.service.d/arca-perimeter.conf", "Unit")["Requires"] == "arca-perimeter.service"
+perimeter = config(units / "arca-perimeter.service", "Unit")
+assert "network-pre.target" in perimeter["Before"].split() and perimeter["DefaultDependencies"] == "no"
+assert "nft list table inet arca_perimeter" in (units.parents[1] / "arca-os2/boot-ok").read_text()
+
+rules = (units.parents[1] / "arca-os2/nftables/perimeter.nft").read_text()
+chain = [line.strip() for line in rules[rules.index("chain input {"):rules.index("chain fabric {")].splitlines()]
+chain = [line for line in chain if line and line != "}"]
+assert "type filter hook input priority filter; policy drop;" in chain
+pos = {line: index for index, line in enumerate(chain)}
+order = ['iif "lo" accept', 'ct state invalid counter drop comment "invalid"', "ct state established,related accept",
+         'ip saddr @banned_v4 counter drop comment "banned"', "iifname @fabric_ifaces jump fabric",
+         'tcp dport @admin_tcp counter drop comment "no admin ports"', "tcp dport @ingress_tcp accept",
+         "udp dport @ingress_udp accept", 'counter drop comment "default deny"']
+assert [pos[line] for line in order] == sorted(pos[line] for line in order)
+assert chain[-1] == 'counter drop comment "default deny"'
+for name in ("SYN flood", "port scan"):
+    assert sum(f'comment "{name}"' in line and "add @banned_v" in line and "limit rate over" in line
+               for line in chain) == 2
+sets = dict(re.findall(r"set (\w+) \{(.*?)\n\t\}", rules, re.S))
+assert all("elements" not in sets[name] for name in ("ingress_tcp", "ingress_udp", "fabric_ifaces", "fabric_tcp", "fabric_udp"))
+assert "elements = { 22, 7445 }" in sets["admin_tcp"]
+assert all("flags dynamic, timeout" in body for name, body in sets.items() if name.startswith(("banned", "syn", "probe")))
+assert not re.search(r"\b(22|ssh)\b[^\n]*accept", rules)
 assert config(units / r"var-lib-arca\x2dengine.mount", "Mount")["Options"] == "exec,dev,nosuid"
 assert config(units / "arca.service", "Service")["User"] == "arca"
 for name in ("arca.service", "arca-boot-ok.service"):
@@ -117,12 +154,15 @@ assert targets[-1]["TriesLeft"] == "3" and targets[-1]["PathRelativeTo"] == "boo
 
 mkosi = config(os2 / "mkosi.conf", "Content")
 assert "panic=10" in mkosi["KernelCommandLine"].split()
+assert mkosi["MicrocodeHost"] == "no"
+assert {"lvm2", "thin-provisioning-tools", "wireguard-tools", "drbd-utils", "nftables"} <= NEEDED
+assert "dmsetup" in config(os2 / "initrd/mkosi.conf", "Content")["Packages"].split()
 assert [mkosi[key] for key in ("Timezone", "Locale", "RootPassword", "RootShell")] == [
     "UTC", "C.UTF-8", "hashed:!", "/usr/bin/false",
 ]
 drivers = set(mkosi["KernelInitrdModules"].split())
 required = set("""
-ixgbe i40e ice mlx5_core mlx5_ib bnxt_en igb igc e1000e r8169 tg3 sfc virtio_net
+ixgbe i40e ice be2net mlx5_core mlx5_ib bnxt_en igb igc e1000e r8169 tg3 sfc virtio_net
 nvme nvme_core mpt3sas megaraid_sas smartpqi hpsa ahci sd_mod scsi_transport_sas vmd
 virtio_blk virtio_scsi dm_crypt dm_verity dm_thin_pool xfs ext4 erofs overlay
 kvm kvm_intel kvm_amd vhost_vsock vhost_net tun bridge nf_tables wireguard
@@ -135,20 +175,41 @@ settings = {
     "CONFIG_DRM_AST=m", "CONFIG_EDAC_SKX=m", "CONFIG_CRYPTO_AES_NI_INTEL=y", "CONFIG_CRYPTO_XTS=y",
     "CONFIG_CRYPTO_SHA256=y", "CONFIG_CRYPTO_SHA512=y", "CONFIG_MEMCG=y", "CONFIG_BPF_SYSCALL=y",
     "CONFIG_ITCO_WDT=y", "CONFIG_IPMI_WATCHDOG=m", "CONFIG_I2C_I801=y",
+    "CONFIG_NET_VENDOR_EMULEX=y", "CONFIG_BE2NET=m", "CONFIG_BE2NET_HWMON=y", "CONFIG_HWMON=y",
+    "CONFIG_BE2NET_BE2=y", "CONFIG_BE2NET_BE3=y", "CONFIG_BE2NET_LANCER=y", "CONFIG_BE2NET_SKYHAWK=y",
+    "CONFIG_BLK_DEV_DM=m", "CONFIG_DM_THIN_PROVISIONING=m", "CONFIG_WIREGUARD=m", "CONFIG_MICROCODE=y",
+    "CONFIG_NFT_CT=m", "CONFIG_NFT_LIMIT=m",
 }
 assert settings <= kernel, settings - kernel
+# The in-tree driver is DRBD 8.4; DRBD 9 is LINBIT's out-of-tree module.
+assert not any(line.startswith("CONFIG_BLK_DEV_DRBD=") for line in kernel)
+audit = (scripts / "audit-build.sh").read_text()
+assert 'python3 "$here/microcode.py" "$build/$prefix.efi"' in audit and "rbd amdgpu be2net" in audit
+assert "modinfo -F firmware" in (os2 / "mkosi.finalize.d/90-audit").read_text()
+
+pins = repo / "scripts/arca"
+tag = (pins / "arca.version").read_text().strip()
+assert re.fullmatch(r"v\d+\.\d+\.\d+", tag) and re.fullmatch(r"[0-9a-f]{40}", (pins / "arca.commit").read_text().strip())
+sums = dict(reversed(line.split("  ")) for line in (pins / "arca.SHA256SUMS").read_text().splitlines())
+assert all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in sums.values())
+assert {f"arca-{tag[1:]}-linux-x86_64", f"arca-{tag[1:]}-linux-aarch64"} <= set(sums)
 
 def write_manifest(name, packages):
     (tmp / name).write_text(json.dumps({"packages": [{"name": p} for p in sorted(packages)]}))
 
-write_manifest("good.json", NEEDED | {"apt", "dpkg", "gcc-14-base"})
+write_manifest("good.json", NEEDED | {"apt", "dpkg", "gcc-14-base", "libstdc++6", "dmeventd"})
 write_manifest("missing.json", NEEDED - {"systemd-repart"})
+for package in ("lvm2", "thin-provisioning-tools", "wireguard-tools", "drbd-utils"):
+    write_manifest(f"missing-{package}.json", NEEDED - {package})
 for forbidden in ("incus-osd", "lxc-utils", "docker.io", "containerd", "kubelet", "openssh-server",
                   "python3-minimal", "qemu-system-x86", "gcc-14", "clang-19"):
     write_manifest(f"{forbidden}.json", NEEDED | {forbidden})
 PY
 python3 "$here/audit.py" "$tmp/good.json"
 expect_failure 'missing required packages: systemd-repart' python3 "$here/audit.py" "$tmp/missing.json"
+for name in lvm2 thin-provisioning-tools wireguard-tools drbd-utils; do
+    expect_failure "missing required packages: $name" python3 "$here/audit.py" "$tmp/missing-$name.json"
+done
 for name in incus-osd lxc-utils docker.io containerd kubelet openssh-server python3-minimal qemu-system-x86 gcc-14 clang-19; do
     expect_failure "forbidden packages: $name" python3 "$here/audit.py" "$tmp/$name.json"
 done
@@ -165,13 +226,15 @@ unit_root=$tmp/unit-root
 mkdir -p "$unit_root/usr/lib/systemd" "$unit_root/etc" "$unit_root/usr/local/bin" "$unit_root/usr/lib/arca-os2"
 cp -a /usr/lib/systemd/system "$unit_root/usr/lib/systemd/"
 cp -a "$repo/os2/"{mkosi.extra,initrd-tree,rehearsal-tree}/usr/lib/systemd/system/. "$unit_root/usr/lib/systemd/system/"
-for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,provision,enrollment-console,rehearsal} usr/local/bin/arca usr/bin/test; do
+for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,provision,enrollment-console,rehearsal,perimeter,security-profile} \
+    usr/local/bin/arca usr/bin/test; do
     install -D -m0755 /usr/bin/true "$unit_root/$executable"
 done
 printf 'ID=debian\n' >"$unit_root/etc/os-release"
 systemd-analyze --root="$unit_root" verify --man=no --generators=no --recursive-errors=no \
     arca.service arca-boot-ok.service arca-boot-fail-reboot.service arca-console.service arca-os2-provision.service \
-    arca-os2-rehearsal.service boot.mount var-lib-arca.mount 'var-lib-arca\x2dengine.mount'
+    arca-os2-rehearsal.service arca-perimeter.service arca-security-profile.service \
+    boot.mount var-lib-arca.mount 'var-lib-arca\x2dengine.mount'
 
 mkdir "$tmp/bin"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$BOOT_STATUS"; exit "${BOOT_STATUS_EXIT:-0}"' >"$tmp/bin/bless-boot"
@@ -266,4 +329,146 @@ grep -Fxq 'tpm2_getcap properties-fixed' "$tmp/intake"
 grep -Fxq 'modprobe -a ipmi_si ipmi_devintf' "$tmp/intake"
 grep -Fxq 'ipmitool mc info' "$tmp/intake"
 cmp "$tmp/intake.der" "$tmp/existing-certs/dbDefault-2.der"
+
+# Encryption profile: only an explicit opt-in image without any TPM 2.0 device runs unencrypted.
+mkdir "$tmp/stub"
+printf '%s\n' '#!/bin/sh' 'exit 1' >"$tmp/stub/udevadm"
+chmod +x "$tmp/stub/udevadm"
+security_mode() {
+    local dir=$tmp/mode-$1-$2-$3
+    mkdir -p "$dir/tpm0"
+    [[ $1 == default ]] || printf '%s\n' "$1" >"$dir/profile"
+    [[ $2 == no-tpm ]] || touch "$dir/tpmrm0"
+    [[ $3 == no-bank ]] || mkdir "$dir/tpm0/pcr-sha256"
+    sed -e "s|/usr/lib/arca-os2/encryption-profile|$dir/profile|g" -e "s|\[ -c /dev/tpmrm0 \]|[ -e $dir/tpmrm0 ]|" \
+        -e "s|/sys/class/tpm/tpm0|$dir/tpm0|" "$repo/os2/initrd-tree/usr/lib/arca-os2/security-mode" >"$dir/run"
+    PATH="$tmp/stub:$PATH" sh "$dir/run"
+}
+expect_failure 'TPM 2.0 resource manager missing' security_mode default no-tpm no-bank
+expect_failure 'TPM 2.0 resource manager missing' security_mode tpm2 no-tpm no-bank
+expect_failure 'SHA-256 PCR bank is not allocated' security_mode no-tpm2-opt-in tpm no-bank
+expect_failure 'unknown encryption profile silent' security_mode silent no-tpm no-bank
+[[ $(security_mode default tpm bank) == 'tpm2 true' ]]
+[[ $(security_mode no-tpm2-opt-in tpm bank) == 'no-tpm2-opt-in true' ]]
+[[ $(security_mode no-tpm2-opt-in no-tpm bank) == 'no-tpm2-opt-in false' ]]
+expect_failure 'unknown encryption profile: none' "$here/build.sh" --encryption-profile none --check
+
+# Telemetry reports the posture the initrd recorded and never fails.
+printf '%s\n' '#!/bin/sh' 'echo /dev/mapper/usr' >"$tmp/stub/findmnt"
+printf '%s\n' '#!/bin/sh' 'echo "0 6291456 verity 1 /dev/sda2 /dev/sda3 4096 4096"' >"$tmp/stub/dmsetup"
+printf '%s\n' '#!/bin/sh' 'echo "root:!:20000:0:99999:7:::"' >"$tmp/stub/getent"
+chmod +x "$tmp/stub/"{findmnt,dmsetup,getent}
+security_profile() {
+    local root=$tmp/profile-$1
+    mkdir -p "$root/run/arca-os2" "$root/usr/lib/arca-os2" "$root/sys/firmware/efi/efivars" "$root/sys/class/tpm/tpm0"
+    printf '%s\n' "$2" >"$root/usr/lib/arca-os2/encryption-profile"
+    printf '%s\n' "${@:4}" >"$root/run/arca-os2/posture"
+    printf '\007\000\000\000\001' >"$root/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    if [[ $3 == tpm ]]; then
+        mkdir -p "$root/dev" "$root/sys/class/tpm/tpm0/pcr-sha256"
+        touch "$root/dev/tpmrm0"
+    fi
+    sed -e "s#/run/#$root/run/#g" -e "s#/sys/#$root/sys/#g" -e "s#/usr/lib/arca-os#$root/usr/lib/arca-os#g" \
+        -e "s#/usr/sbin/#$root/usr/sbin/#g" -e "s#/usr/bin/#$root/usr/bin/#g" \
+        -e "s#\[ -c /dev/tpmrm0 \]#[ -e $root/dev/tpmrm0 ]#" \
+        "$repo/os2/mkosi.extra/usr/lib/arca-os2/security-profile" >"$root/run.sh"
+    PATH="$tmp/stub:$PATH" sh "$root/run.sh" >"$root/log"
+    cat "$root/run/arca-os/security-profile.json"
+}
+security_profile opt-in no-tpm2-opt-in no-tpm profile=no-tpm2-opt-in tpm2_present=false \
+    volume_root=none-opt-in volume_arca-state=none-opt-in volume_arca-engine=none-opt-in >"$tmp/opt-in.json"
+jq -e '.profile == "no-tpm2-opt-in" and .encryption == "none-opt-in" and .tpm2_present == false and .verity
+    and .secure_boot and .uki_signed and .root_locked and (.ssh_server | not) and (.package_manager | not)
+    and (.warnings | index("data volumes are unencrypted by explicit no-tpm2-opt-in") != null)' "$tmp/opt-in.json" >/dev/null
+grep -q '^<4>Security warning: data volumes are unencrypted' "$tmp/profile-opt-in/log"
+security_profile sealed tpm2 tpm profile=tpm2 tpm2_present=true \
+    volume_root=luks2-tpm2 volume_arca-state=luks2-tpm2 volume_arca-engine=luks2-tpm2 >"$tmp/sealed.json"
+jq -e '.encryption == "luks2-tpm2" and .tpm2_present and .warnings == [] and .unlock_hooks == []' "$tmp/sealed.json" >/dev/null
+security_profile mixed no-tpm2-opt-in tpm profile=no-tpm2-opt-in tpm2_present=true \
+    volume_root=none-opt-in volume_arca-state=luks2-tpm2 >"$tmp/mixed.json"
+jq -e '.encryption == "mixed" and (.warnings | length) == 1' "$tmp/mixed.json" >/dev/null
+
+# Early microcode: both vendors as uncompressed cpio members, in .ucode or at the start of .initrd.
+python3 - "$tmp" <<'PY'
+import gzip
+from pathlib import Path
+import struct
+import sys
+
+out = Path(sys.argv[1])
+def newc(files):
+    data = b""
+    for name, body in list(files.items()) + [("TRAILER!!!", b"")]:
+        raw = name.encode() + b"\0"
+        head = b"070701" + b"".join(b"%08X" % v for v in (0, 0o100644, 0, 0, 1, 0, len(body), 0, 0, 0, 0, len(raw), 0))
+        data += head + raw + b"\0" * (-(110 + len(raw)) % 4) + body + b"\0" * (-len(body) % 4)
+    return data
+def intel(fix=True):
+    body = struct.pack("<9I", 1, 0x100, 0x20250101, 0x50657, 0, 1, 0xBF, 16, 64) + bytes(12) + bytes(range(16))
+    total = sum(struct.unpack("<16I", body[:64])) & 0xFFFFFFFF
+    return body[:16] + struct.pack("<I", (-total & 0xFFFFFFFF) if fix else 1) + body[20:]
+amd = struct.pack("<III", 0x00414D44, 0, 16) + bytes(16) + struct.pack("<II", 1, 32) + bytes(32)
+good = {"kernel/x86/microcode/GenuineIntel.bin": intel(), "kernel/x86/microcode/AuthenticAMD.bin": amd}
+(out / "ucode-good").write_bytes(newc(good) + b"\x28\xb5\x2f\xfd")
+(out / "ucode-no-amd").write_bytes(newc({k: v for k, v in good.items() if "AMD" not in k}))
+(out / "ucode-no-intel").write_bytes(newc({k: v for k, v in good.items() if "Intel" not in k}))
+(out / "ucode-checksum").write_bytes(newc({**good, "kernel/x86/microcode/GenuineIntel.bin": intel(False)}))
+(out / "ucode-amd").write_bytes(newc({**good, "kernel/x86/microcode/AuthenticAMD.bin": b"\0" * 32}))
+(out / "ucode-compressed").write_bytes(gzip.compress(newc(good)))
+def pe(sections):
+    table, blobs, offset = b"", b"", 0x200
+    for name, blob in sections.items():
+        table += name.ljust(8, b"\0") + struct.pack("<IIII", len(blob), 0x1000, len(blob), offset + len(blobs)) + bytes(16)
+        blobs += blob
+    head = b"MZ" + bytes(0x3A) + struct.pack("<I", 0x40) + b"PE\0\0" + struct.pack("<HH", 0x8664, len(sections))
+    head += bytes(12) + struct.pack("<HH", 0, 0x22) + table
+    return head.ljust(offset, b"\0") + blobs
+(out / "uki-good.efi").write_bytes(pe({b".linux": b"\0" * 8, b".ucode": newc(good), b".initrd": b"\x28\xb5\x2f\xfd"}))
+(out / "uki-none.efi").write_bytes(pe({b".linux": b"\0" * 8, b".initrd": b"\x28\xb5\x2f\xfd"}))
+PY
+python3 "$here/microcode.py" "$tmp/ucode-good" | grep -Fxq 'initrd: 1 Intel updates, 1 AMD patches'
+python3 "$here/microcode.py" "$tmp/uki-good.efi" | grep -Fxq '.ucode: 1 Intel updates, 1 AMD patches'
+expect_failure 'lacks an uncompressed early kernel/x86/microcode/AuthenticAMD.bin' python3 "$here/microcode.py" "$tmp/ucode-no-amd"
+expect_failure 'lacks an uncompressed early kernel/x86/microcode/GenuineIntel.bin' python3 "$here/microcode.py" "$tmp/ucode-no-intel"
+expect_failure 'Intel microcode checksum mismatch' python3 "$here/microcode.py" "$tmp/ucode-checksum"
+expect_failure 'invalid AMD microcode container' python3 "$here/microcode.py" "$tmp/ucode-amd"
+expect_failure 'initrd lacks an uncompressed early' python3 "$here/microcode.py" "$tmp/ucode-compressed"
+expect_failure '.initrd lacks an uncompressed early' python3 "$here/microcode.py" "$tmp/uki-none.efi"
+
+# Perimeter loader: the closed base loads first and only declared set elements are accepted.
+lib=$repo/os2/mkosi.extra/usr/lib/arca-os2
+printf '%s\n' '#!/bin/sh' 'printf "nft %s\n" "$*" >>"$NFT_CALLS"; [ "$2" != - ] || cat >>"$NFT_CALLS"' >"$tmp/stub/nft"
+chmod +x "$tmp/stub/nft"
+sed -e "s|/etc/arca-os/ingress-ports.nft|$tmp/ingress-ports.nft|" "$lib/perimeter" >"$tmp/perimeter"
+perimeter() { PATH="$tmp/stub:$PATH" NFT_CALLS=$tmp/nft-calls sh "$tmp/perimeter" "$@"; }
+perimeter start | grep -Fq 'perimeter is closed'
+[[ $(cat "$tmp/nft-calls") == "nft -f /usr/lib/arca-os2/nftables/perimeter.nft" ]]
+cp "$lib/nftables/ingress-ports.nft.example" "$tmp/ingress-ports.nft"
+: >"$tmp/nft-calls"
+perimeter reload >/dev/null
+grep -Fxq 'flush set inet arca_perimeter ingress_tcp' "$tmp/nft-calls"
+grep -Fxq 'add element inet arca_perimeter ingress_tcp { 443 }' "$tmp/nft-calls"
+for bad in 'flush ruleset' 'add rule inet arca_perimeter input accept' \
+    'add element inet arca_perimeter admin_tcp { 2222 }' 'add element inet arca_perimeter ingress_tcp { 443; flush ruleset }' \
+    'add element inet arca_perimeter ingress_tcp {'; do
+    printf '%s\n' "$bad" >"$tmp/ingress-ports.nft"
+    : >"$tmp/nft-calls"
+    expect_failure 'Rejected' perimeter reload
+    perimeter start | grep -Fq 'Rejected'
+    [[ $(cat "$tmp/nft-calls") == "nft -f /usr/lib/arca-os2/nftables/perimeter.nft" ]]
+done
+if [[ $(id -u) == 0 ]] && command -v nft >/dev/null; then
+    nft -c -f "$lib/nftables/perimeter.nft"
+    cat "$lib/nftables/perimeter.nft" "$lib/nftables/ingress-ports.nft.example" | nft -c -f -
+    "$here/test/perimeter-netns.sh"
+else
+    printf '%s\n' 'Perimeter nft -c and namespace tests need root; run this suite again as root'
+fi
+
+# Prod CA material must stay untouched by OS 2 changes when a base revision is given.
+if [[ -n ${ARCA_OS2_UNTOUCHED_BASE:-} ]]; then
+    git -C "$repo" diff --exit-code --stat "$ARCA_OS2_UNTOUCHED_BASE" -- incus-osd/certs incus-osd/internal/secureboot \
+        scripts/arca/inject-prod-ca.sh scripts/arca/prod-ca.py scripts/arca/provision-prod-ca.sh scripts/arca/test/prod-ca.sh \
+        doc/reference/arca-secure-boot.md
+fi
 printf '%s\n' 'Arca OS 2 validation passed'
