@@ -95,7 +95,8 @@ scripts/arca/vm-test.sh --project arcaos-dev --vm arcaos-tracer --from-builder a
 ```
 
 `build.sh` always runs `build-arca.sh` first, which builds `arca` at the tag in `arca.version` and refuses a tag that
-no longer points to the commit in `arca.commit`. With `--local-kernel <dir>`, the kernel build's debs go into
+no longer points to the commit in `arca.commit`. `arca.SHA256SUMS` is the release's published `SHA256SUMS` for that
+tag; check a downloaded release binary against it, for example in an Arca OS 2 artifact bundle. With `--local-kernel <dir>`, the kernel build's debs go into
 `mkosi.packages/` (mkosi's local repository) for that build only, and its `BUILDINFO` goes beside the image as
 `kernel.BUILDINFO`.
 
