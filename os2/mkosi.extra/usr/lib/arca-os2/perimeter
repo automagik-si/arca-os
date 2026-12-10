@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+
+base=/usr/lib/arca-os2/nftables/perimeter.nft
+declared=/etc/arca-os/ingress-ports.nft
+sets='ingress_tcp ingress_udp fabric_ifaces fabric_tcp fabric_udp'
+
+# Load the closed perimeter first so a bad declaration can never open the host.
+mode=${1:-}
+case "$mode" in
+    start) nft -f "$base" ;;
+    reload) ;;
+    *) printf 'usage: %s start|reload\n' "$0" >&2; exit 2 ;;
+esac
+if [ ! -e "$declared" ]; then
+    printf '%s\n' 'No declared ingress; the public perimeter is closed.'
+    exit 0
+fi
+
+reject() {
+    printf '<3>Rejected %s: %s; the previous declared ingress stays in force.\n' "$declared" "$1"
+    # At boot the closed base stays loaded and networking may start; a reload reports the failure.
+    if [ "$mode" = start ]; then
+        exit 0
+    fi
+    exit 1
+}
+names=$(printf '%s' "$sets" | tr ' ' '|')
+if grep -Evq -e '^[[:space:]]*(#.*)?$' \
+    -e "^[[:space:]]*add element inet arca_perimeter ($names) \{[^{};]*\}[[:space:]]*;?[[:space:]]*\$" "$declared"; then
+    reject 'only one-line add element statements for the declared sets are allowed'
+fi
+{
+    for set in $sets; do
+        printf 'flush set inet arca_perimeter %s\n' "$set"
+    done
+    cat "$declared"
+} | nft -f - || reject 'nft refused the declaration'
+printf 'Loaded declared ingress from %s.\n' "$declared"

@@ -1,0 +1,6 @@
+# Copy to /etc/arca-os/ingress-ports.nft and run: systemctl reload arca-perimeter.service
+# Only one-line add element statements for the declared sets are accepted.
+add element inet arca_perimeter ingress_tcp { 443 }
+add element inet arca_perimeter ingress_udp { 51820 }
+add element inet arca_perimeter fabric_ifaces { "wg0" }
+add element inet arca_perimeter fabric_tcp { 7000-7999 }

@@ -1,5 +1,5 @@
 [Unit]
-Description=Verify Arca and encrypted engine storage before blessing this boot
+Description=Verify Arca, the perimeter and engine storage before blessing this boot
 Wants=arca.service
 After=arca.service systemd-user-sessions.service
 RequiresMountsFor=/var/lib/arca-engine

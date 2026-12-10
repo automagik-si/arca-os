@@ -7,6 +7,7 @@ engine=/var/lib/arca-engine
 options=$(findmnt -n -M "$engine" -t xfs -o OPTIONS) || die 'engine is not mounted as XFS'
 case ",$options," in *,noexec,* | *,nodev,*) die 'engine requires exec,dev' ;; esac
 case ",$options," in *,nosuid,*) ;; *) die 'engine requires nosuid' ;; esac
+nft list table inet arca_perimeter >/dev/null || die 'the Layer 1 perimeter is not loaded'
 geometry=$(xfs_info "$engine") || die 'cannot read XFS geometry'
 printf '%s\n' "$geometry" | grep -Eq '(^|[[:space:]])reflink=1([[:space:],]|$)' || die 'engine requires XFS reflink=1'
 

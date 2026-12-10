@@ -1,0 +1,15 @@
+[Unit]
+Description=Arca OS Layer 1 public-IP perimeter
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/arca-os2/perimeter start
+ExecReload=/usr/lib/arca-os2/perimeter reload
+
+[Install]
+WantedBy=sysinit.target
