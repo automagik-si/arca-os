@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+
+base=/usr/lib/arca-os2/nftables/perimeter.nft
+declared=/etc/arca-os/ingress-ports.nft
+sets='ingress_tcp ingress_udp fabric_ifaces fabric_tcp fabric_udp'
+
+reject() {
+    printf '<3>Rejected %s: %s; the previous declared ingress stays in force.\n' "$declared" "$1"
+    # At boot the closed base stays loaded and networking may start; a reload reports the failure.
+    if [ "$mode" = start ]; then
+        exit 0
+    fi
+    exit 1
+}
+
+# Load the closed perimeter first so a bad declaration can never open the host.
+mode=${1:-}
+case "$mode" in
+    start) nft -f "$base" ;;
+    reload) ;;
+    *) printf 'usage: %s start|reload\n' "$0" >&2; exit 2 ;;
+esac
+# An absent file is an empty declaration; read the file once so the checked text is what loads.
+snapshot=
+if [ -e "$declared" ]; then
+    [ -f "$declared" ] || reject 'not a regular file'
+    snapshot=$(cat "$declared") || reject 'cannot read the declaration'
+fi
+names=$(printf '%s' "$sets" | tr ' ' '|')
+if printf '%s\n' "$snapshot" | grep -Ev -e '^[[:space:]]*(#.*)?$' \
+    -e "^[[:space:]]*add element inet arca_perimeter ($names) \{[^{};]*\}[[:space:]]*;?[[:space:]]*\$" >/dev/null; then
+    reject 'only one-line add element statements for the declared sets are allowed'
+fi
+{
+    for set in $sets; do
+        printf 'flush set inet arca_perimeter %s\n' "$set"
+    done
+    printf '%s\n' "$snapshot"
+} | nft -f - || reject 'nft refused the declaration'
+if [ -z "$snapshot" ]; then
+    printf '%s\n' 'No declared ingress; the public perimeter is closed.'
+else
+    printf 'Loaded declared ingress from %s.\n' "$declared"
+fi

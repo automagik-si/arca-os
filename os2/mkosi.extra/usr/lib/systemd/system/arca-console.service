@@ -1,6 +1,6 @@
 [Unit]
 Description=Arca enrollment console
-After=arca.service
+After=arca.service arca-security-profile.service
 Wants=arca.service
 ConditionPathExists=/dev/tty1
 

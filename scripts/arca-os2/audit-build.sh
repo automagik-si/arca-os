@@ -13,6 +13,7 @@ for suffix in raw efi initrd kernel-modules-initrd; do
     [[ -s $build/$prefix.$suffix ]] || die "missing split artifact $suffix"
 done
 sbverify --cert "$media/mkosi.crt" "$build/$prefix.efi"
+python3 "$here/microcode.py" "$build/$prefix.efi"
 sections=$(objdump -h "$build/$prefix.efi")
 for section in .pcrsig .pcrpkey; do
     grep -Fq "$section" <<<"$sections" || die "UKI lacks signed PCR section $section"
@@ -51,7 +52,15 @@ zstd -dc "$initrd" | cpio --quiet -it >"$build/initrd-contents.txt"
 if grep -Eq '(^|/)(bin|sbin)/(apt[^/]*|dpkg[^/]*|python3[^/]*|sshd|incus[^/]*)$' "$build/initrd-contents.txt"; then
     die 'forbidden package tool or executable in the initrd'
 fi
-for file in usr/lib/arca-os2/provision usr/lib/arca-os2/mkfs/mkfs.xfs; do
+opt_in=usr/lib/arca-os2/repart-no-tpm2.d/30-root.conf.d/10-no-tpm2.conf
+files=(usr/lib/arca-os2/provision usr/lib/arca-os2/security-mode usr/lib/arca-os2/encryption-profile
+       usr/lib/arca-os2/mkfs/mkfs.xfs usr/lib/arca-os2/repart.d/30-root.conf)
+case "$(cat "$media/initrd-tree/usr/lib/arca-os2/encryption-profile")" in
+    tpm2) ! grep -qF repart-no-tpm2.d "$build/initrd-contents.txt" || die 'tpm2 image carries unencrypted layouts' ;;
+    no-tpm2-opt-in) files+=("$opt_in") ;;
+    *) die 'unknown encryption profile' ;;
+esac
+for file in "${files[@]}"; do
     grep -qxF -e "$file" -e "./$file" "$build/initrd-contents.txt" || die "$file is absent from the UKI initrd"
 done
 modules=$(sed -n '/^KernelInitrdModules=/,/^RemoveFiles=/{ /^        /p; }' "$media/mkosi.conf")
@@ -59,7 +68,7 @@ for driver in $modules; do
     grep -qxF "$driver" "$build/modules.txt" || die "missing installed module $driver"
     grep -qxF "$driver" "$build/initrd-modules.txt" || die "missing initrd module $driver"
 done
-for driver in rbd amdgpu; do
+for driver in rbd amdgpu be2net; do
     grep -qxF "$driver" "$build/modules.txt" || die "missing installed module $driver"
 done
 grep -qxF 'firecracker_version=v1.18.0' "$build/arcapack.info"

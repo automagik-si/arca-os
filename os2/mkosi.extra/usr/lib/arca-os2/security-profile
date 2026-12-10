@@ -1,0 +1,84 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Report the node's security posture; this never fails the boot.
+set -u
+
+out=/run/arca-os/security-profile.json
+posture=/run/arca-os2/posture
+value() { sed -n "s/^$1=//p" "$posture" 2>/dev/null | tail -n 1; }
+
+profile=$(cat /usr/lib/arca-os2/encryption-profile 2>/dev/null || printf tpm2)
+# Classify encrypted versus plaintext volumes; the unlock method is reported per volume.
+methods=$(sed -n 's/^volume_[^=]*=//p' "$posture" 2>/dev/null | sort -u)
+states=$(printf '%s\n' "$methods" | sed -n 's/^luks2-.*/luks2/p; s/^none-opt-in$/none-opt-in/p' | sort -u)
+case "$states" in
+    '') encryption=unknown ;;
+    *"
+"*) encryption=mixed ;;
+    luks2) encryption=luks2-tpm2
+           [ "$methods" = luks2-tpm2 ] || encryption=luks2 ;;
+    *) encryption=$states ;;
+esac
+volumes=$(sed -n 's/^volume_//p' "$posture" 2>/dev/null)
+tpm2=false
+if [ -c /dev/tpmrm0 ] && [ -d /sys/class/tpm/tpm0/pcr-sha256 ]; then
+    tpm2=true
+fi
+secure_boot=false
+if [ "$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | tr -d ' ')" = 1 ]; then
+    secure_boot=true
+fi
+verity=false
+usr=$(findmnt -no SOURCE /usr 2>/dev/null)
+if [ -n "$usr" ] && dmsetup table "${usr##*/}" 2>/dev/null | awk '$3 == "verity" {found = 1} END {exit !found}'; then
+    verity=true
+fi
+root_locked=false
+case "$(getent shadow root | cut -d: -f2)" in
+    '!'* | '*'*) root_locked=true ;;
+esac
+present() {
+    for path in "$@"; do
+        [ ! -e "$path" ] || { printf true; return; }
+    done
+    printf false
+}
+ssh=$(present /usr/sbin/sshd /usr/bin/sshd /usr/sbin/dropbear)
+packages=$(present /usr/bin/apt /usr/bin/apt-get /usr/bin/dpkg)
+# Unlock hooks live in the signed initrd, so report the ones its posture says were used.
+hooks=$(printf '%s\n' "$methods" | sed -n 's/^luks2-hook://p')
+
+mkdir -p "${out%/*}"
+jq -n --arg profile "$profile" --arg encryption "$encryption" --arg recorded "$(value tpm2_present)" \
+    --argjson tpm2 "$tpm2" --argjson secure_boot "$secure_boot" --argjson verity "$verity" \
+    --argjson root_locked "$root_locked" --argjson ssh "$ssh" --argjson packages "$packages" --arg hooks "$hooks" --arg volumes "$volumes" '
+    {
+        schema: 1,
+        profile: $profile,
+        encryption: $encryption,
+        volumes: ($volumes | split("\n") | map(select(contains("="))) | map(split("=") | {(.[0]): .[1]}) | add // {}),
+        tpm2_present: $tpm2,
+        secure_boot: $secure_boot,
+        uki_signed: $secure_boot,
+        verity: $verity,
+        root_locked: $root_locked,
+        ssh_server: $ssh,
+        package_manager: $packages,
+        unlock_hooks: ($hooks | split("\n") | map(select(length > 0))),
+        warnings: ([
+            (select($encryption == "none-opt-in") | "data volumes are unencrypted by explicit no-tpm2-opt-in"),
+            (select($encryption == "unknown" or $encryption == "mixed") | "volume encryption could not be confirmed"),
+            (select($recorded != "" and ($recorded == "true") != $tpm2) | "TPM 2.0 presence changed since the initrd ran"),
+            (select($verity | not) | "/usr is not verified by dm-verity"),
+            (select($secure_boot | not) | "Secure Boot is disabled")
+        ])
+    }' >"$out.tmp" && mv "$out.tmp" "$out"
+chmod 0644 "$out" 2>/dev/null
+summary=$(jq -r '"Security profile: \(.profile), encryption \(.encryption), TPM 2.0 \(.tpm2_present), verity \(.verity), Secure Boot \(.secure_boot)"' "$out" 2>/dev/null)
+if jq -e '.warnings | length > 0' "$out" >/dev/null 2>&1; then
+    printf '<4>%s\n' "$summary"
+    jq -r '.warnings[] | "<4>Security warning: " + .' "$out"
+else
+    printf '%s\n' "$summary"
+fi
+exit 0

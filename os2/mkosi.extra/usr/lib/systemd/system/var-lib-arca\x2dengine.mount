@@ -1,5 +1,5 @@
 [Unit]
-Description=Encrypted Arca engine storage
+Description=Arca engine storage
 
 [Mount]
 What=/dev/mapper/arca-engine

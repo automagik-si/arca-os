@@ -44,6 +44,16 @@ cert=$bundle/certs/update-E1.crt
 mkdir -p "$tree"
 exec 9>"$tree/.publish.lock"
 flock -n 9 || die 'another publisher owns this tree'
+# Keep each encryption profile on its own tree so an update never changes the disk contract.
+encryption=$(sed -n 's/^encryption_profile=//p' "$build/ca.info")
+encryption=${encryption:-tpm2}
+if [[ ! -e $tree/.encryption-profile ]]; then
+    served=$encryption
+    [[ ! -e $tree/index.json ]] || served=tpm2
+    printf '%s\n' "$served" >"$tree/.encryption-profile"
+fi
+[[ $(cat "$tree/.encryption-profile") == "$encryption" ]] ||
+    die "this tree serves $(cat "$tree/.encryption-profile") images; publish $encryption builds to a separate tree"
 work=$(make_workdir publish)
 trap 'remove_workdir "$work"' EXIT
 export TMPDIR=$work

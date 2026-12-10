@@ -1,0 +1,11 @@
+[Unit]
+Description=Report the Arca OS security profile
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/arca-os2/security-profile
+
+[Install]
+WantedBy=multi-user.target

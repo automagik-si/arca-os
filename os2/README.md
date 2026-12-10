@@ -65,8 +65,8 @@ shows the TPM resource manager is absent, enable TPM 2.0 in firmware or
 install the compatible physical module. Provisioning
 stops before changing the partition table until `/dev/tpmrm0` is available
 and the SHA-256 PCR bank is allocated. Enable the bank in UEFI setup if
-intake reports it missing. A recovery-key-only profile would require a
-separate owner decision.
+intake reports it missing. Hosts that cannot have TPM 2.0 need the explicit
+opt-in profile described below.
 
 The seed disk contains the 1 GiB ESP and the signed A slot. The initrd
 resolves the ESP's parent using the actual UEFI boot-loader device UUID. It
@@ -83,8 +83,8 @@ room for the 16 KiB signature partition mkosi produces and meets the 4 MiB
 ceiling enforced by systemd's image tools. The 16 MiB draft size in RFC §6.3
 exceeds that ceiling.
 
-All writable Linux volumes enroll LUKS2 against PCR 7 and the signed PCR 11
-policy. Capture each recovery key when it appears on the local console and
+In the default `tpm2` profile all writable Linux volumes enroll LUKS2 against
+PCR 7 and the signed PCR 11 policy. Capture each recovery key when it appears on the local console and
 keep it in the operator's recovery store. Recover with trusted maintenance
 media and the corresponding key if TPM unlock becomes unavailable. The
 engine uses XFS with reflink and metadata CRCs and mounts with
@@ -95,6 +95,112 @@ and shows the approval URL. For access from another device, commission
 `/etc/arca/node.json` with the site's HTTPS approval origin and proxy or
 tailnet settings. The seed's default listener is loopback. The host uses
 passkey enrollment and has no console login.
+
+## Encryption profiles
+
+`build.sh --encryption-profile` takes `tpm2`, the default, or
+`no-tpm2-opt-in`. The profile is written into the signed UKI initrd, so it
+cannot be chosen at boot. Nothing selects the opt-in profile automatically.
+
+- `tpm2` refuses to provision or boot without `/dev/tpmrm0` and the SHA-256
+  PCR bank, and refuses any unencrypted data volume.
+- `no-tpm2-opt-in` still seals every volume with TPM 2.0 when the host has
+  a TPM 2.0 device. A TPM without the SHA-256 bank stops provisioning, as in
+  the default profile. Only a host without a TPM 2.0 device gets unencrypted
+  root, state and XFS reflink engine volumes, created from
+  `repart-no-tpm2.d`, which adds `Encrypt=off` drop-ins to the same layout.
+  The initrd maps them with dm-linear under the usual `/dev/mapper` names. A
+  disk that mixes encrypted and unencrypted volumes is refused. If a TPM 2.0
+  device appears later, unencrypted volumes are refused until the disk is
+  reprovisioned and sealed.
+
+The opt-in profile keeps the signed UKI, the signed dm-verity `/usr`, A/B
+rollback, the locked root account and the absence of SSH, shells and package
+managers. Publish each profile to its own update tree. `publish-build.sh`
+records the profile a tree serves in `.encryption-profile` and refuses the
+other one.
+
+`arca-security-profile.service` writes `/run/arca-os/security-profile.json`
+on every boot and logs a summary, with warnings at warning priority. The
+enrollment console prints it too. The fields are `profile`, `encryption`
+(`luks2-tpm2`, `luks2` when a hook unlocked any volume, `none-opt-in`,
+`mixed` or `unknown`), `volumes` with each volume's unlock method
+(`luks2-tpm2`, `luks2-hook:NAME` or `none-opt-in`), `tpm2_present`,
+`secure_boot`, `uki_signed`, `verity`, `root_locked`, `ssh_server`,
+`package_manager`, `unlock_hooks` (the hooks the initrd used) and
+`warnings`. The report
+never fails the boot.
+
+### Unlock hooks
+
+The initrd runs executables in `/usr/lib/arca-os/unlock-hook.d/` in lexical
+order before its built-in unlock, as `HOOK VOLUME DEVICE` for `root`,
+`arca-state` and `arca-engine`, with `ARCA_ENCRYPTION_PROFILE` and
+`ARCA_TPM2_PRESENT` set. Hooks ship only inside the signed UKI. A hook that
+exits 0 after creating `/dev/mapper/VOLUME` from a LUKS2 device has unlocked
+it, and provisioning records `luks2-hook:NAME`. A hook that exits 0 without
+creating it passes to the next hook or the TPM 2.0 unlock. A non-zero exit,
+or a hook that maps an unencrypted device, stops the boot. Today's images
+ship no hooks. A network-bound witness unlock will use this point.
+
+## Hardware support
+
+`be2net` covers Emulex OneConnect BE2, BE3, Lancer and Skyhawk adapters and
+is in the host and initrd module allowlists. The driver declares no
+`MODULE_FIRMWARE`. It runs from the adapter's flash and requests a file only
+when an operator flashes the adapter with `ethtool -f`, so the image ships no
+be2net firmware. The final-tree audit fails if the module goes missing or
+starts declaring firmware.
+
+`MicrocodeHost=no` makes mkosi pack every Intel and AMD microcode file from
+`intel-microcode` and `amd64-microcode` into an uncompressed cpio at
+`kernel/x86/microcode/GenuineIntel.bin` and `AuthenticAMD.bin`. With
+systemd 257 the UKI carries it in its `.ucode` section, which systemd-stub
+passes ahead of the initrd so the kernel loads it at early boot.
+`microcode.py` checks the built UKI, walks every Intel update and AMD patch
+container, and fails the build if either vendor is missing.
+
+## Storage and the Layer 1 perimeter
+
+The image includes `lvm2`, `thin-provisioning-tools`, `wireguard-tools` and
+`drbd-utils`. The kernel provides device-mapper, dm-thin and WireGuard.
+`drbd.service` is disabled because Arca manages DRBD resources explicitly.
+
+Debian Trixie ships `drbd-utils` 9.22.0, which drives both DRBD 8.4 and DRBD
+9 kernel modules, and no DRBD kernel module package. The in-tree
+`CONFIG_BLK_DEV_DRBD` driver in 6.18.65 is DRBD 8.4.11, not DRBD 9, so it
+stays disabled to avoid mixing the two. DRBD 9 comes from LINBIT's
+out-of-tree source. LINBIT added Linux 6.18 support in `drbd-9.3.0`. To ship
+it, build a pinned and checksummed `drbd-9.3.x` release in the builder with
+`make KDIR=` pointing at the configured 6.18.65 tree from
+`build-os2-kernel.sh`. Stage `drbd.ko` and `drbd_transport_tcp.ko` in the
+image tree under `mkosi.extra/usr/lib/modules/6.18.65-arca-os2/updates/`,
+or package them, and run `depmod` against the image's module tree in a
+post-install script. The image then carries the modules in the
+verity-protected `/usr`, with no compiler or DKMS in the image. Pair DRBD 9.3 features with a matching LINBIT
+`drbd-utils`.
+
+`arca-perimeter.service` loads `/usr/lib/arca-os2/nftables/perimeter.nft`
+before `network-pre.target`, and `systemd-networkd` requires it. The
+`inet arca_perimeter` input chain drops by default. It accepts loopback,
+established and related traffic, rate-limited essential ICMP and ICMPv6,
+neighbor discovery and DHCP client replies. It drops invalid connection
+state, SSH and the Arca approval port on every interface, fabric included,
+and sources in the timed ban sets.
+SYN bursts and repeated probes of closed ports put a source in a ban set for
+an hour. Only ports Arca declares are open. The forward and output paths are
+left to Arca.
+
+Declared ingress lives in `/etc/arca-os/ingress-ports.nft`, as one-line
+`add element inet arca_perimeter SET { ... }` statements for `ingress_tcp`,
+`ingress_udp`, `fabric_ifaces`, `fabric_tcp` and `fabric_udp`. The fabric
+sets open ports only on private WireGuard and storage interfaces. Without the
+file the perimeter is closed. `systemctl reload arca-perimeter.service`
+replaces the declared sets in one transaction, and clears them if the file
+was removed. A file with anything else is
+rejected and the previous sets stay in force. Boot assessment requires the
+perimeter table. See
+`mkosi.extra/usr/lib/arca-os2/nftables/ingress-ports.nft.example`.
 
 ## Updates and rehearsal
 
@@ -116,7 +222,9 @@ back after three failures. The native Arca client, its update window and
 promotion control are cross-repository integration points. The OS 2 image
 provides the staging and boot contract.
 
-Run `scripts/arca-os2/test/validate-os2.sh` locally and in the builder. For
+Run `scripts/arca-os2/test/validate-os2.sh` locally and in the builder. As
+root it also syntax-checks the perimeter with `nft -c` and exercises it in
+throwaway network namespaces with `perimeter-netns.sh`. For
 the boot rehearsal, build versions A and B with `--rehearsal` and a greater
 version C with `--rehearsal-fail`, all using the test CA. Run
 `scripts/arca-os2/vm-test.sh A B C OVMF_CODE.secboot.fd OVMF_VARS.fd` with
