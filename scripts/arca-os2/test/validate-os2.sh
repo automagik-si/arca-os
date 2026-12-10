@@ -88,6 +88,7 @@ assert [(p.parent.name, dict(config(p, "Partition"))) for p in opt_in] == [
 assert all((os2 / "repart.d" / p.parent.name.removesuffix(".d")).exists() for p in opt_in)
 assert "--definitions=/usr/lib/arca-os2/repart-no-tpm2.d" in provision
 assert 'die "$name is not encrypted and this image requires TPM 2.0 encryption"' in provision
+assert provision.index("! $tpm2 || die") < provision.index("dmsetup create")
 assert provision.index('[ "$profile" = no-tpm2-opt-in ] || die') < provision.index("dmsetup create")
 assert "refusing a disk that mixes encrypted and unencrypted volumes" in provision
 assert provision.index("run_hooks") < provision.index("systemd-cryptsetup attach")
@@ -110,8 +111,8 @@ chain = [line for line in chain if line and line != "}"]
 assert "type filter hook input priority filter; policy drop;" in chain
 pos = {line: index for index, line in enumerate(chain)}
 order = ['iif "lo" accept', 'ct state invalid counter drop comment "invalid"', "ct state established,related accept",
-         'ip saddr @banned_v4 counter drop comment "banned"', "iifname @fabric_ifaces jump fabric",
-         'tcp dport @admin_tcp counter drop comment "no admin ports"', "tcp dport @ingress_tcp accept",
+         'ip saddr @banned_v4 counter drop comment "banned"', 'tcp dport @admin_tcp counter drop comment "no admin ports"',
+         "iifname @fabric_ifaces jump fabric", "tcp dport @ingress_tcp accept",
          "udp dport @ingress_udp accept", 'counter drop comment "default deny"']
 assert [pos[line] for line in order] == sorted(pos[line] for line in order)
 assert chain[-1] == 'counter drop comment "default deny"'
@@ -387,6 +388,11 @@ jq -e '.encryption == "luks2-tpm2" and .tpm2_present and .warnings == [] and .un
 security_profile mixed no-tpm2-opt-in tpm profile=no-tpm2-opt-in tpm2_present=true \
     volume_root=none-opt-in volume_arca-state=luks2-tpm2 >"$tmp/mixed.json"
 jq -e '.encryption == "mixed" and (.warnings | length) == 1' "$tmp/mixed.json" >/dev/null
+security_profile hooked tpm2 tpm profile=tpm2 tpm2_present=true \
+    volume_root=luks2-hook:50-witness volume_arca-state=luks2-tpm2 volume_arca-engine=luks2-tpm2 >"$tmp/hooked.json"
+jq -e '.encryption == "luks2" and .warnings == [] and .unlock_hooks == ["50-witness"]
+    and .volumes == {"root": "luks2-hook:50-witness", "arca-state": "luks2-tpm2", "arca-engine": "luks2-tpm2"}' \
+    "$tmp/hooked.json" >/dev/null
 
 # Early microcode: both vendors as uncompressed cpio members, in .ucode or at the start of .initrd.
 python3 - "$tmp" <<'PY'
@@ -415,6 +421,12 @@ good = {"kernel/x86/microcode/GenuineIntel.bin": intel(), "kernel/x86/microcode/
 (out / "ucode-checksum").write_bytes(newc({**good, "kernel/x86/microcode/GenuineIntel.bin": intel(False)}))
 (out / "ucode-amd").write_bytes(newc({**good, "kernel/x86/microcode/AuthenticAMD.bin": b"\0" * 32}))
 (out / "ucode-compressed").write_bytes(gzip.compress(newc(good)))
+(out / "ucode-amd-truncated").write_bytes(newc({**good, "kernel/x86/microcode/AuthenticAMD.bin": amd + struct.pack("<III", 0x00414D44, 0, 4096)}))
+short = bytearray(intel())
+struct.pack_into("<I", short, 32, 80)
+struct.pack_into("<I", short, 16, 0)
+struct.pack_into("<I", short, 16, -sum(struct.unpack_from("<16I", short)) & 0xFFFFFFFF)
+(out / "ucode-intel-extended").write_bytes(newc({**good, "kernel/x86/microcode/GenuineIntel.bin": bytes(short) + bytes(16)}))
 def pe(sections):
     table, blobs, offset = b"", b"", 0x200
     for name, blob in sections.items():
@@ -433,6 +445,8 @@ expect_failure 'lacks an uncompressed early kernel/x86/microcode/GenuineIntel.bi
 expect_failure 'Intel microcode checksum mismatch' python3 "$here/microcode.py" "$tmp/ucode-checksum"
 expect_failure 'invalid AMD microcode container' python3 "$here/microcode.py" "$tmp/ucode-amd"
 expect_failure 'initrd lacks an uncompressed early' python3 "$here/microcode.py" "$tmp/ucode-compressed"
+expect_failure 'invalid AMD microcode container' python3 "$here/microcode.py" "$tmp/ucode-amd-truncated"
+expect_failure 'truncated Intel extended signature table' python3 "$here/microcode.py" "$tmp/ucode-intel-extended"
 expect_failure '.initrd lacks an uncompressed early' python3 "$here/microcode.py" "$tmp/uki-none.efi"
 
 # Perimeter loader: the closed base loads first and only declared set elements are accepted.
@@ -442,7 +456,8 @@ chmod +x "$tmp/stub/nft"
 sed -e "s|/etc/arca-os/ingress-ports.nft|$tmp/ingress-ports.nft|" "$lib/perimeter" >"$tmp/perimeter"
 perimeter() { PATH="$tmp/stub:$PATH" NFT_CALLS=$tmp/nft-calls sh "$tmp/perimeter" "$@"; }
 perimeter start | grep -Fq 'perimeter is closed'
-[[ $(cat "$tmp/nft-calls") == "nft -f /usr/lib/arca-os2/nftables/perimeter.nft" ]]
+[[ $(head -n 1 "$tmp/nft-calls") == "nft -f /usr/lib/arca-os2/nftables/perimeter.nft" ]]
+grep -Fxq 'flush set inet arca_perimeter ingress_tcp' "$tmp/nft-calls"
 cp "$lib/nftables/ingress-ports.nft.example" "$tmp/ingress-ports.nft"
 : >"$tmp/nft-calls"
 perimeter reload >/dev/null
@@ -457,6 +472,14 @@ for bad in 'flush ruleset' 'add rule inet arca_perimeter input accept' \
     perimeter start | grep -Fq 'Rejected'
     [[ $(cat "$tmp/nft-calls") == "nft -f /usr/lib/arca-os2/nftables/perimeter.nft" ]]
 done
+mkdir "$tmp/directory-declaration"
+sed -e "s|/etc/arca-os/ingress-ports.nft|$tmp/directory-declaration|" "$lib/perimeter" >"$tmp/perimeter-dir"
+: >"$tmp/nft-calls"
+expect_failure 'not a regular file' env PATH="$tmp/stub:$PATH" NFT_CALLS="$tmp/nft-calls" sh "$tmp/perimeter-dir" reload
+[[ ! -s $tmp/nft-calls ]]
+rm "$tmp/ingress-ports.nft"
+perimeter reload | grep -Fq 'perimeter is closed'
+grep -Fxq 'flush set inet arca_perimeter fabric_udp' "$tmp/nft-calls"
 if [[ $(id -u) == 0 ]] && command -v nft >/dev/null; then
     nft -c -f "$lib/nftables/perimeter.nft"
     cat "$lib/nftables/perimeter.nft" "$lib/nftables/ingress-ports.nft.example" | nft -c -f -

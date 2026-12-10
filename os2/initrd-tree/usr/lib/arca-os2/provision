@@ -74,6 +74,7 @@ unlock() {
     if ! cryptsetup isLuks "$device"; then
         [ -z "$hooked" ] || die "unlock hook mapped unencrypted $name"
         [ "$profile" = no-tpm2-opt-in ] || die "$name is not encrypted and this image requires TPM 2.0 encryption"
+        ! $tpm2 || die "$name is not encrypted but TPM 2.0 is present; reprovision the disk to seal it"
         modprobe dm_mod
         dmsetup create "$name" --table "0 $(blockdev --getsz "$device") linear $device 0"
         printf 'volume_%s=none-opt-in\n' "$name" >>/run/arca-os2/posture

@@ -110,7 +110,9 @@ cannot be chosen at boot. Nothing selects the opt-in profile automatically.
   root, state and XFS reflink engine volumes, created from
   `repart-no-tpm2.d`, which adds `Encrypt=off` drop-ins to the same layout.
   The initrd maps them with dm-linear under the usual `/dev/mapper` names. A
-  disk that mixes encrypted and unencrypted volumes is refused.
+  disk that mixes encrypted and unencrypted volumes is refused. If a TPM 2.0
+  device appears later, unencrypted volumes are refused until the disk is
+  reprovisioned and sealed.
 
 The opt-in profile keeps the signed UKI, the signed dm-verity `/usr`, A/B
 rollback, the locked root account and the absence of SSH, shells and package
@@ -121,9 +123,12 @@ other one.
 `arca-security-profile.service` writes `/run/arca-os/security-profile.json`
 on every boot and logs a summary, with warnings at warning priority. The
 enrollment console prints it too. The fields are `profile`, `encryption`
-(`luks2-tpm2`, `luks2-hook:NAME`, `none-opt-in`, `mixed` or `unknown`),
-`tpm2_present`, `secure_boot`, `uki_signed`, `verity`, `root_locked`,
-`ssh_server`, `package_manager`, `unlock_hooks` and `warnings`. The report
+(`luks2-tpm2`, `luks2` when a hook unlocked any volume, `none-opt-in`,
+`mixed` or `unknown`), `volumes` with each volume's unlock method
+(`luks2-tpm2`, `luks2-hook:NAME` or `none-opt-in`), `tpm2_present`,
+`secure_boot`, `uki_signed`, `verity`, `root_locked`, `ssh_server`,
+`package_manager`, `unlock_hooks` (the hooks the initrd used) and
+`warnings`. The report
 never fails the boot.
 
 ### Unlock hooks
@@ -168,10 +173,11 @@ stays disabled to avoid mixing the two. DRBD 9 comes from LINBIT's
 out-of-tree source. LINBIT added Linux 6.18 support in `drbd-9.3.0`. To ship
 it, build a pinned and checksummed `drbd-9.3.x` release in the builder with
 `make KDIR=` pointing at the configured 6.18.65 tree from
-`build-os2-kernel.sh`, install `drbd.ko` and `drbd_transport_tcp.ko` under
-`/usr/lib/modules/6.18.65-arca-os2/updates/`, and run `depmod`. The image
-then carries the modules in the verity-protected `/usr`, with no compiler or
-DKMS in the image. Pair DRBD 9.3 features with a matching LINBIT
+`build-os2-kernel.sh`. Stage `drbd.ko` and `drbd_transport_tcp.ko` in the
+image tree under `mkosi.extra/usr/lib/modules/6.18.65-arca-os2/updates/`,
+or package them, and run `depmod` against the image's module tree in a
+post-install script. The image then carries the modules in the
+verity-protected `/usr`, with no compiler or DKMS in the image. Pair DRBD 9.3 features with a matching LINBIT
 `drbd-utils`.
 
 `arca-perimeter.service` loads `/usr/lib/arca-os2/nftables/perimeter.nft`
@@ -179,7 +185,8 @@ before `network-pre.target`, and `systemd-networkd` requires it. The
 `inet arca_perimeter` input chain drops by default. It accepts loopback,
 established and related traffic, rate-limited essential ICMP and ICMPv6,
 neighbor discovery and DHCP client replies. It drops invalid connection
-state, SSH and the Arca approval port, and sources in the timed ban sets.
+state, SSH and the Arca approval port on every interface, fabric included,
+and sources in the timed ban sets.
 SYN bursts and repeated probes of closed ports put a source in a ban set for
 an hour. Only ports Arca declares are open. The forward and output paths are
 left to Arca.
@@ -189,9 +196,11 @@ Declared ingress lives in `/etc/arca-os/ingress-ports.nft`, as one-line
 `ingress_udp`, `fabric_ifaces`, `fabric_tcp` and `fabric_udp`. The fabric
 sets open ports only on private WireGuard and storage interfaces. Without the
 file the perimeter is closed. `systemctl reload arca-perimeter.service`
-replaces the declared sets in one transaction. A file with anything else is
+replaces the declared sets in one transaction, and clears them if the file
+was removed. A file with anything else is
 rejected and the previous sets stay in force. Boot assessment requires the
-perimeter table. See `nftables/ingress-ports.nft.example`.
+perimeter table. See
+`mkosi.extra/usr/lib/arca-os2/nftables/ingress-ports.nft.example`.
 
 ## Updates and rehearsal
 

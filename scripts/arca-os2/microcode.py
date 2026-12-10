@@ -49,6 +49,24 @@ def early_cpio(data: bytes) -> dict[str, bytes]:
     return files
 
 
+def check_intel_extended(blob: bytes, pos: int, datasize: int, totalsize: int) -> None:
+    ext, size = pos + 48 + datasize, totalsize - 48 - datasize
+    if not size:
+        return
+    if size < 20:
+        raise ValueError(f"truncated Intel extended signature table at byte {pos}")
+    count, _ = struct.unpack_from("<II", blob, ext)
+    if size != 20 + 12 * count:
+        raise ValueError(f"invalid Intel extended signature table at byte {pos}")
+    if sum(struct.unpack_from(f"<{size // 4}I", blob, ext)) & 0xFFFFFFFF:
+        raise ValueError(f"Intel extended signature checksum mismatch at byte {pos}")
+    sig, cksum, pf = (struct.unpack_from("<I", blob, pos + offset)[0] for offset in (12, 16, 24))
+    for index in range(count):
+        entry = struct.unpack_from("<III", blob, ext + 20 + 12 * index)
+        if (sig + pf + cksum - sum(entry)) & 0xFFFFFFFF:
+            raise ValueError(f"Intel extended signature {index} mismatch at byte {pos}")
+
+
 def check_intel(blob: bytes) -> int:
     count, pos = 0, 0
     while pos < len(blob):
@@ -61,6 +79,7 @@ def check_intel(blob: bytes) -> int:
             raise ValueError(f"invalid Intel microcode update at byte {pos}")
         if sum(struct.unpack_from(f"<{(datasize + 48) // 4}I", blob, pos)) & 0xFFFFFFFF:
             raise ValueError(f"Intel microcode checksum mismatch at byte {pos}")
+        check_intel_extended(blob, pos, datasize, totalsize)
         count, pos = count + 1, pos + totalsize
     if not count:
         raise ValueError("empty Intel microcode")
@@ -73,7 +92,7 @@ def check_amd(blob: bytes) -> int:
         if len(blob) - pos < 12:
             raise ValueError("truncated AMD microcode container")
         magic, kind, size = struct.unpack_from("<III", blob, pos)
-        if magic != AMD_MAGIC or kind != 0 or not size:
+        if magic != AMD_MAGIC or kind != 0 or not size or pos + 12 + size > len(blob):
             raise ValueError(f"invalid AMD microcode container at byte {pos}")
         pos += 12 + size
         while pos < len(blob) and struct.unpack_from("<I", blob, pos)[0] != AMD_MAGIC:

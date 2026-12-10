@@ -42,7 +42,8 @@ sort -u -o "$OUTPUTDIR/modules.txt" "$OUTPUTDIR/modules.txt"
 # be2net runs from adapter flash and requests a file only for an operator's ethtool flash.
 be2net=$(find "${module_dir[0]}/kernel" -name 'be2net.ko*' -print -quit)
 [[ -n $be2net ]] || die 'missing be2net module'
-[[ -z $(modinfo -F firmware "$be2net") ]] || die 'be2net declares firmware; ship it and update this audit'
+firmware=$(modinfo -F firmware "$be2net") || die 'cannot inspect the be2net module'
+[[ -z $firmware ]] || die 'be2net declares firmware; ship it and update this audit'
 (
     cd "$root/usr/lib/firmware"
     find . -type f -print0 | sort -z | xargs -0 -r sha256sum --

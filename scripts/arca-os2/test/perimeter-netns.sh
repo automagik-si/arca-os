@@ -94,7 +94,7 @@ cat >"$tmp/ingress-ports.nft" <<'NFT'
 # Declared by Arca.
 add element inet arca_perimeter ingress_tcp { 22, 443 }
 add element inet arca_perimeter fabric_ifaces { "fab0" }
-add element inet arca_perimeter fabric_tcp { 7000-7999 }
+add element inet arca_perimeter fabric_tcp { 22, 7000-7999 }
 NFT
 in_host sh "$tmp/perimeter" reload >/dev/null
 expect open 192.0.2.2 192.0.2.1 443
@@ -105,11 +105,19 @@ expect filtered 192.0.2.2 192.0.2.1 8080
 expect filtered 192.0.2.2 192.0.2.1 7000
 expect open 198.51.100.2 198.51.100.1 7000
 expect filtered 198.51.100.2 198.51.100.1 22
+expect filtered 198.51.100.2 198.51.100.1 7445
 
 printf 'flush ruleset\n' >"$tmp/ingress-ports.nft"
 if in_host sh "$tmp/perimeter" reload 2>/dev/null; then
     fail 'a declaration with arbitrary rules was accepted'
 fi
+expect open 192.0.2.2 192.0.2.1 443
+mv "$tmp/ingress-ports.nft" "$tmp/removed.nft"
+in_host sh "$tmp/perimeter" reload | grep -Fq 'perimeter is closed' || fail 'removed declaration'
+expect filtered 192.0.2.2 192.0.2.1 443
+expect filtered 198.51.100.2 198.51.100.1 7000
+printf '%s\n' 'add element inet arca_perimeter ingress_tcp { 443 }' >"$tmp/ingress-ports.nft"
+in_host sh "$tmp/perimeter" reload >/dev/null
 expect open 192.0.2.2 192.0.2.1 443
 
 in_peer python3 - <<'PY'

@@ -30,7 +30,7 @@ table inet arca_perimeter {
 		flags interval
 	}
 
-	# SSH and the Arca approval console never answer on a public address.
+	# SSH and the Arca approval console never answer on any address, fabric included.
 	set admin_tcp {
 		type inet_service
 		flags interval
@@ -99,8 +99,8 @@ table inet arca_perimeter {
 		udp sport 67 udp dport 68 meta nfproto ipv4 accept comment "DHCPv4 client"
 		ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept comment "DHCPv6 client"
 
-		iifname @fabric_ifaces jump fabric
 		tcp dport @admin_tcp counter drop comment "no admin ports"
+		iifname @fabric_ifaces jump fabric
 
 		tcp flags & (fin | syn | rst | ack) == syn update @syn_rate_v4 { ip saddr limit rate over 100/second burst 200 packets } add @banned_v4 { ip saddr } counter drop comment "SYN flood"
 		tcp flags & (fin | syn | rst | ack) == syn update @syn_rate_v6 { ip6 saddr limit rate over 100/second burst 200 packets } add @banned_v6 { ip6 saddr } counter drop comment "SYN flood"

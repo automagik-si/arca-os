@@ -8,12 +8,18 @@ posture=/run/arca-os2/posture
 value() { sed -n "s/^$1=//p" "$posture" 2>/dev/null | tail -n 1; }
 
 profile=$(cat /usr/lib/arca-os2/encryption-profile 2>/dev/null || printf tpm2)
-encryption=$(sed -n 's/^volume_[^=]*=//p' "$posture" 2>/dev/null | sort -u)
-case "$encryption" in
+# Classify encrypted versus plaintext volumes; the unlock method is reported per volume.
+methods=$(sed -n 's/^volume_[^=]*=//p' "$posture" 2>/dev/null | sort -u)
+states=$(printf '%s\n' "$methods" | sed -n 's/^luks2-.*/luks2/p; s/^none-opt-in$/none-opt-in/p' | sort -u)
+case "$states" in
     '') encryption=unknown ;;
     *"
 "*) encryption=mixed ;;
+    luks2) encryption=luks2-tpm2
+           [ "$methods" = luks2-tpm2 ] || encryption=luks2 ;;
+    *) encryption=$states ;;
 esac
+volumes=$(sed -n 's/^volume_//p' "$posture" 2>/dev/null)
 tpm2=false
 if [ -c /dev/tpmrm0 ] && [ -d /sys/class/tpm/tpm0/pcr-sha256 ]; then
     tpm2=true
@@ -39,16 +45,18 @@ present() {
 }
 ssh=$(present /usr/sbin/sshd /usr/bin/sshd /usr/sbin/dropbear)
 packages=$(present /usr/bin/apt /usr/bin/apt-get /usr/bin/dpkg)
-hooks=$(find /usr/lib/arca-os/unlock-hook.d -maxdepth 1 -type f -perm -u+x -printf '%f\n' 2>/dev/null | sort)
+# Unlock hooks live in the signed initrd, so report the ones its posture says were used.
+hooks=$(printf '%s\n' "$methods" | sed -n 's/^luks2-hook://p')
 
 mkdir -p "${out%/*}"
 jq -n --arg profile "$profile" --arg encryption "$encryption" --arg recorded "$(value tpm2_present)" \
     --argjson tpm2 "$tpm2" --argjson secure_boot "$secure_boot" --argjson verity "$verity" \
-    --argjson root_locked "$root_locked" --argjson ssh "$ssh" --argjson packages "$packages" --arg hooks "$hooks" '
+    --argjson root_locked "$root_locked" --argjson ssh "$ssh" --argjson packages "$packages" --arg hooks "$hooks" --arg volumes "$volumes" '
     {
         schema: 1,
         profile: $profile,
         encryption: $encryption,
+        volumes: ($volumes | split("\n") | map(select(contains("="))) | map(split("=") | {(.[0]): .[1]}) | add // {}),
         tpm2_present: $tpm2,
         secure_boot: $secure_boot,
         uki_signed: $secure_boot,
@@ -59,7 +67,6 @@ jq -n --arg profile "$profile" --arg encryption "$encryption" --arg recorded "$(
         unlock_hooks: ($hooks | split("\n") | map(select(length > 0))),
         warnings: ([
             (select($encryption == "none-opt-in") | "data volumes are unencrypted by explicit no-tpm2-opt-in"),
-            (select($encryption == "none-opt-in" and $tpm2) | "TPM 2.0 is now present; reprovision to seal the data volumes"),
             (select($encryption == "unknown" or $encryption == "mixed") | "volume encryption could not be confirmed"),
             (select($recorded != "" and ($recorded == "true") != $tpm2) | "TPM 2.0 presence changed since the initrd ran"),
             (select($verity | not) | "/usr is not verified by dm-verity"),
