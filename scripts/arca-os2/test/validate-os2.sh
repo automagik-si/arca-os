@@ -96,7 +96,7 @@ assert "refusing a disk that mixes encrypted and unencrypted volumes" in provisi
 assert provision.index("run_hooks") < provision.index("systemd-cryptsetup attach")
 boot_ok = (os2 / "mkosi.extra/usr/lib/arca-os2/boot-ok").read_text()
 assert 'xfs_info "$engine"' in boot_ok and "reflink=1" in boot_ok
-assert "runuser -u arca -- curl --silent --max-time 1 --unix-socket /run/arca/arca.sock" in boot_ok
+assert "runuser -u arca -- curl -q --silent --max-time 1 --unix-socket /run/arca/arca.sock" in boot_ok
 assert provision.index("/usr/lib/arca-os2/security-mode") < provision.index("systemd-repart --dry-run=no")
 assert 'SYSTEMD_REPART_MKFS_OPTIONS_XFS="-m reflink=1,crc=1"' in provision
 assert "efivars/SecureBoot" not in provision
@@ -300,6 +300,63 @@ ln -sf ../arca-os2-seed.service ../arca-perimeter.service "$unit_root/usr/lib/sy
 python3 "$here/test/unit-order.py" "$unit_root" multi-user.target --expect arca-os2-seed.service boot.mount \
     systemd-sysusers.service arca-perimeter.service network-pre.target systemd-networkd.service \
     systemd-tmpfiles-setup.service arca.service
+
+# boot-ok's socket probe ignores the arca account's .curlrc and fails on a truncated reply.
+ok=$tmp/boot-ok
+mkdir -p "$ok/bin" "$ok/home"
+printf '%s\n' 'request = "DELETE"' 'user-agent = "curlrc-fixture"' 'fail' >"$ok/home/.curlrc"
+printf 'flags\t\t: fpu\n' >"$ok/cpuinfo"
+printf '%s\n' '#!/bin/sh' 'printf "rw,nosuid,relatime\n"' >"$ok/bin/findmnt"
+printf '%s\n' '#!/bin/sh' 'printf "meta-data=fixture reflink=1\n"' >"$ok/bin/xfs_info"
+printf '%s\n' '#!/bin/sh' ':' >"$ok/bin/nft"
+printf '%s\n' '#!/bin/sh' ':' >"$ok/bin/sleep"
+printf '%s\n' '#!/bin/sh' 'shift 3' '[ "$1" != sudo ] || { printf "[]"; exit; }' 'exec env -u CURL_HOME -u XDG_CONFIG_HOME HOME="$FIXTURE_HOME" "$@"' >"$ok/bin/runuser"
+chmod +x "$ok/bin/"*
+sed -e 's|/proc/cpuinfo|"$CPUINFO_FIXTURE"|' -e 's|/run/arca/arca.sock|"$SOCKET_FIXTURE"|' \
+    "$repo/os2/mkosi.extra/usr/lib/arca-os2/boot-ok" >"$ok/boot-ok"
+cat >"$ok/server.py" <<'SERVER'
+import os, socket, sys
+path, mode, log = sys.argv[1:]
+server = socket.socket(socket.AF_UNIX)
+server.bind(path)
+server.listen()
+child = os.fork()
+if child:
+    with open(path + ".pid", "w") as out:
+        out.write(str(child))
+    os._exit(0)
+devnull = os.open(os.devnull, os.O_RDWR)
+for fd in (0, 1, 2):
+    os.dup2(devnull, fd)
+while True:
+    peer, _ = server.accept()
+    request = b""
+    while not request.endswith(b"\r\n\r\n"):
+        request += peer.recv(1)
+    with open(log, "ab") as out:
+        out.write(request)
+    reply = {"notfound": b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+             "truncated": b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort"}[mode]
+    peer.sendall(reply)
+    peer.close()
+SERVER
+boot_ok() {
+    local mode=$1
+    rm -f "$ok/sock" "$ok/sock.pid" "$ok/requests"
+    python3 "$ok/server.py" "$ok/sock" "$mode" "$ok/requests"
+    local result=0
+    PATH="$ok/bin:$PATH" FIXTURE_HOME="$ok/home" CPUINFO_FIXTURE="$ok/cpuinfo" SOCKET_FIXTURE="$ok/sock" \
+        sh "$ok/boot-ok" || result=$?
+    kill "$(cat "$ok/sock.pid")"
+    return "$result"
+}
+boot_ok notfound
+grep -q '^GET / ' "$ok/requests"
+if grep -Eqi '^DELETE|curlrc-fixture' "$ok/requests"; then
+    printf '%s\n' "boot-ok's curl read the arca account's .curlrc" >&2
+    exit 1
+fi
+expect_failure 'Arca socket did not answer' boot_ok truncated
 
 mkdir "$tmp/bin"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$BOOT_STATUS"; exit "${BOOT_STATUS_EXIT:-0}"' >"$tmp/bin/bless-boot"
