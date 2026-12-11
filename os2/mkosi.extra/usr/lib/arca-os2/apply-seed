@@ -3,6 +3,7 @@
 # Apply the ESP commissioning seed once, on the boot that provisioned the disk.
 set -eu
 umask 077
+export LC_ALL=C
 
 # The overrides exist for the test suite; the service sets none of them.
 root=${ARCA_SEED_ROOT:-}
@@ -11,7 +12,6 @@ perimeter=${ARCA_SEED_PERIMETER:-/usr/lib/arca-os2/perimeter}
 first_boot=$root/run/arca-os2/first-boot
 state=$root/var/lib/arca-os2
 applied=$state/.seed-applied
-network_name='^[0-7][0-9]-[A-Za-z0-9._-]+\.(network|netdev)$'
 host_name='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
 
 fail() {
@@ -40,6 +40,15 @@ fi
 # Ownership applies to the live system; a test root keeps the invoking user.
 live() { [ -z "$root" ]; }
 
+# Whole-name match for 00-79 networkd units; any other byte, including space or newline, is refused.
+unit_name() {
+    case "$1" in
+        *[!A-Za-z0-9._-]*) return 1 ;;
+        [0-7][0-9]-?*.network | [0-7][0-9]-?*.netdev) return 0 ;;
+    esac
+    return 1
+}
+
 # A regular file, not a symlink, of at most $2 bytes.
 check_file() {
     [ ! -L "$1" ] && [ -f "$1" ] || fail "${1#"$seed"/} is not a regular file"
@@ -47,7 +56,7 @@ check_file() {
 }
 
 # Validate every entry before writing anything.
-network=
+netdev=false
 for entry in "$seed"/* "$seed"/.*; do
     name=${entry##*/}
     case "$name" in
@@ -63,9 +72,11 @@ for entry in "$seed"/* "$seed"/.*; do
                     . | ..) continue ;;
                 esac
                 [ -e "$file" ] || [ -L "$file" ] || continue
-                printf '%s\n' "$base" | grep -Eqx "$network_name" || fail "network/$base is not an allowed unit name"
+                unit_name "$base" || fail "network/$base is not an allowed unit name"
                 check_file "$file" 16384
-                network="$network $base"
+                case "$base" in
+                    *.netdev) netdev=true ;;
+                esac
             done
             ;;
         ingress-ports.nft)
@@ -74,8 +85,9 @@ for entry in "$seed"/* "$seed"/.*; do
             ;;
         node.json)
             check_file "$entry" 65536
-            jq -e 'type == "object"' "$entry" >/dev/null 2>&1 || fail 'node.json is not a JSON object'
-            ! live || getent group arca >/dev/null || fail 'the arca group does not exist'
+            jq -se 'length == 1 and (.[0] | type == "object")' "$entry" >/dev/null 2>&1 ||
+                fail 'node.json is not a single JSON object'
+            getent group arca >/dev/null || fail 'the arca group does not exist'
             ;;
         hostname)
             check_file "$entry" 256
@@ -85,49 +97,61 @@ for entry in "$seed"/* "$seed"/.*; do
         *) fail "unexpected entry $name" ;;
     esac
 done
-
-own() {
-    ! live || chown "$1" "$2"
-}
-
-# Write next to the target, then rename, so a reader sees the old or new file.
-put() {
-    src=$1 dest=$2 mode=$3 owner=$4
-    install -d -m 0755 "${dest%/*}"
-    tmp=$dest.seed-tmp
-    rm -f "$tmp"
-    cp "$src" "$tmp"
-    chmod "$mode" "$tmp"
-    own "$owner" "$tmp"
-    if [ -L "$dest" ]; then
-        rm -f "$dest"
-    fi
-    mv -f "$tmp" "$dest"
-    installed="$installed ${dest#"$root"}"
-}
-
-installed=
-netdev_group=root
-if live && getent group systemd-network >/dev/null; then
-    netdev_group=systemd-network
+# networkd reads a netdev, which may hold a WireGuard key, through its group.
+if $netdev; then
+    getent group systemd-network >/dev/null || fail 'the systemd-network group does not exist'
 fi
-for base in $network; do
+
+network_dir=$root/etc/systemd/network
+cleanup() {
+    rm -f -- "$network_dir"/.arca-seed.?????? "$root"/etc/arca-os/.arca-seed.?????? \
+        "$root"/etc/arca/.arca-seed.?????? "$root"/etc/.arca-seed.??????
+}
+trap cleanup EXIT
+
+# Copy a file to a short temporary name next to its target, with its final mode and owner.
+stage() {
+    install -d -m 0755 "${2%/*}"
+    staged=$(mktemp "${2%/*}/.arca-seed.XXXXXX") || fail "cannot stage ${2#"$root"}"
+    if ! { cat -- "$1" >"$staged" && chmod "$3" "$staged" && { ! live || chown "$4" "$staged"; }; }; then
+        fail "cannot stage ${2#"$root"}"
+    fi
+}
+
+# Stage everything first, as (temporary, target) pairs, so a failure publishes nothing.
+set --
+for file in "$seed/network"/*; do
+    [ -e "$file" ] || continue
+    base=${file##*/}
+    unit_name "$base" || fail "network/$base is not an allowed unit name"
     case "$base" in
-        *.network) put "$seed/network/$base" "$root/etc/systemd/network/$base" 0644 root:root ;;
-        *.netdev) put "$seed/network/$base" "$root/etc/systemd/network/$base" 0640 "root:$netdev_group" ;;
+        *.network) stage "$file" "$network_dir/$base" 0644 root:root ;;
+        *) stage "$file" "$network_dir/$base" 0640 root:systemd-network ;;
     esac
+    set -- "$@" "$staged" "$network_dir/$base"
 done
 if [ -e "$seed/ingress-ports.nft" ]; then
-    put "$seed/ingress-ports.nft" "$root/etc/arca-os/ingress-ports.nft" 0644 root:root
+    stage "$seed/ingress-ports.nft" "$root/etc/arca-os/ingress-ports.nft" 0644 root:root
+    set -- "$@" "$staged" "$root/etc/arca-os/ingress-ports.nft"
 fi
 if [ -e "$seed/node.json" ]; then
-    put "$seed/node.json" "$root/etc/arca/node.json" 0640 root:arca
+    stage "$seed/node.json" "$root/etc/arca/node.json" 0640 root:arca
+    set -- "$@" "$staged" "$root/etc/arca/node.json"
 fi
 if [ -e "$seed/hostname" ]; then
-    put "$seed/hostname" "$root/etc/hostname" 0644 root:root
-    if [ -z "$root" ]; then
-        tr -d '\n' <"$seed/hostname" >/proc/sys/kernel/hostname
-    fi
+    stage "$seed/hostname" "$root/etc/hostname" 0644 root:root
+    set -- "$@" "$staged" "$root/etc/hostname"
+fi
+
+# Each rename replaces its target, even the tmpfiles node.json symlink, in one step.
+installed=
+while [ $# -gt 0 ]; do
+    mv -fT -- "$1" "$2"
+    installed="$installed ${2#"$root"}"
+    shift 2
+done
+if live && [ -e "$seed/hostname" ]; then
+    tr -d '\n' </etc/hostname >/proc/sys/kernel/hostname
 fi
 
 # Scrub the ESP copy, which may hold WireGuard private keys, before recording the seed as applied.
