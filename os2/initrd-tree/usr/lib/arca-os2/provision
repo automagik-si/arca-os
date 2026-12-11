@@ -23,8 +23,11 @@ secure_boot=${secure#* }
 
 # Refuses before any partitioning unless TPM 2.0 is usable or the image explicitly opted out of it.
 mode=$(/usr/lib/arca-os2/security-mode)
-profile=${mode% *}
 tpm2=${mode#* }
+profile=tpm2
+if [ -e /usr/lib/arca-os2/encryption-profile ]; then
+    profile=$(cat /usr/lib/arca-os2/encryption-profile)
+fi
 
 mkdir -p /run/arca-os2 /run/udev/rules.d
 if ! $secure_boot; then

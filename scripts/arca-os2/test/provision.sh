@@ -63,9 +63,13 @@ closed() {
 }
 
 # A fresh seed disk is provisioned and opens the window; unlocking then fails on the stub.
+printf 'no-tpm2-opt-in\n' >"$tmp/lib/encryption-profile"
 run 1 2 3 4
 provision
 [[ -e $tmp/run/arca-os2/first-boot && $(cat "$tmp/calls") == repart ]]
+grep -Fxq 'profile=no-tpm2-opt-in' "$tmp/run/arca-os2/posture"
+grep -Fxq 'tpm2_present=true' "$tmp/run/arca-os2/posture"
+rm "$tmp/lib/encryption-profile"
 # A failed listing, an unexpected layout or a failed provisioning keeps the window closed.
 run 1 2 3 4
 touch "$tmp/lsblk-fails"

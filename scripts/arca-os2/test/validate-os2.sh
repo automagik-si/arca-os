@@ -311,7 +311,7 @@ ln -s /run/lock "$tmp/lock-image/var/lock"
 BUILDROOT=$tmp/lock-image "$repo/os2/mkosi.prepare" final
 [[ -d $tmp/lock-image/var/lock && ! -L $tmp/lock-image/var/lock ]]
 BUILDROOT=$tmp/lock-image "$repo/os2/mkosi.postinst" final
-[[ $(readlink "$tmp/lock-image/var/lock") == ../run/lock && -d $tmp/lock-image/var/lock ]]
+[[ $(readlink "$tmp/lock-image/var/lock") == ../run/lock && ! -e $tmp/lock-image/run/lock ]]
 
 expect_failure '--ca prod requires --prod-fingerprints' "$here/build.sh" --ca prod --check
 mkdir "$tmp/pin-check"
@@ -387,11 +387,14 @@ chmod +x "$tmp/stub/udevadm"
 security_mode() {
     local dir entry
     dir=$(mktemp -d "$tmp/mode.XXXXXX")
-    mkdir -p "$dir/dev" "$dir/sys/class"
+    mkdir -p "$dir/dev" "$dir/sys/class" "$dir/acpi"
     [[ $1 == default ]] || printf '%s\n' "$1" >"$dir/profile"
     shift
     for entry in "$@"; do
-        if [[ $entry == */ ]]; then
+        if [[ $entry == *=* ]]; then
+            mkdir -p "$dir/${entry%/*}"
+            printf '%s\n' "${entry#*=}" >"$dir/${entry%%=*}"
+        elif [[ $entry == */ ]]; then
             mkdir -p "$dir/$entry"
         else
             mkdir -p "$dir/${entry%/*}"
@@ -401,19 +404,32 @@ security_mode() {
     sed -e "s|/usr/lib/arca-os2/encryption-profile|$dir/profile|g" -e "s|/dev|$dir/dev|g" \
         -e "s|/sys/class|$dir/sys/class|g" -e 's/\[ -c /[ -f /' \
         "$repo/os2/initrd-tree/usr/lib/arca-os2/security-mode" >"$dir/run"
-    PATH="$tmp/stub:$PATH" sh "$dir/run"
+    PATH="$tmp/stub:$PATH" ARCA_OS2_ACPI_TABLES_DIR="$dir/acpi" sh "$dir/run"
 }
+tpm1=sys/class/tpm/tpm0/tpm_version_major=1
+tpm2=sys/class/tpm/tpm0/tpm_version_major=2
+tpm1_result=$(security_mode no-tpm2-opt-in "$tpm1" dev/tpm0 acpi/TCPA 2>"$tmp/tpm1-warning")
+[[ $tpm1_result == 'no-tpm2-opt-in false' ]]
+grep -Fxq 'arca-os2-provision: TPM 1.2 chip(s) ignored under no-tpm2-opt-in; no TPM 2.0 present' "$tmp/tpm1-warning"
+expect_failure 'only TPM 1.2 found; TPM 2.0 required' security_mode default "$tpm1" dev/tpm0
+expect_failure 'TPM 2.0 resource manager missing' security_mode no-tpm2-opt-in "$tpm2" dev/tpm0
+expect_failure 'cannot read TPM version' security_mode no-tpm2-opt-in dev/tpm0
+expect_failure 'unknown TPM version' security_mode no-tpm2-opt-in sys/class/tpm/tpm0/tpm_version_major=3 dev/tpm0
+expect_failure 'firmware advertises ACPI TPM2 table but no TPM 2.0 kernel device bound; refusing plaintext fallback' \
+    security_mode no-tpm2-opt-in acpi/TPM2
+expect_failure 'firmware advertises ACPI TPM2 table' security_mode no-tpm2-opt-in "$tpm1" dev/tpm0 acpi/TPM2
+expect_failure 'TPM 1.2 chip has a TPM 2.0 resource manager' security_mode no-tpm2-opt-in "$tpm1" dev/tpmrm0
 expect_failure 'TPM 2.0 resource manager missing' security_mode default
-expect_failure 'TPM 2.0 resource manager missing' security_mode tpm2
-expect_failure 'TPM 2.0 resource manager missing' security_mode no-tpm2-opt-in sys/class/tpm/tpm0/
-expect_failure 'TPM 2.0 resource manager missing' security_mode no-tpm2-opt-in sys/class/tpm/tpm0/pcr-sha256/
-expect_failure 'TPM 2.0 resource manager missing' security_mode no-tpm2-opt-in dev/tpm0
-expect_failure 'SHA-256 PCR bank is not allocated' security_mode no-tpm2-opt-in dev/tpmrm1 sys/class/tpm/tpm1/
-expect_failure 'ambiguous TPM hardware' security_mode no-tpm2-opt-in dev/tpmrm1 sys/class/tpm/tpm0/pcr-sha256/
+expect_failure 'TPM 2.0 resource manager missing' security_mode no-tpm2-opt-in "$tpm2" sys/class/tpm/tpm0/pcr-sha256/
+expect_failure 'SHA-256 PCR bank is not allocated' security_mode no-tpm2-opt-in "$tpm2" dev/tpmrm0
+expect_failure 'cannot read TPM version' security_mode no-tpm2-opt-in "$tpm2" dev/tpmrm1 sys/class/tpm/tpm0/pcr-sha256/
+expect_failure 'ambiguous TPM hardware' security_mode no-tpm2-opt-in "$tpm2" sys/class/tpm/tpm1/tpm_version_major=2
+expect_failure 'ambiguous TPM hardware' security_mode no-tpm2-opt-in dev/tpm-foo
 SETTLE_RESULT=1 expect_failure 'could not settle TPM device discovery' security_mode no-tpm2-opt-in
 expect_failure 'unknown encryption profile silent' security_mode silent
-[[ $(security_mode default dev/tpmrm0 sys/class/tpm/tpm0/pcr-sha256/) == 'tpm2 true' ]]
-[[ $(security_mode no-tpm2-opt-in dev/tpm1 dev/tpmrm1 sys/class/tpm/tpm1/pcr-sha256/) == 'no-tpm2-opt-in true' ]]
+[[ $(security_mode default "$tpm2" dev/tpmrm0 sys/class/tpm/tpm0/pcr-sha256/) == 'tpm2 true' ]]
+[[ $(security_mode no-tpm2-opt-in "$tpm1" dev/tpm0 sys/class/tpm/tpm1/tpm_version_major=2 \
+    dev/tpm1 dev/tpmrm1 sys/class/tpm/tpm1/pcr-sha256/ acpi/TPM2) == 'tpm2 true' ]]
 [[ $(security_mode no-tpm2-opt-in sys/class/tpm/) == 'no-tpm2-opt-in false' ]]
 [[ $(security_mode no-tpm2-opt-in) == 'no-tpm2-opt-in false' ]]
 expect_failure 'unknown encryption profile: none' "$here/build.sh" --encryption-profile none --check
@@ -461,6 +477,10 @@ security_profile() {
     if [[ $3 == tpm ]]; then
         mkdir -p "$root/dev" "$root/sys/class/tpm/tpm1/pcr-sha256"
         touch "$root/dev/tpmrm1"
+    elif [[ $3 == tpm1 ]]; then
+        mkdir -p "$root/dev" "$root/sys/class/tpm/tpm0"
+        printf '1\n' >"$root/sys/class/tpm/tpm0/tpm_version_major"
+        touch "$root/dev/tpm0"
     fi
     sed -e "s#/run/#$root/run/#g" -e "s#/sys/#$root/sys/#g" -e "s#/usr/lib/arca-os#$root/usr/lib/arca-os#g" \
         -e "s#/usr/sbin/#$root/usr/sbin/#g" -e "s#/usr/bin/#$root/usr/bin/#g" \
@@ -469,7 +489,7 @@ security_profile() {
     PATH="$tmp/stub:$PATH" sh "$root/run.sh" >"$root/log"
     cat "$root/run/arca-os/security-profile.json"
 }
-security_profile opt-in no-tpm2-opt-in no-tpm profile=no-tpm2-opt-in tpm2_present=false \
+security_profile opt-in no-tpm2-opt-in tpm1 profile=no-tpm2-opt-in tpm2_present=false \
     volume_root=none-opt-in volume_arca-state=none-opt-in volume_arca-engine=none-opt-in >"$tmp/opt-in.json"
 jq -e '.profile == "no-tpm2-opt-in" and .encryption == "none-opt-in" and .tpm2_present == false and .verity
     and .secure_boot and .secure_boot_enforced and .uki_signed and .root_locked and (.ssh_server | not) and (.package_manager | not)

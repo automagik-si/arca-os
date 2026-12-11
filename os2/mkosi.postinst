@@ -4,6 +4,5 @@ set -eu
 
 # Restore Debian's runtime lock path after drbd-utils has unpacked.
 lock=${BUILDROOT:?}/var/lock
-install -d -m 1777 "$BUILDROOT/run/lock"
 rmdir "$lock"
 ln -s ../run/lock "$lock"
