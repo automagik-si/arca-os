@@ -51,10 +51,12 @@ layout() {
 part() {
     printf '%s\n' "$parts" | awk -v n="$1" 'NF == 2 && $2 == n { print $1 }'
 }
-repart() {
+# MakeDirectories= honours the umask; the new root's /etc and /var must stay world-readable.
+repart() (
+    umask 022
     PATH="/usr/lib/arca-os2/mkfs:$PATH" SYSTEMD_REPART_MKFS_OPTIONS_XFS="-m reflink=1,crc=1" \
     systemd-repart --dry-run=no --empty=refuse "$@" "$disk"
-}
+)
 layout
 case "$numbers" in
     '1 2 3 4')

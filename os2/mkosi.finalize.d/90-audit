@@ -16,6 +16,8 @@ for directory in bin sbin libexec; do
         -name 'kube*' -o -name dropbear -o -name 'sshd*' \) -print -quit)
     [[ -z $candidate ]] || die "forbidden executable: ${candidate#"$root"}"
 done
+writable=$(find "$root/usr" ! -type l -perm /022 -print -quit)
+[[ -z $writable ]] || die "group- or world-writable file: ${writable#"$root"}"
 for file in apt dpkg python3; do
     [[ ! -e $root/usr/lib/$file ]] || die "forbidden directory /usr/lib/$file"
 done
