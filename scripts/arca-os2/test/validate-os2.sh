@@ -161,6 +161,8 @@ for name in ("arca.service", "arca-boot-ok.service"):
 health = config(units / "arca-boot-ok.service", "Unit")
 assert "boot-complete.target" in health["Before"].split()
 assert config(units / "arca-boot-ok.service", "Install")["WantedBy"] == "multi-user.target"
+# An update keeps /etc, so the link ships in /usr for nodes enabled before WantedBy existed.
+assert (units / "multi-user.target.wants/arca-boot-ok.service").readlink() == Path("../arca-boot-ok.service")
 assert health["OnFailure"] == "arca-boot-fail-reboot.service"
 reboot = config(units / "arca-boot-fail-reboot.service", "Service")
 assert reboot["Type"] == "oneshot" and reboot["ExecStart"] == "/usr/lib/arca-os2/reboot-unblessed"
