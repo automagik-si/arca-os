@@ -14,20 +14,25 @@ Usage: build.sh [--ca test|prod] [--prod-fingerprints FILE] --check
        build.sh --version YYYYMMDDHHMM --artifacts DIR --out DIR --update-ed25519-pub PEM
                 [--ca test|prod] [--prod-fingerprints FILE] [--kernel-dir DIR]
                 [--rehearsal | --rehearsal-fail] [--encryption-profile tpm2|no-tpm2-opt-in]
+                [--secure-boot-profile required|no-secure-boot-opt-in]
 The default tpm2 profile refuses hosts without TPM 2.0. Only no-tpm2-opt-in may leave volumes
 unencrypted, and only on a host without a TPM 2.0 device.
+The default required profile refuses to provision or boot unless Secure Boot is enforcing.
+Only no-secure-boot-opt-in boots with Secure Boot off; it still signs the UKI and verity /usr.
 Run image builds as root in the Debian Trixie arcaos-builder. See os2/README.md.
 USAGE
 }
 
 ca=test pin='' version='' artifacts='' out='' kernel='' pub='' profile=bare-metal check=false encryption=tpm2
+secure=required
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --check) check=true; shift ;;
         --rehearsal) profile=rehearsal; shift ;;
         --rehearsal-fail) profile=rehearsal-fail; shift ;;
-        --ca|--prod-fingerprints|--version|--artifacts|--out|--kernel-dir|--update-ed25519-pub|--encryption-profile)
+        --ca|--prod-fingerprints|--version|--artifacts|--out|--kernel-dir|--update-ed25519-pub|--encryption-profile|\
+        --secure-boot-profile)
             [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 needs a value"
             case "$1" in
                 --ca) ca=$2 ;;
@@ -38,6 +43,7 @@ while [[ $# -gt 0 ]]; do
                 --kernel-dir) kernel=$2 ;;
                 --update-ed25519-pub) pub=$2 ;;
                 --encryption-profile) encryption=$2 ;;
+                --secure-boot-profile) secure=$2 ;;
             esac
             shift 2 ;;
         *) die "unknown argument: $1" ;;
@@ -52,6 +58,10 @@ esac
 case "$encryption" in
     tpm2 | no-tpm2-opt-in) ;;
     *) die "unknown encryption profile: $encryption" ;;
+esac
+case "$secure" in
+    required | no-secure-boot-opt-in) ;;
+    *) die "unknown secure boot profile: $secure" ;;
 esac
 
 if $check; then
@@ -98,7 +108,12 @@ install -d -m0755 "$efi"
 for var in PK KEK DB DBX; do
     install -m0644 "$certs/$var.auth" "$efi/$var.auth"
 done
-printf '\nsecure-boot-enroll force\n' >>"$media/mkosi.extra/boot/loader/loader.conf"
+# Required images force key enrollment; opt-in images keep it manual, even on a setup-mode VM.
+enroll=manual
+if [[ $secure == required ]]; then
+    enroll=force
+fi
+printf '\nsecure-boot-enroll %s\n' "$enroll" >>"$media/mkosi.extra/boot/loader/loader.conf"
 openssl pkey -pubin -in "$pub" -outform DER >"$work/update.der"
 [[ $(od -An -v -tx1 -N12 "$work/update.der" | tr -d ' \n') == 302a300506032b6570032100 &&
    $(stat -c %s "$work/update.der") == 44 ]] || die 'expected an Ed25519 public key'
@@ -135,7 +150,8 @@ for set in "${definitions[@]}"; do
 done
 for tree in initrd-tree mkosi.extra; do
     printf '%s\n' "$encryption" >"$media/$tree/usr/lib/arca-os2/encryption-profile"
-    chmod 0644 "$media/$tree/usr/lib/arca-os2/encryption-profile"
+    printf '%s\n' "$secure" >"$media/$tree/usr/lib/arca-os2/secure-boot-profile"
+    chmod 0644 "$media/$tree/usr/lib/arca-os2/"{encryption-profile,secure-boot-profile}
 done
 if [[ $profile == rehearsal* ]]; then
     cp -a "$media/rehearsal-tree/." "$media/mkosi.extra/"
@@ -160,7 +176,7 @@ truncate -s 1M "${signature[0]}"
 cp -- "$kernel/kernel.info" "$work/stage/kernel.info"
 {
     printf 'ca_mode=%s\nprofile=%s\nimage_version=%s\n' "$ca" "$profile" "$version"
-    printf 'encryption_profile=%s\n' "$encryption"
+    printf 'encryption_profile=%s\nsecure_boot_profile=%s\n' "$encryption" "$secure"
     printf 'update_ca_sha256=%s\n' "$(cert_hash "$certs/update-E1.crt")"
     printf 'update_ed25519_sha256=%s\n' "$(sha256sum "$work/update.der" | awk '{print $1}')"
 } >"$work/stage/ca.info"

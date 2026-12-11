@@ -96,14 +96,37 @@ boot_ok = (os2 / "mkosi.extra/usr/lib/arca-os2/boot-ok").read_text()
 assert 'xfs_info "$engine"' in boot_ok and "reflink=1" in boot_ok
 assert provision.index("/usr/lib/arca-os2/security-mode") < provision.index("systemd-repart --dry-run=no")
 assert 'SYSTEMD_REPART_MKFS_OPTIONS_XFS="-m reflink=1,crc=1"' in provision
+assert "efivars/SecureBoot" not in provision
+assert provision.index("/usr/lib/arca-os2/secure-boot-mode") < provision.index("systemd-repart --dry-run=no")
+assert "secure_boot_profile=%s\\nsecure_boot_at_initrd=%s" in provision
+assert provision.index("'1 2 3 4')") < provision.index("if $tpm2") < provision.index('[ -b "$(part 10)" ]') \
+    < provision.index(": >/run/arca-os2/first-boot")
+build = (scripts / "build.sh").read_text()
+assert "enroll=manual\nif [[ $secure == required ]]; then\n    enroll=force\nfi" in build
+assert "printf '\\nsecure-boot-enroll %s\\n' \"$enroll\"" in build
+esp = (os2 / "mkosi.repart/00-esp.conf").read_text()
+assert esp.index("CopyFiles=/efi:/") < esp.index("CopyFiles=/boot:/")
+assert 'rm -f -- "$BUILDROOT/efi/loader/loader.conf"' in (os2 / "mkosi.finalize.d/10-loader").read_text()
+assert "secure_boot_profile=" in (scripts / "audit-build.sh").read_text()
+assert 'python3 "$here/esp.py" "$build/$prefix.raw" loader/loader.conf' in (scripts / "audit-build.sh").read_text()
+assert '"$here/loader-policy.sh" "$build/loader.conf" "$media/mkosi.extra/boot/loader/loader.conf" "$enroll"' \
+    in (scripts / "audit-build.sh").read_text()
+assert "secure_boot_profile=" in (os2 / "mkosi.finalize.d/90-audit").read_text()
 units = os2 / "mkosi.extra/usr/lib/systemd/system"
 preset = (units.parent / "system-preset/00-arca.preset").read_text().splitlines()
-assert {"enable arca-perimeter.service", "enable arca-security-profile.service",
+assert {"enable arca-perimeter.service", "enable arca-security-profile.service", "enable arca-os2-seed.service",
         "disable nftables.service", "disable drbd.service"} <= set(preset)
 assert config(units / "systemd-networkd.service.d/arca-perimeter.conf", "Unit")["Requires"] == "arca-perimeter.service"
 perimeter = config(units / "arca-perimeter.service", "Unit")
 assert "network-pre.target" in perimeter["Before"].split() and perimeter["DefaultDependencies"] == "no"
 assert "nft list table inet arca_perimeter" in (units.parents[1] / "arca-os2/boot-ok").read_text()
+seed = config(units / "arca-os2-seed.service", "Unit")
+assert seed["DefaultDependencies"] == "no" and seed["ConditionPathExists"] == "/run/arca-os2/first-boot"
+assert seed["RequiresMountsFor"] == "/boot" and {"boot.mount", "systemd-sysusers.service"} <= set(seed["After"].split())
+assert {"arca-perimeter.service", "network-pre.target", "systemd-networkd.service", "systemd-tmpfiles-setup.service",
+        "arca.service"} <= set(seed["Before"].split())
+assert config(units / "arca-os2-seed.service", "Service")["Type"] == "oneshot"
+assert config(units / "arca-os2-seed.service", "Install")["WantedBy"] == "sysinit.target"
 
 rules = (units.parents[1] / "arca-os2/nftables/perimeter.nft").read_text()
 chain = [line.strip() for line in rules[rules.index("chain input {"):rules.index("chain fabric {")].splitlines()]
@@ -221,21 +244,35 @@ for name in bin/apt-get bin/gcc-14 bin/cc bin/c++ sbin/nested/x86_64-linux-gnu-g
     rm -- "$tmp/image/usr/$name"
 done
 expect_failure 'missing first-boot root password credential' env "BUILDROOT=$tmp/image" "$repo/os2/mkosi.finalize.d/90-audit"
+# Only the image loader.conf reaches the ESP, and it must set the enrollment mode.
+mkdir -p "$tmp/loader/boot/loader" "$tmp/loader/efi/loader"
+printf 'editor no\n' >"$tmp/loader/boot/loader/loader.conf"
+printf '#timeout 3\n' >"$tmp/loader/efi/loader/loader.conf"
+expect_failure 'sets no Secure Boot enrollment mode' env "BUILDROOT=$tmp/loader" "$repo/os2/mkosi.finalize.d/10-loader"
+printf 'secure-boot-enroll manual\n' >>"$tmp/loader/boot/loader/loader.conf"
+BUILDROOT=$tmp/loader "$repo/os2/mkosi.finalize.d/10-loader"
+[[ ! -e $tmp/loader/efi/loader/loader.conf && -s $tmp/loader/boot/loader/loader.conf ]]
 
 # systemd-analyze validates the units against a root containing executables and the host's dependency units.
 unit_root=$tmp/unit-root
 mkdir -p "$unit_root/usr/lib/systemd" "$unit_root/etc" "$unit_root/usr/local/bin" "$unit_root/usr/lib/arca-os2"
 cp -a /usr/lib/systemd/system "$unit_root/usr/lib/systemd/"
 cp -a "$repo/os2/"{mkosi.extra,initrd-tree,rehearsal-tree}/usr/lib/systemd/system/. "$unit_root/usr/lib/systemd/system/"
-for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,provision,enrollment-console,rehearsal,perimeter,security-profile} \
+for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,provision,enrollment-console,rehearsal,perimeter,security-profile,apply-seed} \
     usr/local/bin/arca usr/bin/test; do
     install -D -m0755 /usr/bin/true "$unit_root/$executable"
 done
 printf 'ID=debian\n' >"$unit_root/etc/os-release"
 systemd-analyze --root="$unit_root" verify --man=no --generators=no --recursive-errors=no \
     arca.service arca-boot-ok.service arca-boot-fail-reboot.service arca-console.service arca-os2-provision.service \
-    arca-os2-rehearsal.service arca-perimeter.service arca-security-profile.service \
+    arca-os2-rehearsal.service arca-perimeter.service arca-security-profile.service arca-os2-seed.service \
     boot.mount var-lib-arca.mount 'var-lib-arca\x2dengine.mount'
+# The seed runs between the ESP mount and the perimeter and network without an ordering cycle.
+mkdir -p "$unit_root/usr/lib/systemd/system/sysinit.target.wants"
+ln -sf ../arca-os2-seed.service ../arca-perimeter.service "$unit_root/usr/lib/systemd/system/sysinit.target.wants/"
+python3 "$here/test/unit-order.py" "$unit_root" multi-user.target --expect arca-os2-seed.service boot.mount \
+    systemd-sysusers.service arca-perimeter.service network-pre.target systemd-networkd.service \
+    systemd-tmpfiles-setup.service arca.service
 
 mkdir "$tmp/bin"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$BOOT_STATUS"; exit "${BOOT_STATUS_EXIT:-0}"' >"$tmp/bin/bless-boot"
@@ -354,6 +391,32 @@ expect_failure 'unknown encryption profile silent' security_mode silent no-tpm n
 [[ $(security_mode no-tpm2-opt-in no-tpm bank) == 'no-tpm2-opt-in false' ]]
 expect_failure 'unknown encryption profile: none' "$here/build.sh" --encryption-profile none --check
 
+# Secure Boot profile: only an explicit opt-in image boots without Secure Boot, and enforcing stays reported.
+secure_boot_mode() {
+    local dir=$tmp/secure-$1-$2
+    mkdir -p "$dir"
+    [[ $1 == default ]] || printf '%s\n' "$1" >"$dir/profile"
+    case "$2" in
+        on) printf '\007\000\000\000\001' >"$dir/SecureBoot" ;;
+        off) printf '\007\000\000\000\000' >"$dir/SecureBoot" ;;
+    esac
+    sed -e "s|/usr/lib/arca-os2/secure-boot-profile|$dir/profile|g" \
+        -e "s|/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c|$dir/SecureBoot|" \
+        "$repo/os2/initrd-tree/usr/lib/arca-os2/secure-boot-mode" >"$dir/run"
+    sh "$dir/run"
+}
+for profile in default required; do
+    for state in absent off; do
+        expect_failure 'enable Secure Boot or enter UEFI setup mode' secure_boot_mode "$profile" "$state"
+    done
+done
+expect_failure 'unknown secure boot profile silent' secure_boot_mode silent on
+[[ $(secure_boot_mode default on) == 'required true' ]]
+[[ $(secure_boot_mode no-secure-boot-opt-in absent) == 'no-secure-boot-opt-in false' ]]
+[[ $(secure_boot_mode no-secure-boot-opt-in off) == 'no-secure-boot-opt-in false' ]]
+[[ $(secure_boot_mode no-secure-boot-opt-in on) == 'no-secure-boot-opt-in true' ]]
+expect_failure 'unknown secure boot profile: silent' "$here/build.sh" --secure-boot-profile silent --check
+
 # Telemetry reports the posture the initrd recorded and never fails.
 printf '%s\n' '#!/bin/sh' 'echo /dev/mapper/usr' >"$tmp/stub/findmnt"
 printf '%s\n' '#!/bin/sh' 'echo "0 6291456 verity 1 /dev/sda2 /dev/sda3 4096 4096"' >"$tmp/stub/dmsetup"
@@ -364,7 +427,10 @@ security_profile() {
     mkdir -p "$root/run/arca-os2" "$root/usr/lib/arca-os2" "$root/sys/firmware/efi/efivars" "$root/sys/class/tpm/tpm0"
     printf '%s\n' "$2" >"$root/usr/lib/arca-os2/encryption-profile"
     printf '%s\n' "${@:4}" >"$root/run/arca-os2/posture"
-    printf '\007\000\000\000\001' >"$root/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    [[ -z ${SB_PROFILE:-} ]] || printf '%s\n' "$SB_PROFILE" >"$root/usr/lib/arca-os2/secure-boot-profile"
+    if [[ ${SB_STATE:-on} == on ]]; then
+        printf '\007\000\000\000\001' >"$root/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    fi
     if [[ $3 == tpm ]]; then
         mkdir -p "$root/dev" "$root/sys/class/tpm/tpm0/pcr-sha256"
         touch "$root/dev/tpmrm0"
@@ -384,7 +450,48 @@ jq -e '.profile == "no-tpm2-opt-in" and .encryption == "none-opt-in" and .tpm2_p
 grep -q '^<4>Security warning: data volumes are unencrypted' "$tmp/profile-opt-in/log"
 security_profile sealed tpm2 tpm profile=tpm2 tpm2_present=true \
     volume_root=luks2-tpm2 volume_arca-state=luks2-tpm2 volume_arca-engine=luks2-tpm2 >"$tmp/sealed.json"
-jq -e '.encryption == "luks2-tpm2" and .tpm2_present and .warnings == [] and .unlock_hooks == []' "$tmp/sealed.json" >/dev/null
+jq -e '.encryption == "luks2-tpm2" and .tpm2_present and .warnings == [] and .unlock_hooks == []
+    and .secure_boot_profile == "required" and .secure_boot' "$tmp/sealed.json" >/dev/null
+SB_PROFILE=no-secure-boot-opt-in SB_STATE=absent security_profile no-secure-boot tpm2 tpm profile=tpm2 tpm2_present=true \
+    secure_boot_profile=no-secure-boot-opt-in secure_boot_at_initrd=false \
+    volume_root=luks2-tpm2 volume_arca-state=luks2-tpm2 volume_arca-engine=luks2-tpm2 >"$tmp/no-secure-boot.json"
+jq -e '.secure_boot_profile == "no-secure-boot-opt-in" and (.secure_boot | not) and (.uki_signed | not)
+    and .encryption == "luks2-tpm2" and .warnings == ["Secure Boot is disabled by explicit no-secure-boot-opt-in"]' \
+    "$tmp/no-secure-boot.json" >/dev/null
+grep -q '^<4>Security warning: Secure Boot is disabled by explicit' "$tmp/profile-no-secure-boot/log"
+SB_STATE=absent security_profile secure-boot-off tpm2 tpm profile=tpm2 tpm2_present=true secure_boot_at_initrd=true \
+    volume_root=luks2-tpm2 volume_arca-state=luks2-tpm2 volume_arca-engine=luks2-tpm2 >"$tmp/secure-boot-off.json"
+jq -e '.secure_boot_profile == "required"
+    and .warnings == ["Secure Boot is disabled", "Secure Boot state changed since the initrd ran"]' \
+    "$tmp/secure-boot-off.json" >/dev/null
+SB_PROFILE=no-secure-boot-opt-in security_profile opt-in-enforcing tpm2 tpm profile=tpm2 tpm2_present=true \
+    secure_boot_profile=no-secure-boot-opt-in secure_boot_at_initrd=true \
+    volume_root=luks2-tpm2 volume_arca-state=luks2-tpm2 volume_arca-engine=luks2-tpm2 >"$tmp/opt-in-enforcing.json"
+jq -e '.secure_boot and .uki_signed and .warnings == []' "$tmp/opt-in-enforcing.json" >/dev/null
+
+# Publishing keeps each Secure Boot profile on its own update tree; trees from before the profile serve required.
+publish=$tmp/publish
+mkdir -p "$publish/ca/files" "$publish/build" "$publish/tree-required" "$publish/tree-legacy" "$publish/tree-opt-in"
+openssl req -new -x509 -key "$tmp/signing.key" -subj /CN=Publish-fixture -out "$publish/ca/files/update-E1.crt"
+publish_build() {
+    {
+        printf 'ca_mode=test\nprofile=bare-metal\nimage_version=202601010001\nencryption_profile=tpm2\n'
+        printf 'secure_boot_profile=%s\n' "$1"
+        printf 'update_ca_sha256=%s\n' "$(openssl x509 -in "$publish/ca/files/update-E1.crt" -outform DER | sha256sum | cut -d' ' -f1)"
+        printf 'update_ed25519_sha256=%s\n' "$(openssl pkey -in "$tmp/signing.key" -pubout -outform DER | sha256sum | cut -d' ' -f1)"
+    } >"$publish/build/ca.info"
+    (cd "$publish/build" && sha256sum ca.info >SHA256SUMS)
+}
+publish() { ARCA_TEST_CA_DIR=$publish/ca "$here/publish-build.sh" "$publish/build" "$publish/$1" testing "$tmp/signing.key"; }
+printf 'required\n' >"$publish/tree-required/.secure-boot-profile"
+printf '{}\n' >"$publish/tree-legacy/index.json"
+printf 'no-secure-boot-opt-in\n' >"$publish/tree-opt-in/.secure-boot-profile"
+publish_build no-secure-boot-opt-in
+expect_failure 'this tree serves required Secure Boot images; publish no-secure-boot-opt-in builds' publish tree-required
+expect_failure 'this tree serves required Secure Boot images; publish no-secure-boot-opt-in builds' publish tree-legacy
+[[ $(cat "$publish/tree-legacy/.secure-boot-profile") == required ]]
+publish_build required
+expect_failure 'this tree serves no-secure-boot-opt-in Secure Boot images; publish required builds' publish tree-opt-in
 security_profile mixed no-tpm2-opt-in tpm profile=no-tpm2-opt-in tpm2_present=true \
     volume_root=none-opt-in volume_arca-state=luks2-tpm2 >"$tmp/mixed.json"
 jq -e '.encryption == "mixed" and (.warnings | length) == 1' "$tmp/mixed.json" >/dev/null
@@ -449,10 +556,103 @@ expect_failure 'invalid AMD microcode container' python3 "$here/microcode.py" "$
 expect_failure 'truncated Intel extended signature table' python3 "$here/microcode.py" "$tmp/ucode-intel-extended"
 expect_failure '.initrd lacks an uncompressed early' python3 "$here/microcode.py" "$tmp/uki-none.efi"
 
+# The build audit reads loader.conf from the emitted ESP: a GPT disk holding a FAT32 ESP with a long file name.
+if command -v mkfs.fat >/dev/null && command -v fsck.fat >/dev/null; then
+    truncate -s 64M "$tmp/esp.fat"
+    mkfs.fat -F 32 -s 1 "$tmp/esp.fat" >/dev/null
+    python3 - "$tmp/esp.fat" "$tmp/disk.raw" "$tmp/esp-bad-lfn.fat" "$tmp/disk-bad-lfn.raw" \
+        "$tmp/disk-reserved-lfn.raw" <<'PY'
+import struct, sys
+fat = bytearray(open(sys.argv[1], "rb").read())
+reserved, fats = struct.unpack_from("<H", fat, 14)[0], fat[16]
+fat_size, root = struct.unpack_from("<II", fat, 36)[0], struct.unpack_from("<I", fat, 44)[0]
+data = (reserved + fats * fat_size) * 512
+def end(cluster):
+    for copy in range(fats):
+        struct.pack_into("<I", fat, (reserved + copy * fat_size) * 512 + 4 * cluster, 0x0FFFFFFF)
+def put(cluster, entries):
+    at = data + (cluster - 2) * 512
+    while fat[at]:
+        at += 32
+    fat[at:at + len(entries)] = entries
+    end(cluster)
+    return at
+def short(name, attributes, cluster, size):
+    return name.encode() + bytes([attributes]) + bytes(8) + struct.pack("<H", cluster >> 16) + bytes(4) + struct.pack("<HI", cluster & 0xFFFF, size)
+def checksum(name):
+    total = 0
+    for byte in name.encode():
+        total = (((total & 1) << 7) + (total >> 1) + byte) & 0xFF
+    return total
+text = b"default ArcaOS_*\ntimeout 3\neditor no\n\nsecure-boot-enroll manual\n"
+chars = "loader.conf".encode("utf-16-le") + b"\0\0" + b"\xff" * 4
+lfn = bytes([0x41]) + chars[:10] + bytes([0x0F, 0, checksum("LOADER~1CON")]) + chars[10:22] + bytes(2) + chars[22:26]
+put(root, short("LOADER     ", 0x10, 3, 0))
+put(3, short(".          ", 0x10, 3, 0) + short("..         ", 0x10, 0, 0))
+lfn_at = put(3, lfn + short("LOADER~1CON", 0x20, 4, len(text)))
+fat[data + 2 * 512:data + 2 * 512 + len(text)] = text
+end(4)
+struct.pack_into("<II", fat, 512 + 488, 0xFFFFFFFF, 0xFFFFFFFF)
+open(sys.argv[1], "wb").write(fat)
+def gpt(image):
+    disk = bytearray(2048 * 512) + image + bytearray(34 * 512)
+    struct.pack_into("<8s", disk, 512, b"EFI PART")
+    struct.pack_into("<QII", disk, 512 + 72, 2, 128, 128)
+    disk[1024:1040] = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
+    struct.pack_into("<QQ", disk, 1024 + 32, 2048, 2048 + len(image) // 512 - 1)
+    return disk
+open(sys.argv[2], "wb").write(gpt(fat))
+fat[lfn_at + 13] ^= 0xFF
+open(sys.argv[3], "wb").write(fat)
+open(sys.argv[4], "wb").write(gpt(fat))
+fat[lfn_at + 13] ^= 0xFF
+fat[lfn_at] |= 0x80
+open(sys.argv[5], "wb").write(gpt(fat))
+PY
+    # dosfstools accepts the positive fixture and reports the long-name checksum fault of the negative one.
+    fsck.fat -n "$tmp/esp.fat" >"$tmp/fsck" 2>&1
+    if grep -Fiq 'long file name' "$tmp/fsck"; then
+        cat "$tmp/fsck" >&2
+        exit 1
+    fi
+    fsck.fat -n "$tmp/esp-bad-lfn.fat" >"$tmp/fsck" 2>&1
+    grep -Fq 'Wrong checksum for long file name' "$tmp/fsck"
+    [[ $(python3 "$here/esp.py" "$tmp/disk.raw" /loader/loader.conf | tail -n 1) == 'secure-boot-enroll manual' ]]
+    expect_failure 'loader/missing.conf is not a single file on the ESP' python3 "$here/esp.py" "$tmp/disk.raw" loader/missing.conf
+    expect_failure 'no GPT header' python3 "$here/esp.py" "$tmp/esp.fat" loader/loader.conf
+    # Like firmware, the reader then ignores the long name and finds the file only by its short name.
+    expect_failure '/loader/loader.conf is not a single file on the ESP' python3 "$here/esp.py" "$tmp/disk-bad-lfn.raw" /loader/loader.conf
+    [[ $(python3 "$here/esp.py" "$tmp/disk-bad-lfn.raw" /loader/LOADER~1.CON | tail -n 1) == 'secure-boot-enroll manual' ]]
+    # Firmware also drops a long name whose ordinal sets the reserved bit 0x80.
+    expect_failure '/loader/loader.conf is not a single file on the ESP' python3 "$here/esp.py" "$tmp/disk-reserved-lfn.raw" /loader/loader.conf
+    [[ $(python3 "$here/esp.py" "$tmp/disk-reserved-lfn.raw" /loader/LOADER~1.CON | tail -n 1) == 'secure-boot-enroll manual' ]]
+    # The audit accepts the emitted loader.conf only when it equals the generated file and sets each policy once.
+    python3 "$here/esp.py" "$tmp/disk.raw" /loader/loader.conf >"$tmp/loader.conf"
+    printf 'default ArcaOS_*\ntimeout 3\neditor no\n\nsecure-boot-enroll manual\n' >"$tmp/loader.generated"
+    "$here/loader-policy.sh" "$tmp/loader.conf" "$tmp/loader.generated" manual
+    expect_failure 'does not set secure-boot-enroll force exactly once' \
+        "$here/loader-policy.sh" "$tmp/loader.conf" "$tmp/loader.generated" force
+    printf 'editor yes\n' >>"$tmp/loader.conf"
+    expect_failure 'the emitted loader.conf differs from the generated one' \
+        "$here/loader-policy.sh" "$tmp/loader.conf" "$tmp/loader.generated" manual
+    cp "$tmp/loader.conf" "$tmp/loader.generated"
+    expect_failure 'does not set editor no exactly once' \
+        "$here/loader-policy.sh" "$tmp/loader.conf" "$tmp/loader.generated" manual
+    printf 'default ArcaOS_*\neditor no\nsecure-boot-enroll manual\n  secure-boot-enroll=off\n' >"$tmp/loader.conf"
+    cp "$tmp/loader.conf" "$tmp/loader.generated"
+    expect_failure 'does not set secure-boot-enroll manual exactly once' \
+        "$here/loader-policy.sh" "$tmp/loader.conf" "$tmp/loader.generated" manual
+else
+    printf '%s\n' 'ESP reader test needs mkfs.fat and fsck.fat; run this suite again with dosfstools'
+fi
+
 # Perimeter loader: the closed base loads first and only declared set elements are accepted.
 lib=$repo/os2/mkosi.extra/usr/lib/arca-os2
-printf '%s\n' '#!/bin/sh' 'printf "nft %s\n" "$*" >>"$NFT_CALLS"; [ "$2" != - ] || cat >>"$NFT_CALLS"' >"$tmp/stub/nft"
-chmod +x "$tmp/stub/nft"
+printf '%s\n' '#!/bin/sh' 'printf "nft %s\n" "$*" >>"$NFT_CALLS"' 'case "$*" in *" -") cat >>"$NFT_CALLS" ;; esac' \
+    'exit "${NFT_EXIT:-0}"' >"$tmp/stub/nft"
+mkdir "$tmp/grep-error"
+printf '%s\n' '#!/bin/sh' 'exit 2' >"$tmp/grep-error/grep"
+chmod +x "$tmp/stub/nft" "$tmp/grep-error/grep"
 sed -e "s|/etc/arca-os/ingress-ports.nft|$tmp/ingress-ports.nft|" "$lib/perimeter" >"$tmp/perimeter"
 perimeter() { PATH="$tmp/stub:$PATH" NFT_CALLS=$tmp/nft-calls sh "$tmp/perimeter" "$@"; }
 perimeter start | grep -Fq 'perimeter is closed'
@@ -465,7 +665,9 @@ grep -Fxq 'flush set inet arca_perimeter ingress_tcp' "$tmp/nft-calls"
 grep -Fxq 'add element inet arca_perimeter ingress_tcp { 443 }' "$tmp/nft-calls"
 for bad in 'flush ruleset' 'add rule inet arca_perimeter input accept' \
     'add element inet arca_perimeter admin_tcp { 2222 }' 'add element inet arca_perimeter ingress_tcp { 443; flush ruleset }' \
-    'add element inet arca_perimeter ingress_tcp {'; do
+    'add element inet arca_perimeter ingress_tcp {' 'add element inet arca_perimeter ingress_tcp { 443,,80 }' \
+    'add element inet arca_perimeter ingress_tcp { 443 80 }' 'add element inet arca_perimeter ingress_udp { 65536 }' \
+    'add element inet arca_perimeter fabric_ifaces { wg0 }' 'add element inet arca_perimeter fabric_tcp { "wg0" }'; do
     printf '%s\n' "$bad" >"$tmp/ingress-ports.nft"
     : >"$tmp/nft-calls"
     expect_failure 'Rejected' perimeter reload
@@ -477,16 +679,46 @@ sed -e "s|/etc/arca-os/ingress-ports.nft|$tmp/directory-declaration|" "$lib/peri
 : >"$tmp/nft-calls"
 expect_failure 'not a regular file' env PATH="$tmp/stub:$PATH" NFT_CALLS="$tmp/nft-calls" sh "$tmp/perimeter-dir" reload
 [[ ! -s $tmp/nft-calls ]]
+# A failing grammar checker never lets a declaration reach nft.
+cp "$lib/nftables/ingress-ports.nft.example" "$tmp/ingress-ports.nft"
+: >"$tmp/nft-calls"
+expect_failure 'the grammar check failed' env PATH="$tmp/grep-error:$tmp/stub:$PATH" NFT_CALLS="$tmp/nft-calls" \
+    sh "$tmp/perimeter" reload
+[[ ! -s $tmp/nft-calls ]]
+env PATH="$tmp/grep-error:$tmp/stub:$PATH" NFT_CALLS="$tmp/nft-calls" sh "$tmp/perimeter" start | grep -Fq 'grammar check failed'
+[[ $(cat "$tmp/nft-calls") == "nft -f /usr/lib/arca-os2/nftables/perimeter.nft" ]]
+: >"$tmp/nft-calls"
+expect_failure 'the grammar check failed' env PATH="$tmp/grep-error:$tmp/stub:$PATH" NFT_CALLS="$tmp/nft-calls" \
+    sh "$lib/perimeter" validate "$tmp/ingress-ports.nft"
+[[ ! -s $tmp/nft-calls ]]
 rm "$tmp/ingress-ports.nft"
 perimeter reload | grep -Fq 'perimeter is closed'
 grep -Fxq 'flush set inet arca_perimeter fabric_udp' "$tmp/nft-calls"
 if [[ $(id -u) == 0 ]] && command -v nft >/dev/null; then
     nft -c -f "$lib/nftables/perimeter.nft"
     cat "$lib/nftables/perimeter.nft" "$lib/nftables/ingress-ports.nft.example" | nft -c -f -
+    "$lib/perimeter" validate "$lib/nftables/ingress-ports.nft.example"
     "$here/test/perimeter-netns.sh"
 else
     printf '%s\n' 'Perimeter nft -c and namespace tests need root; run this suite again as root'
 fi
+# Validation checks the declaration against the base table with nft -c and never loads it.
+sed "s|/usr/lib/arca-os2/nftables/|$lib/nftables/|" "$lib/perimeter" >"$tmp/perimeter-validate"
+validate() { PATH="$tmp/stub:$PATH" NFT_CALLS=$tmp/nft-calls sh "$tmp/perimeter-validate" validate "$@"; }
+: >"$tmp/nft-calls"
+validate "$lib/nftables/ingress-ports.nft.example"
+[[ $(grep '^nft ' "$tmp/nft-calls") == 'nft -c -f -' ]]
+grep -Fxq 'table inet arca_perimeter {' "$tmp/nft-calls"
+grep -Fxq 'add element inet arca_perimeter fabric_tcp { 7000-7999 }' "$tmp/nft-calls"
+expect_failure 'nft refused the declaration' env NFT_EXIT=1 PATH="$tmp/stub:$PATH" NFT_CALLS="$tmp/nft-calls" \
+    sh "$tmp/perimeter-validate" validate "$lib/nftables/ingress-ports.nft.example"
+printf 'flush ruleset\n' >"$tmp/bad-declaration"
+: >"$tmp/nft-calls"
+expect_failure 'Rejected' validate "$tmp/bad-declaration"
+[[ ! -s $tmp/nft-calls ]]
+expect_failure 'usage' "$lib/perimeter" validate
+"$here/test/apply-seed.sh"
+"$here/test/provision.sh"
 
 # Prod CA material must stay untouched by OS 2 changes when a base revision is given.
 if [[ -n ${ARCA_OS2_UNTOUCHED_BASE:-} ]]; then

@@ -54,6 +54,7 @@ if grep -Eq '(^|/)(bin|sbin)/(apt[^/]*|dpkg[^/]*|python3[^/]*|sshd|incus[^/]*)$'
 fi
 opt_in=usr/lib/arca-os2/repart-no-tpm2.d/30-root.conf.d/10-no-tpm2.conf
 files=(usr/lib/arca-os2/provision usr/lib/arca-os2/security-mode usr/lib/arca-os2/encryption-profile
+       usr/lib/arca-os2/secure-boot-mode usr/lib/arca-os2/secure-boot-profile
        usr/lib/arca-os2/mkfs/mkfs.xfs usr/lib/arca-os2/repart.d/30-root.conf)
 case "$(cat "$media/initrd-tree/usr/lib/arca-os2/encryption-profile")" in
     tpm2) ! grep -qF repart-no-tpm2.d "$build/initrd-contents.txt" || die 'tpm2 image carries unencrypted layouts' ;;
@@ -63,6 +64,28 @@ esac
 for file in "${files[@]}"; do
     grep -qxF -e "$file" -e "./$file" "$build/initrd-contents.txt" || die "$file is absent from the UKI initrd"
 done
+# The signed initrd, the emitted EROFS /usr and the emitted ESP must all carry the requested profiles.
+initrd_file() {
+    zstd -dc "$initrd" | cpio --quiet -i --to-stdout "usr/lib/arca-os2/$1" "./usr/lib/arca-os2/$1"
+}
+for name in secure-boot-profile encryption-profile; do
+    expected=$(cat "$media/initrd-tree/usr/lib/arca-os2/$name") || die "cannot read the requested $name"
+    [[ -n $expected ]] || die "empty requested $name"
+    actual=$(initrd_file "$name") || die "cannot read $name from the UKI initrd"
+    [[ $actual == "$expected" ]] || die "UKI initrd carries a different $name"
+    actual=$(dump.erofs --cat --path="/lib/arca-os2/$name" "$usr") || die "cannot read $name from the EROFS /usr"
+    [[ $actual == "$expected" ]] || die "EROFS /usr carries a different $name"
+done
+secure=$(cat "$media/initrd-tree/usr/lib/arca-os2/secure-boot-profile")
+grep -qxF "secure_boot_profile=$secure" "$build/profiles.info" || die '/usr carries a different Secure Boot profile'
+case "$secure" in
+    required) enroll=force ;;
+    no-secure-boot-opt-in) enroll=manual ;;
+    *) die 'unknown Secure Boot profile' ;;
+esac
+python3 "$here/esp.py" "$build/$prefix.raw" loader/loader.conf >"$build/loader.conf" ||
+    die 'cannot read loader.conf from the emitted ESP'
+"$here/loader-policy.sh" "$build/loader.conf" "$media/mkosi.extra/boot/loader/loader.conf" "$enroll"
 modules=$(sed -n '/^KernelInitrdModules=/,/^RemoveFiles=/{ /^        /p; }' "$media/mkosi.conf")
 for driver in $modules; do
     grep -qxF "$driver" "$build/modules.txt" || die "missing installed module $driver"

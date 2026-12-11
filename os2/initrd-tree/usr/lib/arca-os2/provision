@@ -15,8 +15,11 @@ udevadm wait --timeout=90 "$esp"
 disk=/dev/$(lsblk -ndo PKNAME "$esp")
 [ -b "$disk" ] || die 'ESP has no parent block device'
 [ "$(lsblk -ndo PARTN,PARTLABEL "$esp" | xargs)" = '1 esp' ] || die 'unexpected ESP partition'
-[ "$(cat /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c | od -An -tu1 -j4 -N1 | tr -d ' ')" = 1 ] ||
-    die 'enable Secure Boot or enter UEFI setup mode to enroll the image keys'
+
+# Refuses unless Secure Boot is enforcing or the image explicitly opted out of it.
+secure=$(/usr/lib/arca-os2/secure-boot-mode)
+secure_profile=${secure% *}
+secure_boot=${secure#* }
 
 # Refuses before any partitioning unless TPM 2.0 is usable or the image explicitly opted out of it.
 mode=$(/usr/lib/arca-os2/security-mode)
@@ -24,32 +27,54 @@ profile=${mode% *}
 tpm2=${mode#* }
 
 mkdir -p /run/arca-os2 /run/udev/rules.d
+if ! $secure_boot; then
+    warning='Arca OS 2: Secure Boot is disabled; booting by explicit no-secure-boot-opt-in.'
+    printf '\n%s\n' "$warning" >/dev/console
+    if [ -c /dev/tty0 ]; then
+        printf '\n%s\n' "$warning" >/dev/tty0
+    fi
+fi
 printf 'SUBSYSTEM=="block", ENV{ID_PART_ENTRY_UUID}=="%s", SYMLINK+="arca-os2-esp", OPTIONS+="db_persist"\n' \
     "$uuid" > /run/udev/rules.d/99-arca-os2-esp.rules
 udevadm control --reload
 udevadm trigger --action=change "/sys$(udevadm info --query=path --name "$esp")"
 udevadm wait --timeout=30 /dev/arca-os2-esp
 printf '%s\n' "$disk" >/run/arca-os2/disk
+# Read the partition table once per step; a failed listing must never look like a fresh disk.
+layout() {
+    parts=$(lsblk -nrpo NAME,PARTN "$disk") || die 'cannot list the boot disk partitions'
+    numbers=$(printf '%s\n' "$parts" | awk 'NF == 2 { print $2 }' | sort -n | xargs)
+}
 part() {
-    lsblk -nrpo NAME,PARTN "$disk" | awk -v n="$1" '$2 == n { print $1 }'
+    printf '%s\n' "$parts" | awk -v n="$1" 'NF == 2 && $2 == n { print $1 }'
 }
 repart() {
     PATH="/usr/lib/arca-os2/mkfs:$PATH" SYSTEMD_REPART_MKFS_OPTIONS_XFS="-m reflink=1,crc=1" \
     systemd-repart --dry-run=no --empty=refuse "$@" "$disk"
 }
-if [ -z "$(part 10)" ]; then
-    if $tpm2; then
-        pcr_key=/run/systemd/tpm2-pcr-public-key.pem
-        [ -s "$pcr_key" ] || pcr_key=/.extra/tpm2-pcr-public-key.pem
-        [ -s "$pcr_key" ] || die 'signed PCR public key missing from UKI'
-        repart --definitions=/usr/lib/arca-os2/repart.d \
-            --tpm2-device=auto --tpm2-pcrs=7 --tpm2-public-key="$pcr_key" --tpm2-public-key-pcrs=11
-    else
-        printf '\nArca OS 2: no TPM 2.0; creating unencrypted volumes by explicit opt-in.\n' >/dev/console
-        repart --definitions=/usr/lib/arca-os2/repart-no-tpm2.d
-    fi
-    udevadm settle --timeout=30
-fi
+layout
+case "$numbers" in
+    '1 2 3 4')
+        if $tpm2; then
+            pcr_key=/run/systemd/tpm2-pcr-public-key.pem
+            [ -s "$pcr_key" ] || pcr_key=/.extra/tpm2-pcr-public-key.pem
+            [ -s "$pcr_key" ] || die 'signed PCR public key missing from UKI'
+            repart --definitions=/usr/lib/arca-os2/repart.d \
+                --tpm2-device=auto --tpm2-pcrs=7 --tpm2-public-key="$pcr_key" --tpm2-public-key-pcrs=11
+        else
+            printf '\nArca OS 2: no TPM 2.0; creating unencrypted volumes by explicit opt-in.\n' >/dev/console
+            repart --definitions=/usr/lib/arca-os2/repart-no-tpm2.d
+        fi
+        udevadm settle --timeout=30
+        layout
+        [ "$numbers" = '1 2 3 4 5 6 7 8 9 10' ] && [ -b "$(part 10)" ] || die 'provisioning did not create the data volumes'
+        # Only the boot that created the data volumes may apply the ESP commissioning seed.
+        : >/run/arca-os2/first-boot
+        ;;
+    # A provisioned disk; partitions beyond 10 belong to the operator.
+    '1 2 3 4 5 6 7 8 9 10' | '1 2 3 4 5 6 7 8 9 10 '*) ;;
+    *) die "unexpected boot disk layout: partitions ${numbers:-none}" ;;
+esac
 
 # Image-supplied hooks may unlock a volume first, e.g. a future network-bound witness key.
 run_hooks() {
@@ -99,7 +124,8 @@ unlock() {
     fi
 }
 
-printf 'profile=%s\ntpm2_present=%s\n' "$profile" "$tpm2" >/run/arca-os2/posture
+printf 'profile=%s\ntpm2_present=%s\nsecure_boot_profile=%s\nsecure_boot_at_initrd=%s\n' \
+    "$profile" "$tpm2" "$secure_profile" "$secure_boot" >/run/arca-os2/posture
 unlock 8 root
 unlock 9 arca-state
 unlock 10 arca-engine

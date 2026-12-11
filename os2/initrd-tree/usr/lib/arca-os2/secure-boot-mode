@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+
+die() { printf 'arca-os2-provision: %s\n' "$*" >&2; exit 1; }
+
+# The profile is part of the signed UKI; only an explicit no-secure-boot-opt-in build may boot without Secure Boot.
+profile=required
+if [ -e /usr/lib/arca-os2/secure-boot-profile ]; then
+    profile=$(cat /usr/lib/arca-os2/secure-boot-profile)
+fi
+case "$profile" in
+    required | no-secure-boot-opt-in) ;;
+    *) die "unknown secure boot profile $profile" ;;
+esac
+# Firmware with Secure Boot off may omit the variable entirely.
+var=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+enabled=false
+if [ -r "$var" ] && [ "$(od -An -tu1 -j4 -N1 "$var" | tr -d ' ')" = 1 ]; then
+    enabled=true
+fi
+if ! $enabled && [ "$profile" = required ]; then
+    die 'enable Secure Boot or enter UEFI setup mode to enroll the image keys'
+fi
+printf '%s %s\n' "$profile" "$enabled"
