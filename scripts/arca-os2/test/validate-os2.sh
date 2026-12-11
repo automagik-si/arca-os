@@ -109,6 +109,8 @@ assert esp.index("CopyFiles=/efi:/") < esp.index("CopyFiles=/boot:/")
 assert 'rm -f -- "$BUILDROOT/efi/loader/loader.conf"' in (os2 / "mkosi.finalize.d/10-loader").read_text()
 assert "secure_boot_profile=" in (scripts / "audit-build.sh").read_text()
 assert 'python3 "$here/esp.py" "$build/$prefix.raw" loader/loader.conf' in (scripts / "audit-build.sh").read_text()
+assert '"$here/loader-policy.sh" "$build/loader.conf" "$media/mkosi.extra/boot/loader/loader.conf" "$enroll"' \
+    in (scripts / "audit-build.sh").read_text()
 assert "secure_boot_profile=" in (os2 / "mkosi.finalize.d/90-audit").read_text()
 units = os2 / "mkosi.extra/usr/lib/systemd/system"
 preset = (units.parent / "system-preset/00-arca.preset").read_text().splitlines()
@@ -555,10 +557,10 @@ expect_failure 'truncated Intel extended signature table' python3 "$here/microco
 expect_failure '.initrd lacks an uncompressed early' python3 "$here/microcode.py" "$tmp/uki-none.efi"
 
 # The build audit reads loader.conf from the emitted ESP: a GPT disk holding a FAT32 ESP with a long file name.
-if command -v mkfs.fat >/dev/null; then
+if command -v mkfs.fat >/dev/null && command -v fsck.fat >/dev/null; then
     truncate -s 64M "$tmp/esp.fat"
     mkfs.fat -F 32 -s 1 "$tmp/esp.fat" >/dev/null
-    python3 - "$tmp/esp.fat" "$tmp/disk.raw" <<'PY'
+    python3 - "$tmp/esp.fat" "$tmp/disk.raw" "$tmp/esp-bad-lfn.fat" "$tmp/disk-bad-lfn.raw" <<'PY'
 import struct, sys
 fat = bytearray(open(sys.argv[1], "rb").read())
 reserved, fats = struct.unpack_from("<H", fat, 14)[0], fat[16]
@@ -573,28 +575,68 @@ def put(cluster, entries):
         at += 32
     fat[at:at + len(entries)] = entries
     end(cluster)
+    return at
 def short(name, attributes, cluster, size):
     return name.encode() + bytes([attributes]) + bytes(8) + struct.pack("<H", cluster >> 16) + bytes(4) + struct.pack("<HI", cluster & 0xFFFF, size)
+def checksum(name):
+    total = 0
+    for byte in name.encode():
+        total = (((total & 1) << 7) + (total >> 1) + byte) & 0xFF
+    return total
 text = b"default ArcaOS_*\ntimeout 3\neditor no\n\nsecure-boot-enroll manual\n"
 chars = "loader.conf".encode("utf-16-le") + b"\0\0" + b"\xff" * 4
-lfn = bytes([0x41]) + chars[:10] + b"\x0f\0\0" + chars[10:22] + bytes(2) + chars[22:26]
+lfn = bytes([0x41]) + chars[:10] + bytes([0x0F, 0, checksum("LOADER~1CON")]) + chars[10:22] + bytes(2) + chars[22:26]
 put(root, short("LOADER     ", 0x10, 3, 0))
-put(3, lfn + short("LOADER~1CON", 0x20, 4, len(text)))
+put(3, short(".          ", 0x10, 3, 0) + short("..         ", 0x10, 0, 0))
+lfn_at = put(3, lfn + short("LOADER~1CON", 0x20, 4, len(text)))
 fat[data + 2 * 512:data + 2 * 512 + len(text)] = text
 end(4)
-disk = bytearray(2048 * 512) + fat + bytearray(34 * 512)
-struct.pack_into("<8s", disk, 512, b"EFI PART")
-struct.pack_into("<QII", disk, 512 + 72, 2, 128, 128)
-esp = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
-disk[1024:1040] = esp
-struct.pack_into("<QQ", disk, 1024 + 32, 2048, 2048 + len(fat) // 512 - 1)
-open(sys.argv[2], "wb").write(disk)
+struct.pack_into("<II", fat, 512 + 488, 0xFFFFFFFF, 0xFFFFFFFF)
+open(sys.argv[1], "wb").write(fat)
+def gpt(image):
+    disk = bytearray(2048 * 512) + image + bytearray(34 * 512)
+    struct.pack_into("<8s", disk, 512, b"EFI PART")
+    struct.pack_into("<QII", disk, 512 + 72, 2, 128, 128)
+    disk[1024:1040] = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
+    struct.pack_into("<QQ", disk, 1024 + 32, 2048, 2048 + len(image) // 512 - 1)
+    return disk
+open(sys.argv[2], "wb").write(gpt(fat))
+fat[lfn_at + 13] ^= 0xFF
+open(sys.argv[3], "wb").write(fat)
+open(sys.argv[4], "wb").write(gpt(fat))
 PY
+    # dosfstools accepts the positive fixture and reports the long-name checksum fault of the negative one.
+    fsck.fat -n "$tmp/esp.fat" >"$tmp/fsck" 2>&1
+    if grep -Fiq 'long file name' "$tmp/fsck"; then
+        cat "$tmp/fsck" >&2
+        exit 1
+    fi
+    fsck.fat -n "$tmp/esp-bad-lfn.fat" >"$tmp/fsck" 2>&1
+    grep -Fq 'Wrong checksum for long file name' "$tmp/fsck"
     [[ $(python3 "$here/esp.py" "$tmp/disk.raw" /loader/loader.conf | tail -n 1) == 'secure-boot-enroll manual' ]]
     expect_failure 'loader/missing.conf is not a single file on the ESP' python3 "$here/esp.py" "$tmp/disk.raw" loader/missing.conf
     expect_failure 'no GPT header' python3 "$here/esp.py" "$tmp/esp.fat" loader/loader.conf
+    # Like firmware, the reader then ignores the long name and finds the file only by its short name.
+    expect_failure '/loader/loader.conf is not a single file on the ESP' python3 "$here/esp.py" "$tmp/disk-bad-lfn.raw" /loader/loader.conf
+    [[ $(python3 "$here/esp.py" "$tmp/disk-bad-lfn.raw" /loader/LOADER~1.CON | tail -n 1) == 'secure-boot-enroll manual' ]]
+    # The audit accepts the emitted loader.conf only when it equals the generated file and sets each policy once.
+    python3 "$here/esp.py" "$tmp/disk.raw" /loader/loader.conf >"$tmp/loader.conf"
+    printf 'default ArcaOS_*\ntimeout 3\neditor no\n\nsecure-boot-enroll manual\n' >"$tmp/loader.generated"
+    "$here/loader-policy.sh" "$tmp/loader.conf" "$tmp/loader.generated" manual
+    expect_failure 'does not set secure-boot-enroll force exactly once' \
+        "$here/loader-policy.sh" "$tmp/loader.conf" "$tmp/loader.generated" force
+    printf 'editor yes\n' >>"$tmp/loader.conf"
+    expect_failure 'the emitted loader.conf differs from the generated one' \
+        "$here/loader-policy.sh" "$tmp/loader.conf" "$tmp/loader.generated" manual
+    cp "$tmp/loader.conf" "$tmp/loader.generated"
+    expect_failure 'does not set editor no exactly once' \
+        "$here/loader-policy.sh" "$tmp/loader.conf" "$tmp/loader.generated" manual
+    printf 'default ArcaOS_*\neditor no\nsecure-boot-enroll manual\n  secure-boot-enroll=off\n' >"$tmp/loader.conf"
+    cp "$tmp/loader.conf" "$tmp/loader.generated"
+    expect_failure 'does not set secure-boot-enroll manual exactly once' \
+        "$here/loader-policy.sh" "$tmp/loader.conf" "$tmp/loader.generated" manual
 else
-    printf '%s\n' 'ESP reader test needs mkfs.fat; run this suite again with dosfstools'
+    printf '%s\n' 'ESP reader test needs mkfs.fat and fsck.fat; run this suite again with dosfstools'
 fi
 
 # Perimeter loader: the closed base loads first and only declared set elements are accepted.

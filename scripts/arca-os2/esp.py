@@ -29,6 +29,13 @@ def esp_extent(disk):
     return first * SECTOR, (last - first + 1) * SECTOR
 
 
+def short_checksum(name):
+    total = 0
+    for byte in name:
+        total = (((total & 1) << 7) + (total >> 1) + byte) & 0xFF
+    return total
+
+
 class Fat:
     def __init__(self, disk, offset, length):
         self.disk, self.offset, self.length = disk, offset, length
@@ -81,25 +88,35 @@ class Fat:
         return bytes(data)
 
     def entries(self, directory):
-        long_name = ""
+        # Like EDK II, a long name counts only as an unbroken N..1 chain whose checksum matches the short entry.
+        parts, expect, checksum = [], 0, None
         for at in range(0, len(directory) - 31, 32):
             entry = directory[at:at + 32]
             if entry[0] == 0:
                 return
             if entry[0] == 0xE5:
-                long_name = ""
+                parts, expect = [], 0
                 continue
             attributes = entry[11]
             if attributes == 0x0F:
-                part = (entry[1:11] + entry[14:26] + entry[28:32]).decode("utf-16-le", "replace")
-                long_name = part.split("\0")[0] + ("" if entry[0] & 0x40 else long_name)
+                order = entry[0] & 0x3F
+                if entry[0] & 0x40 and 1 <= order <= 20:
+                    parts, expect, checksum = [], order, entry[13]
+                if not order or order != expect or entry[13] != checksum or entry[26:28] != b"\0\0":
+                    parts, expect = [], 0
+                    continue
+                parts.insert(0, entry[1:11] + entry[14:26] + entry[28:32])
+                expect -= 1
                 continue
             if not attributes & 0x08:
+                long_name = ""
+                if parts and not expect and short_checksum(entry[:11]) == checksum:
+                    long_name = b"".join(parts).decode("utf-16-le", "replace").split("\0")[0]
                 base, ext = entry[:8].decode("latin-1").rstrip(), entry[8:11].decode("latin-1").rstrip()
                 name = long_name or (f"{base}.{ext}" if ext else base)
                 cluster = struct.unpack_from("<H", entry, 20)[0] << 16 | struct.unpack_from("<H", entry, 26)[0]
                 yield name, bool(attributes & 0x10), cluster, struct.unpack_from("<I", entry, 28)[0]
-            long_name = ""
+            parts, expect = [], 0
 
     def cat(self, path):
         directory = self.chain(self.root_cluster) if self.root_cluster else self.read(self.root, self.root_size)
