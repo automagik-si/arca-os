@@ -2,12 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check that a UKI or initrd carries early-loadable Intel and AMD microcode."""
 from pathlib import Path
+import re
 import struct
 import sys
 
-INTEL = "kernel/x86/microcode/GenuineIntel.bin"
-AMD = "kernel/x86/microcode/AuthenticAMD.bin"
-AMD_MAGIC = 0x00414D44
+INTEL = b"kernel/x86/microcode/GenuineIntel.bin"
+AMD = b"kernel/x86/microcode/AuthenticAMD.bin"
+CPIO_FIELDS = re.compile(rb"[0-9a-fA-F]{104}")
+AMD_MAGIC = b"DMA\0"
+AMD_EQUIV_ENTRY_SIZE = 16
+AMD_PATCH_HEADER_SIZE = 64
 
 
 def pe_sections(data: bytes) -> dict[str, bytes]:
@@ -29,22 +33,37 @@ def pe_sections(data: bytes) -> dict[str, bytes]:
     return sections
 
 
-def early_cpio(data: bytes) -> dict[str, bytes]:
+def early_cpio(data: bytes) -> dict[bytes, bytes]:
     """Parse the uncompressed newc archives the kernel scans at the start of the initrd."""
     files, pos = {}, 0
-    while pos + 110 <= len(data) and data[pos:pos + 6] in (b"070701", b"070702"):
-        fields = [int(data[pos + 6 + 8 * i:pos + 14 + 8 * i], 16) for i in range(13)]
+    while pos + 110 <= len(data):
+        if data[pos] == 0:
+            pos += 4
+            continue
+        if data[pos:pos + 6] not in (b"070701", b"070702"):
+            break
+        header = data[pos + 6:pos + 110]
+        if not CPIO_FIELDS.fullmatch(header):
+            raise ValueError("invalid early cpio header")
+        fields = [int(header[i:i + 8], 16) for i in range(0, len(header), 8)]
         size, namesize = fields[6], fields[11]
         name_end = pos + 110 + namesize
-        name = data[pos + 110:name_end - 1].decode("utf-8", "replace").removeprefix("./")
+        raw_name = data[pos + 110:name_end]
         start = (name_end + 3) & ~3
         pos = (start + size + 3) & ~3
-        if pos > len(data) + 3:
-            raise ValueError(f"truncated cpio member {name}")
-        if name == "TRAILER!!!":
-            while pos < len(data) and data[pos] == 0:
-                pos += 1
+        if pos > len(data) or not raw_name.endswith(b"\0"):
+            raise ValueError("invalid early cpio member")
+        name = raw_name.rstrip(b"\0")
+        regular = fields[1] & 0o170000 == 0o100000
+        if name not in (INTEL, AMD):
+            # The kernel's prefix match could select this before the exact entry.
+            if regular and name.startswith((INTEL, AMD)):
+                raise ValueError(f"ambiguous early cpio member {name!r}")
             continue
+        if not regular:
+            raise ValueError(f"non-regular early cpio member {name.decode('ascii')}")
+        if name in files:
+            raise ValueError(f"duplicate early cpio member {name.decode('ascii')}")
         files[name] = data[start:start + size]
     return files
 
@@ -91,17 +110,25 @@ def check_amd(blob: bytes) -> int:
     while pos < len(blob):
         if len(blob) - pos < 12:
             raise ValueError("truncated AMD microcode container")
-        magic, kind, size = struct.unpack_from("<III", blob, pos)
-        if magic != AMD_MAGIC or kind != 0 or not size or pos + 12 + size > len(blob):
+        magic, kind, equiv_size = struct.unpack_from("<4sII", blob, pos)
+        if magic != AMD_MAGIC or kind != 0 or equiv_size % AMD_EQUIV_ENTRY_SIZE or pos + 12 + equiv_size > len(blob):
             raise ValueError(f"invalid AMD microcode container at byte {pos}")
-        pos += 12 + size
-        while pos < len(blob) and struct.unpack_from("<I", blob, pos)[0] != AMD_MAGIC:
+        pos += 12 + equiv_size
+        container_count = 0
+        while pos < len(blob) and blob[pos:pos + 4] != AMD_MAGIC:
             if len(blob) - pos < 8:
                 raise ValueError("truncated AMD microcode patch")
             kind, size = struct.unpack_from("<II", blob, pos)
-            if kind != 1 or not size or pos + 8 + size > len(blob):
+            if kind != 1 or size < AMD_PATCH_HEADER_SIZE or pos + 8 + size > len(blob):
                 raise ValueError(f"invalid AMD microcode patch at byte {pos}")
-            count, pos = count + 1, pos + 8 + size
+            if not equiv_size:
+                processor_rev_id, = struct.unpack_from("<H", blob, pos + 8 + 24)
+                if 0xF + (processor_rev_id >> 12) < 0x17:
+                    raise ValueError(f"missing AMD equivalence table for pre-Zen patch at byte {pos}")
+            container_count, pos = container_count + 1, pos + 8 + size
+        if not container_count:
+            raise ValueError("empty AMD microcode container")
+        count += container_count
     if not count:
         raise ValueError("empty AMD microcode")
     return count
@@ -118,7 +145,7 @@ def audit(path: Path) -> str:
     files = early_cpio(data)
     for name in (INTEL, AMD):
         if not files.get(name):
-            raise ValueError(f"{source} lacks an uncompressed early {name}")
+            raise ValueError(f"{source} lacks an uncompressed early {name.decode('ascii')}")
     return f"{source}: {check_intel(files[INTEL])} Intel updates, {check_amd(files[AMD])} AMD patches"
 
 

@@ -13,13 +13,36 @@ case "$profile" in
     tpm2 | no-tpm2-opt-in) ;;
     *) die "unknown encryption profile $profile" ;;
 esac
-# A TPM 2.0 device always selects sealed encryption, so an opt-in image never downgrades it.
-if [ -c /dev/tpmrm0 ] || udevadm wait --timeout=30 /dev/tpmrm0; then
-    [ -d /sys/class/tpm/tpm0/pcr-sha256 ] ||
-        die 'TPM 2.0 SHA-256 PCR bank is not allocated; enable SHA-256 bank in UEFI setup before installing'
-    printf '%s true\n' "$profile"
-elif [ "$profile" = tpm2 ]; then
-    die 'TPM 2.0 resource manager missing; enable or install TPM 2.0 before provisioning'
-else
+udevadm settle --timeout=10 || die 'could not settle TPM device discovery'
+for dir in /dev /sys/class /sys/class/tpm; do
+    if [ "$dir" = /sys/class/tpm ] && [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+        continue
+    fi
+    [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ] || die 'cannot enumerate TPM hardware'
+done
+
+chip=''
+# A raw device or sysfs entry counts even when the TPM has no resource manager.
+for path in /sys/class/tpm/tpm* /dev/tpm*; do
+    [ -e "$path" ] || [ -L "$path" ] || continue
+    index=${path##*/tpm}
+    index=${index#rm}
+    case "$index" in
+        '' | *[!0-9]*) die 'ambiguous TPM hardware' ;;
+    esac
+    # Provisioning uses systemd TPM auto-discovery, which requires an unambiguous device.
+    [ -z "$chip" ] || [ "$chip" = "$index" ] || die 'ambiguous TPM hardware'
+    chip=$index
+done
+if [ -z "$chip" ] && [ "$profile" = no-tpm2-opt-in ]; then
     printf '%s false\n' "$profile"
+    exit 0
 fi
+device=/dev/tpmrm$chip
+[ -n "$chip" ] && [ -c "$device" ] ||
+    die 'TPM 2.0 resource manager missing; enable or install TPM 2.0 before provisioning'
+[ -d "/sys/class/tpm/tpm$chip/pcr-sha256" ] && [ -r "/sys/class/tpm/tpm$chip/pcr-sha256" ] &&
+    [ -x "/sys/class/tpm/tpm$chip/pcr-sha256" ] ||
+    die 'TPM 2.0 SHA-256 PCR bank is not allocated or readable; check SHA-256 bank in UEFI setup'
+[ -w "$device" ] && ( : < "$device" ) || die 'cannot open TPM 2.0 resource manager'
+printf '%s true\n' "$profile"

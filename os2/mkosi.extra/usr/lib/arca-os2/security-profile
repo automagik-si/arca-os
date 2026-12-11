@@ -22,9 +22,12 @@ case "$states" in
 esac
 volumes=$(sed -n 's/^volume_//p' "$posture" 2>/dev/null)
 tpm2=false
-if [ -c /dev/tpmrm0 ] && [ -d /sys/class/tpm/tpm0/pcr-sha256 ]; then
-    tpm2=true
-fi
+for device in /dev/tpmrm*; do
+    if [ -c "$device" ] && [ -d "/sys/class/tpm/tpm${device##*/tpmrm}/pcr-sha256" ]; then
+        tpm2=true
+        break
+    fi
+done
 secure_boot=false
 if [ "$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | tr -d ' ')" = 1 ]; then
     secure_boot=true
@@ -61,6 +64,7 @@ jq -n --arg profile "$profile" --arg encryption "$encryption" --arg recorded "$(
         volumes: ($volumes | split("\n") | map(select(contains("="))) | map(split("=") | {(.[0]): .[1]}) | add // {}),
         tpm2_present: $tpm2,
         secure_boot: $secure_boot,
+        secure_boot_enforced: $secure_boot,
         secure_boot_profile: $secure_profile,
         uki_signed: $secure_boot,
         verity: $verity,

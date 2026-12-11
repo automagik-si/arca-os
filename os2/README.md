@@ -127,7 +127,7 @@ enrollment console prints it too. The fields are `profile`, `encryption`
 (`luks2-tpm2`, `luks2` when a hook unlocked any volume, `none-opt-in`,
 `mixed` or `unknown`), `volumes` with each volume's unlock method
 (`luks2-tpm2`, `luks2-hook:NAME` or `none-opt-in`), `tpm2_present`,
-`secure_boot`, `secure_boot_profile`, `uki_signed`, `verity`, `root_locked`, `ssh_server`,
+`secure_boot`, `secure_boot_enforced`, `secure_boot_profile`, `uki_signed`, `verity`, `root_locked`, `ssh_server`,
 `package_manager`, `unlock_hooks` (the hooks the initrd used) and
 `warnings`. The report
 never fails the boot.
@@ -160,10 +160,12 @@ initrd and the emitted EROFS `/usr`, and fails the build if any is missing or
 differs.
 
 The initrd records `secure_boot_profile` and `secure_boot_at_initrd` in
-`/run/arca-os2/posture`. The security report adds `secure_boot_profile`,
-keeps `uki_signed` tied to live Secure Boot, warns while Secure Boot is
-off, and warns if the live state differs from what the initrd saw. The
-console prints the Secure Boot state and profile.
+`/run/arca-os2/posture`. In schema 1, `secure_boot` and
+`secure_boot_enforced` report the live firmware Secure Boot flag.
+`uki_signed` is a legacy alias for that flag. The build audits the UKI
+signature separately. The report warns when Secure Boot is off or its
+state differs from what the initrd saw. The console prints the Secure
+Boot state and profile.
 
 The opt-in profile never weakens disk encryption. With TPM 2.0 present,
 volumes still seal to PCR 7 and the signed PCR 11 policy. PCR 7 then
