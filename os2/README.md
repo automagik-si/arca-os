@@ -56,7 +56,8 @@ and BMC details. For the OEM option ROM trust inventory, add
 exports are preserved.
 Production CA tooling accepts selected OEM certificates via
 `provision-prod-ca.sh --extra-db-cert`. Check both `SetupMode` and
-`SecureBoot` before commissioning.
+`SecureBoot` before commissioning. Hosts that cannot run Secure Boot need the
+explicit opt-in profile described under Secure Boot profiles.
 
 The X11 BigTwin uses AST graphics for the BMC console and has explicit
 `ast`, `skx_edac`, `vmd`, IPMI and SIOM driver coverage in the initrd and
@@ -126,10 +127,42 @@ enrollment console prints it too. The fields are `profile`, `encryption`
 (`luks2-tpm2`, `luks2` when a hook unlocked any volume, `none-opt-in`,
 `mixed` or `unknown`), `volumes` with each volume's unlock method
 (`luks2-tpm2`, `luks2-hook:NAME` or `none-opt-in`), `tpm2_present`,
-`secure_boot`, `uki_signed`, `verity`, `root_locked`, `ssh_server`,
+`secure_boot`, `secure_boot_profile`, `uki_signed`, `verity`, `root_locked`, `ssh_server`,
 `package_manager`, `unlock_hooks` (the hooks the initrd used) and
 `warnings`. The report
 never fails the boot.
+
+## Secure Boot profiles
+
+`build.sh --secure-boot-profile` takes `required`, the default, or
+`no-secure-boot-opt-in`. Like the encryption profile, it is written to
+`/usr/lib/arca-os2/secure-boot-profile` in the signed UKI initrd and the
+verity `/usr`, and recorded in `ca.info`. Nothing selects the opt-in profile
+automatically.
+
+- `required` adds `secure-boot-enroll force` to `loader.conf`, and the
+  initrd refuses to provision or boot unless the `SecureBoot` variable reads 1.
+- `no-secure-boot-opt-in` leaves key enrollment at the systemd-boot default,
+  which offers the enrollment entries without forcing them, so firmware with
+  Secure Boot off, or without `SecureBoot` and `SetupMode` variables, boots
+  without stalling. The UKI and the verity `/usr` are still signed with the
+  build CA. When Secure Boot is off, the initrd prints a warning on the
+  console. When firmware does enforce Secure Boot, the image runs exactly as
+  a `required` image.
+
+The initrd records `secure_boot_profile` and `secure_boot_at_initrd` in
+`/run/arca-os2/posture`. The security report adds `secure_boot_profile`,
+keeps `uki_signed` tied to live Secure Boot, warns while Secure Boot is
+off, and warns if the live state differs from what the initrd saw. The
+console prints the Secure Boot state and profile.
+
+The opt-in profile never weakens disk encryption. With TPM 2.0 present,
+volumes still seal to PCR 7 and the signed PCR 11 policy. PCR 7 then
+measures the Secure Boot disabled state, so turning Secure Boot on or
+changing its keys later breaks TPM unlock. Unlock with the recorded
+recovery key and re-enroll, or reprovision. `publish-build.sh` records the
+profile in `.secure-boot-profile`, treats older trees as `required`, and
+refuses to publish the other profile to the same tree.
 
 ### Unlock hooks
 
@@ -142,6 +175,64 @@ it, and provisioning records `luks2-hook:NAME`. A hook that exits 0 without
 creating it passes to the next hook or the TPM 2.0 unlock. A non-zero exit,
 or a hook that maps an unencrypted device, stops the boot. Today's images
 ship no hooks. A network-bound witness unlock will use this point.
+
+## First-boot commissioning seed
+
+A host with static addressing and no DHCP can be commissioned from rescue
+Linux before its first Arca OS boot. Write the seed into `arca-seed/` at the
+root of the seed disk's ESP, which the image mounts at `/boot`:
+
+| Entry | Limit | Installed as |
+| --- | --- | --- |
+| `network/NN-NAME.network` | 16 KiB | `/etc/systemd/network/`, `0644 root:root` |
+| `network/NN-NAME.netdev` | 16 KiB | `/etc/systemd/network/`, `0640 root:systemd-network` |
+| `ingress-ports.nft` | 16 KiB | `/etc/arca-os/ingress-ports.nft`, `0644 root:root` |
+| `node.json` | 64 KiB | `/etc/arca/node.json`, `0640 root:arca`, replacing the image link |
+| `hostname` | 256 bytes | `/etc/hostname`, `0644 root:root` |
+
+Every entry is optional. Network file names match
+`^[0-7][0-9]-[A-Za-z0-9._-]+\.(network|netdev)$`, so they sort ahead of the
+image's `80-arca-dhcp.network`. `ingress-ports.nft` must pass the same
+grammar as the perimeter loader (`perimeter validate FILE`). `node.json` must
+be a JSON object and `hostname` a single RFC 1123 host label.
+
+`arca-os2-seed.service` runs after `/boot` is mounted and system users exist,
+and before the perimeter, `network-pre.target`, `systemd-networkd`,
+`systemd-tmpfiles-setup` and Arca. It validates every entry before writing
+anything. Any symlink, hidden or unknown entry, oversized file or invalid
+content rejects the whole seed. Nothing is installed, the error appears on
+the console and in the journal, and the boot continues with the unseeded
+defaults. After a successful apply it deletes `arca-seed/` from the ESP and
+logs only the installed paths, never file contents, since a `.netdev` may
+hold a WireGuard private key.
+
+The ESP is outside the verified image, so the seed is read on one boot only.
+The initrd writes `/run/arca-os2/first-boot` only on the boot that creates
+the data volumes. The helper also exits without reading the ESP once
+`/var/lib/arca-os2/.seed-applied` exists. A first boot with no seed writes
+that marker too. A rejected seed writes no marker, but the window still
+closes at the next reboot, so fix the seed and reflash. A seed placed on the
+ESP after the first boot is never applied.
+
+Example, from rescue Linux with the ESP mounted at `/mnt`:
+
+```sh
+mkdir -p /mnt/arca-seed/network
+cat >/mnt/arca-seed/network/10-uplink.network <<'EOF'
+[Match]
+MACAddress=02:00:00:00:00:01
+
+[Network]
+Address=192.0.2.10/29
+Gateway=192.0.2.9
+Address=2001:db8::10/64
+Gateway=2001:db8::1
+DNS=192.0.2.53
+EOF
+printf 'add element inet arca_perimeter ingress_tcp { 443 }\n' >/mnt/arca-seed/ingress-ports.nft
+printf 'node-a\n' >/mnt/arca-seed/hostname
+umount /mnt
+```
 
 ## Hardware support
 
