@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 set -eu
 
-die() { printf 'arca-os2-provision: %s\n' "$*" >&2; exit 1; }
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=boot-message
+. "${0%/*}/boot-message"
+
+die() { boot_message "arca-os2-provision: $*"; exit 1; }
 
 # The profile is part of the signed UKI; only an explicit no-secure-boot-opt-in build may boot without Secure Boot.
 profile=required

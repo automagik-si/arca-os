@@ -1,0 +1,13 @@
+[Unit]
+Description=Print Arca OS boot diagnostics
+DefaultDependencies=no
+Wants=systemd-journald.socket
+After=systemd-journald.socket
+Before=emergency.service emergency.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/arca-os2/emergency-diag
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=15s

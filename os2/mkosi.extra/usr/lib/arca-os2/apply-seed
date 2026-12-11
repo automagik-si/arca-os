@@ -5,6 +5,10 @@ set -eu
 umask 077
 export LC_ALL=C
 
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=boot-message
+. "${0%/*}/boot-message"
+
 # The overrides exist for the test suite; the service sets none of them.
 root=${ARCA_SEED_ROOT:-}
 seed=${ARCA_SEED_ESP:-/boot}/arca-seed
@@ -15,7 +19,7 @@ applied=$state/.seed-applied
 host_name='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
 
 fail() {
-    printf 'arca-os2-seed: rejected the commissioning seed: %s; nothing was installed.\n' "$*" >&2
+    boot_message "arca-os2-seed: rejected the commissioning seed: $*; nothing was installed."
     exit 1
 }
 

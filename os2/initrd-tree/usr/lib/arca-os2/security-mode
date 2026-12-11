@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 set -eu
 
-die() { printf 'arca-os2-provision: %s\n' "$*" >&2; exit 1; }
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=boot-message
+. "${0%/*}/boot-message"
+
+die() { boot_message "arca-os2-provision: $*"; exit 1; }
 
 # The profile is part of the signed UKI; only an explicit no-tpm2-opt-in build may run without TPM 2.0.
 profile=tpm2
@@ -83,6 +87,6 @@ if [ "$profile" = tpm2 ]; then
     die 'TPM 2.0 resource manager missing; enable or install TPM 2.0 before provisioning'
 fi
 if "$tpm1"; then
-    printf '%s\n' 'arca-os2-provision: TPM 1.2 chip(s) ignored under no-tpm2-opt-in; no TPM 2.0 present' >&2
+    boot_message 'arca-os2-provision: TPM 1.2 chip(s) ignored under no-tpm2-opt-in; no TPM 2.0 present'
 fi
 printf 'no-tpm2-opt-in false\n'

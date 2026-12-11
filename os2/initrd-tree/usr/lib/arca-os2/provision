@@ -1,20 +1,65 @@
-#!/bin/sh
+#!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 set -eu
 umask 077
+export LC_ALL=C
 
-die() { printf 'arca-os2-provision: %s\n' "$*" >&2; exit 1; }
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=boot-message
+. "${0%/*}/boot-message"
 
-# LoaderDevicePartUUID names the ESP actually used by systemd-boot.
-var=/sys/firmware/efi/efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
-[ -r "$var" ] || die 'no UEFI boot disk'
-uuid=$(cat "$var" | tail -c +5 | tr -d '\000' | tr 'A-F' 'a-f')
-printf '%s\n' "$uuid" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || die 'invalid ESP identity'
-esp=/dev/disk/by-partuuid/$uuid
-udevadm wait --timeout=90 "$esp"
-disk=/dev/$(lsblk -ndo PKNAME "$esp")
-[ -b "$disk" ] || die 'ESP has no parent block device'
-[ "$(lsblk -ndo PARTN,PARTLABEL "$esp" | xargs)" = '1 esp' ] || die 'unexpected ESP partition'
+die() { boot_message "arca-os2-provision: $*"; exit 1; }
+valid_uuid() { printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'; }
+
+efivars=/sys/firmware/efi/efivars
+if [ -d /sys/firmware/efi ] && ! findmnt -n -t efivarfs -M "$efivars" >/dev/null; then
+    if ! { modprobe efivarfs && mount -t efivarfs efivarfs "$efivars"; }; then
+        boot_message 'Arca OS 2: could not mount efivarfs; checking available EFI boot information'
+    fi
+fi
+
+esp_from_usrhash() {
+    hash=$(awk '{
+        for (i = 1; i <= NF; i++) if ($i ~ /^usrhash=/) { hash = substr($i, 9); count++ }
+    } END { if (count == 1) print tolower(hash) }' /proc/cmdline)
+    printf '%s\n' "$hash" | grep -Eq '^[0-9a-f]{64}$' || die 'no UEFI boot disk'
+    usr_uuid=$(printf '%s\n' "$hash" | sed -E 's/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/\1-\2-\3-\4-\5/')
+    usr_link=/dev/disk/by-partuuid/$usr_uuid
+    udevadm wait --timeout=90 "$usr_link" || die 'no block partition matches UKI usrhash'
+    udevadm settle --timeout=30 || die 'could not settle boot disk discovery'
+    inventory=$(lsblk -lnpo NAME,TYPE,PARTUUID) || die 'cannot enumerate boot disk candidates'
+    matches=$(printf '%s\n' "$inventory" | awk -v id="$usr_uuid" '$2 == "part" && tolower($3) == id { print $1 }')
+    case "$matches" in
+        '') die 'no block partition matches UKI usrhash' ;;
+        *"
+"*) die 'multiple block partitions match UKI usrhash' ;;
+    esac
+    [ -b "$matches" ] && [ "$(readlink -f "$usr_link")" = "$matches" ] || die 'UKI usrhash device identity changed'
+    slot=$(lsblk -dnro PARTN,PARTLABEL,PARTTYPE "$matches") || die 'cannot read UKI usrhash partition identity'
+    printf '%s\n' "$slot" | grep -Eq '^(2 (usr-a|ArcaOS_[0-9]{12})|5 (usr-b|ArcaOS_[0-9]{12})) 8484680c-9521-48c6-9c11-b0720656f69e$' ||
+        die 'unexpected /usr partition for UKI usrhash'
+    disk=$(lsblk -dnpo PKNAME "$matches") || die 'cannot resolve parent disk for UKI usrhash'
+    [ -b "$disk" ] || die 'UKI usrhash partition has no parent block device'
+    candidates=$(lsblk -lnpo NAME,PARTN,PARTLABEL "$disk") || die 'cannot list ESP candidates'
+    esp=$(printf '%s\n' "$candidates" | awk '$2 == 1 && $3 == "esp" { print $1 }')
+    [ -b "$esp" ] || die 'unexpected ESP partition'
+    uuid=$(lsblk -dnro PARTUUID "$esp" | tr 'A-F' 'a-f')
+    valid_uuid "$uuid" || die 'invalid ESP identity'
+    boot_message 'Arca OS 2: LoaderDevicePartUUID absent; resolved boot disk from signed UKI usrhash'
+}
+
+var=$efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+if loader=$(od -An -v -j4 -tu2 "$var" 2>/dev/null); then
+    uuid=$(printf '%s\n' "$loader" | awk '{ for (i = 1; i <= NF; i++) if ($i) printf "%c", $i < 128 ? $i : 63 }' | tr 'A-F' 'a-f')
+    valid_uuid "$uuid" || die 'invalid ESP identity'
+    esp=/dev/disk/by-partuuid/$uuid
+    udevadm wait --timeout=90 "$esp" || die 'could not find the UEFI boot partition'
+    disk=$(lsblk -dnpo PKNAME "$esp") || die 'cannot resolve the ESP parent disk'
+    [ -b "$disk" ] || die 'ESP has no parent block device'
+    [ "$(lsblk -dnro PARTN,PARTLABEL "$esp")" = '1 esp' ] || die 'unexpected ESP partition'
+else
+    esp_from_usrhash
+fi
 
 # Refuses unless Secure Boot is enforcing or the image explicitly opted out of it.
 secure=$(/usr/lib/arca-os2/secure-boot-mode)
@@ -31,17 +76,14 @@ fi
 
 mkdir -p /run/arca-os2 /run/udev/rules.d
 if ! $secure_boot; then
-    warning='Arca OS 2: Secure Boot is disabled; booting by explicit no-secure-boot-opt-in.'
-    printf '\n%s\n' "$warning" >/dev/console
-    if [ -c /dev/tty0 ]; then
-        printf '\n%s\n' "$warning" >/dev/tty0
-    fi
+    boot_message 'Arca OS 2: Secure Boot is disabled; booting by explicit no-secure-boot-opt-in.'
 fi
 printf 'SUBSYSTEM=="block", ENV{ID_PART_ENTRY_UUID}=="%s", SYMLINK+="arca-os2-esp", OPTIONS+="db_persist"\n' \
     "$uuid" > /run/udev/rules.d/99-arca-os2-esp.rules
-udevadm control --reload
-udevadm trigger --action=change "/sys$(udevadm info --query=path --name "$esp")"
-udevadm wait --timeout=30 /dev/arca-os2-esp
+udevadm control --reload || die 'could not load the ESP udev rule'
+udev_path=$(udevadm info --query=path --name "$esp") || die 'could not find the ESP sysfs path'
+udevadm trigger --action=change "/sys$udev_path" || die 'could not apply the ESP udev rule'
+udevadm wait --timeout=30 /dev/arca-os2-esp || die 'could not create the ESP device link'
 printf '%s\n' "$disk" >/run/arca-os2/disk
 # Read the partition table once per step; a failed listing must never look like a fresh disk.
 layout() {
@@ -51,12 +93,21 @@ layout() {
 part() {
     printf '%s\n' "$parts" | awk -v n="$1" 'NF == 2 && $2 == n { print $1 }'
 }
-# MakeDirectories= honours the umask; the new root's /etc and /var must stay world-readable.
-repart() (
-    umask 022
-    PATH="/usr/lib/arca-os2/mkfs:$PATH" SYSTEMD_REPART_MKFS_OPTIONS_XFS="-m reflink=1,crc=1" \
-    systemd-repart --dry-run=no --empty=refuse "$@" "$disk"
-)
+repart() {
+    log=$(mktemp /run/arca-os2/repart.XXXXXX) || die 'cannot capture systemd-repart output'
+    # MakeDirectories= honours the umask; /etc and /var must stay world-readable.
+    if (umask 022
+        set -o pipefail
+        # Repart has already discarded the new partitions before formatting them.
+        PATH="/usr/lib/arca-os2/mkfs:$PATH" SYSTEMD_REPART_MKFS_OPTIONS_XFS="-K -m reflink=1,crc=1" \
+            systemd-repart --dry-run=no --empty=refuse "$@" "$disk" 2>&1 | tee "$log" >&2); then
+        rm -f "$log"
+        return
+    fi
+    boot_message "$(cat "$log")"
+    rm -f "$log"
+    die 'systemd-repart failed'
+}
 layout
 case "$numbers" in
     '1 2 3 4')
@@ -67,10 +118,10 @@ case "$numbers" in
             repart --definitions=/usr/lib/arca-os2/repart.d \
                 --tpm2-device=auto --tpm2-pcrs=7 --tpm2-public-key="$pcr_key" --tpm2-public-key-pcrs=11
         else
-            printf '\nArca OS 2: no TPM 2.0; creating unencrypted volumes by explicit opt-in.\n' >/dev/console
+            boot_message 'Arca OS 2: no TPM 2.0; creating unencrypted volumes by explicit opt-in.'
             repart --definitions=/usr/lib/arca-os2/repart-no-tpm2.d
         fi
-        udevadm settle --timeout=30
+        udevadm settle --timeout=30 || die 'could not settle provisioned device discovery'
         layout
         [ "$numbers" = '1 2 3 4 5 6 7 8 9 10' ] && [ -b "$(part 10)" ] || die 'provisioning did not create the data volumes'
         # Only the boot that created the data volumes may apply the ESP commissioning seed.
@@ -105,8 +156,9 @@ unlock() {
         [ -z "$hooked" ] || die "unlock hook mapped unencrypted $name"
         [ "$profile" = no-tpm2-opt-in ] || die "$name is not encrypted and this image requires TPM 2.0 encryption"
         ! $tpm2 || die "$name is not encrypted but TPM 2.0 is present; reprovision the disk to seal it"
-        modprobe dm_mod
-        dmsetup create "$name" --table "0 $(blockdev --getsz "$device") linear $device 0"
+        modprobe dm_mod || die 'could not load the device mapper'
+        sectors=$(blockdev --getsz "$device") || die "could not read the size of $name"
+        dmsetup create "$name" --table "0 $sectors linear $device 0" || die "could not map $name"
         printf 'volume_%s=none-opt-in\n' "$name" >>/run/arca-os2/posture
         return 0
     fi
@@ -115,7 +167,7 @@ unlock() {
         return 0
     fi
     $tpm2 || die "$name is TPM 2.0 encrypted but no TPM 2.0 is available"
-    /usr/lib/systemd/systemd-cryptsetup attach "$name" "$device" - 'tpm2-device=auto,headless'
+    /usr/lib/systemd/systemd-cryptsetup attach "$name" "$device" - 'tpm2-device=auto,headless' || die "could not unlock $name"
     printf 'volume_%s=luks2-tpm2\n' "$name" >>/run/arca-os2/posture
     metadata=$(cryptsetup luksDump --dump-json-metadata "$device")
     if ! printf '%s\n' "$metadata" | grep -Eq '"type"[[:space:]]*:[[:space:]]*"systemd-recovery"'; then

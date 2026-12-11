@@ -70,9 +70,11 @@ intake reports it missing. Hosts that cannot have TPM 2.0 need the explicit
 opt-in profile described below.
 
 The seed disk contains the 1 GiB ESP and the signed A slot. The initrd
-resolves the ESP's parent using the actual UEFI boot-loader device UUID. It
-appends the 3 GiB B slot and its verity partitions and creates the encrypted
-root, state and engine partitions exclusively on that parent. Provision
+resolves the ESP's parent using the UEFI boot-loader device UUID. If firmware
+does not expose that variable, the initrd uses the signed UKI's `usrhash=` to
+identify a unique A or B slot and find the ESP on that same disk. It appends
+the 3 GiB B slot and its verity partitions and creates the encrypted root,
+state and engine partitions exclusively on that parent. Provision
 using a target large enough for the 8 GiB root, 64 GiB state, 200 GiB minimum
 engine, and the ESP and two `/usr` slots. Equal repart weight and padding
 weight give the engine half of the remaining space when the disk is large
@@ -332,7 +334,10 @@ install a three-try UKI on the ESP. Boot assessment requires a responsive
 Arca socket, a read-only Firecracker helper probe through the Arca user,
 accessible KVM when advertised, and a correctly mounted engine. A failed
 health check reboots an unblessed entry so systemd-boot can try again and fall
-back after three failures. The native Arca client, its update window and
+back after three failures. Blessing and the health-triggered reboot require
+the loader's `LoaderBootCountPath` EFI variable. Without it, systemd treats
+the boot as uncounted and Arca still runs the health check.
+The native Arca client, its update window and
 promotion control are cross-repository integration points. The OS 2 image
 provides the staging and boot contract.
 

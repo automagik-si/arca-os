@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+
+boot_message() {
+    printf '%s\n' "$*" >&2 || :
+    for terminal in /dev/console /dev/tty0; do
+        if [ -c "$terminal" ] && [ -w "$terminal" ]; then
+            { printf '%s\n' "$*" >"$terminal"; } 2>/dev/null || :
+        fi
+    done
+}

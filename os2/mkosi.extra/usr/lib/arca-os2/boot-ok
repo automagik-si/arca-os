@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 set -eu
 
-die() { printf 'arca-boot-ok: %s\n' "$*" >&2; exit 1; }
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=boot-message
+. "${0%/*}/boot-message"
+
+die() { boot_message "arca-boot-ok: $*"; exit 1; }
 engine=/var/lib/arca-engine
 options=$(findmnt -n -M "$engine" -t xfs -o OPTIONS) || die 'engine is not mounted as XFS'
 case ",$options," in *,noexec,* | *,nodev,*) die 'engine requires exec,dev' ;; esac
