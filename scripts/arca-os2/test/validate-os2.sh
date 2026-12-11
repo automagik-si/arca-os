@@ -96,14 +96,29 @@ boot_ok = (os2 / "mkosi.extra/usr/lib/arca-os2/boot-ok").read_text()
 assert 'xfs_info "$engine"' in boot_ok and "reflink=1" in boot_ok
 assert provision.index("/usr/lib/arca-os2/security-mode") < provision.index("systemd-repart --dry-run=no")
 assert 'SYSTEMD_REPART_MKFS_OPTIONS_XFS="-m reflink=1,crc=1"' in provision
+assert "efivars/SecureBoot" not in provision
+assert provision.index("/usr/lib/arca-os2/secure-boot-mode") < provision.index("systemd-repart --dry-run=no")
+assert "secure_boot_profile=%s\\nsecure_boot_at_initrd=%s" in provision
+assert provision.index('if [ -z "$(part 10)" ]') < provision.index(": >/run/arca-os2/first-boot") < provision.index("if $tpm2")
+build = (scripts / "build.sh").read_text()
+assert "if [[ $secure == required ]]; then\n    printf '\\nsecure-boot-enroll force\\n'" in build
+assert "secure_boot_profile=" in (scripts / "audit-build.sh").read_text()
+assert "secure_boot_profile=" in (os2 / "mkosi.finalize.d/90-audit").read_text()
 units = os2 / "mkosi.extra/usr/lib/systemd/system"
 preset = (units.parent / "system-preset/00-arca.preset").read_text().splitlines()
-assert {"enable arca-perimeter.service", "enable arca-security-profile.service",
+assert {"enable arca-perimeter.service", "enable arca-security-profile.service", "enable arca-os2-seed.service",
         "disable nftables.service", "disable drbd.service"} <= set(preset)
 assert config(units / "systemd-networkd.service.d/arca-perimeter.conf", "Unit")["Requires"] == "arca-perimeter.service"
 perimeter = config(units / "arca-perimeter.service", "Unit")
 assert "network-pre.target" in perimeter["Before"].split() and perimeter["DefaultDependencies"] == "no"
 assert "nft list table inet arca_perimeter" in (units.parents[1] / "arca-os2/boot-ok").read_text()
+seed = config(units / "arca-os2-seed.service", "Unit")
+assert seed["DefaultDependencies"] == "no" and seed["ConditionPathExists"] == "/run/arca-os2/first-boot"
+assert seed["RequiresMountsFor"] == "/boot" and {"boot.mount", "systemd-sysusers.service"} <= set(seed["After"].split())
+assert {"arca-perimeter.service", "network-pre.target", "systemd-networkd.service", "systemd-tmpfiles-setup.service",
+        "arca.service"} <= set(seed["Before"].split())
+assert config(units / "arca-os2-seed.service", "Service")["Type"] == "oneshot"
+assert config(units / "arca-os2-seed.service", "Install")["WantedBy"] == "sysinit.target"
 
 rules = (units.parents[1] / "arca-os2/nftables/perimeter.nft").read_text()
 chain = [line.strip() for line in rules[rules.index("chain input {"):rules.index("chain fabric {")].splitlines()]
@@ -227,15 +242,21 @@ unit_root=$tmp/unit-root
 mkdir -p "$unit_root/usr/lib/systemd" "$unit_root/etc" "$unit_root/usr/local/bin" "$unit_root/usr/lib/arca-os2"
 cp -a /usr/lib/systemd/system "$unit_root/usr/lib/systemd/"
 cp -a "$repo/os2/"{mkosi.extra,initrd-tree,rehearsal-tree}/usr/lib/systemd/system/. "$unit_root/usr/lib/systemd/system/"
-for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,provision,enrollment-console,rehearsal,perimeter,security-profile} \
+for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,provision,enrollment-console,rehearsal,perimeter,security-profile,apply-seed} \
     usr/local/bin/arca usr/bin/test; do
     install -D -m0755 /usr/bin/true "$unit_root/$executable"
 done
 printf 'ID=debian\n' >"$unit_root/etc/os-release"
 systemd-analyze --root="$unit_root" verify --man=no --generators=no --recursive-errors=no \
     arca.service arca-boot-ok.service arca-boot-fail-reboot.service arca-console.service arca-os2-provision.service \
-    arca-os2-rehearsal.service arca-perimeter.service arca-security-profile.service \
+    arca-os2-rehearsal.service arca-perimeter.service arca-security-profile.service arca-os2-seed.service \
     boot.mount var-lib-arca.mount 'var-lib-arca\x2dengine.mount'
+# The seed runs between the ESP mount and the perimeter and network without an ordering cycle.
+mkdir -p "$unit_root/usr/lib/systemd/system/sysinit.target.wants"
+ln -sf ../arca-os2-seed.service ../arca-perimeter.service "$unit_root/usr/lib/systemd/system/sysinit.target.wants/"
+python3 "$here/test/unit-order.py" "$unit_root" multi-user.target --expect arca-os2-seed.service boot.mount \
+    systemd-sysusers.service arca-perimeter.service network-pre.target systemd-networkd.service \
+    systemd-tmpfiles-setup.service arca.service
 
 mkdir "$tmp/bin"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$BOOT_STATUS"; exit "${BOOT_STATUS_EXIT:-0}"' >"$tmp/bin/bless-boot"
@@ -354,6 +375,32 @@ expect_failure 'unknown encryption profile silent' security_mode silent no-tpm n
 [[ $(security_mode no-tpm2-opt-in no-tpm bank) == 'no-tpm2-opt-in false' ]]
 expect_failure 'unknown encryption profile: none' "$here/build.sh" --encryption-profile none --check
 
+# Secure Boot profile: only an explicit opt-in image boots without Secure Boot, and enforcing stays reported.
+secure_boot_mode() {
+    local dir=$tmp/secure-$1-$2
+    mkdir -p "$dir"
+    [[ $1 == default ]] || printf '%s\n' "$1" >"$dir/profile"
+    case "$2" in
+        on) printf '\007\000\000\000\001' >"$dir/SecureBoot" ;;
+        off) printf '\007\000\000\000\000' >"$dir/SecureBoot" ;;
+    esac
+    sed -e "s|/usr/lib/arca-os2/secure-boot-profile|$dir/profile|g" \
+        -e "s|/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c|$dir/SecureBoot|" \
+        "$repo/os2/initrd-tree/usr/lib/arca-os2/secure-boot-mode" >"$dir/run"
+    sh "$dir/run"
+}
+for profile in default required; do
+    for state in absent off; do
+        expect_failure 'enable Secure Boot or enter UEFI setup mode' secure_boot_mode "$profile" "$state"
+    done
+done
+expect_failure 'unknown secure boot profile silent' secure_boot_mode silent on
+[[ $(secure_boot_mode default on) == 'required true' ]]
+[[ $(secure_boot_mode no-secure-boot-opt-in absent) == 'no-secure-boot-opt-in false' ]]
+[[ $(secure_boot_mode no-secure-boot-opt-in off) == 'no-secure-boot-opt-in false' ]]
+[[ $(secure_boot_mode no-secure-boot-opt-in on) == 'no-secure-boot-opt-in true' ]]
+expect_failure 'unknown secure boot profile: silent' "$here/build.sh" --secure-boot-profile silent --check
+
 # Telemetry reports the posture the initrd recorded and never fails.
 printf '%s\n' '#!/bin/sh' 'echo /dev/mapper/usr' >"$tmp/stub/findmnt"
 printf '%s\n' '#!/bin/sh' 'echo "0 6291456 verity 1 /dev/sda2 /dev/sda3 4096 4096"' >"$tmp/stub/dmsetup"
@@ -364,7 +411,10 @@ security_profile() {
     mkdir -p "$root/run/arca-os2" "$root/usr/lib/arca-os2" "$root/sys/firmware/efi/efivars" "$root/sys/class/tpm/tpm0"
     printf '%s\n' "$2" >"$root/usr/lib/arca-os2/encryption-profile"
     printf '%s\n' "${@:4}" >"$root/run/arca-os2/posture"
-    printf '\007\000\000\000\001' >"$root/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    [[ -z ${SB_PROFILE:-} ]] || printf '%s\n' "$SB_PROFILE" >"$root/usr/lib/arca-os2/secure-boot-profile"
+    if [[ ${SB_STATE:-on} == on ]]; then
+        printf '\007\000\000\000\001' >"$root/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    fi
     if [[ $3 == tpm ]]; then
         mkdir -p "$root/dev" "$root/sys/class/tpm/tpm0/pcr-sha256"
         touch "$root/dev/tpmrm0"
@@ -384,7 +434,48 @@ jq -e '.profile == "no-tpm2-opt-in" and .encryption == "none-opt-in" and .tpm2_p
 grep -q '^<4>Security warning: data volumes are unencrypted' "$tmp/profile-opt-in/log"
 security_profile sealed tpm2 tpm profile=tpm2 tpm2_present=true \
     volume_root=luks2-tpm2 volume_arca-state=luks2-tpm2 volume_arca-engine=luks2-tpm2 >"$tmp/sealed.json"
-jq -e '.encryption == "luks2-tpm2" and .tpm2_present and .warnings == [] and .unlock_hooks == []' "$tmp/sealed.json" >/dev/null
+jq -e '.encryption == "luks2-tpm2" and .tpm2_present and .warnings == [] and .unlock_hooks == []
+    and .secure_boot_profile == "required" and .secure_boot' "$tmp/sealed.json" >/dev/null
+SB_PROFILE=no-secure-boot-opt-in SB_STATE=absent security_profile no-secure-boot tpm2 tpm profile=tpm2 tpm2_present=true \
+    secure_boot_profile=no-secure-boot-opt-in secure_boot_at_initrd=false \
+    volume_root=luks2-tpm2 volume_arca-state=luks2-tpm2 volume_arca-engine=luks2-tpm2 >"$tmp/no-secure-boot.json"
+jq -e '.secure_boot_profile == "no-secure-boot-opt-in" and (.secure_boot | not) and (.uki_signed | not)
+    and .encryption == "luks2-tpm2" and .warnings == ["Secure Boot is disabled by explicit no-secure-boot-opt-in"]' \
+    "$tmp/no-secure-boot.json" >/dev/null
+grep -q '^<4>Security warning: Secure Boot is disabled by explicit' "$tmp/profile-no-secure-boot/log"
+SB_STATE=absent security_profile secure-boot-off tpm2 tpm profile=tpm2 tpm2_present=true secure_boot_at_initrd=true \
+    volume_root=luks2-tpm2 volume_arca-state=luks2-tpm2 volume_arca-engine=luks2-tpm2 >"$tmp/secure-boot-off.json"
+jq -e '.secure_boot_profile == "required"
+    and .warnings == ["Secure Boot is disabled", "Secure Boot state changed since the initrd ran"]' \
+    "$tmp/secure-boot-off.json" >/dev/null
+SB_PROFILE=no-secure-boot-opt-in security_profile opt-in-enforcing tpm2 tpm profile=tpm2 tpm2_present=true \
+    secure_boot_profile=no-secure-boot-opt-in secure_boot_at_initrd=true \
+    volume_root=luks2-tpm2 volume_arca-state=luks2-tpm2 volume_arca-engine=luks2-tpm2 >"$tmp/opt-in-enforcing.json"
+jq -e '.secure_boot and .uki_signed and .warnings == []' "$tmp/opt-in-enforcing.json" >/dev/null
+
+# Publishing keeps each Secure Boot profile on its own update tree; trees from before the profile serve required.
+publish=$tmp/publish
+mkdir -p "$publish/ca/files" "$publish/build" "$publish/tree-required" "$publish/tree-legacy" "$publish/tree-opt-in"
+openssl req -new -x509 -key "$tmp/signing.key" -subj /CN=Publish-fixture -out "$publish/ca/files/update-E1.crt"
+publish_build() {
+    {
+        printf 'ca_mode=test\nprofile=bare-metal\nimage_version=202601010001\nencryption_profile=tpm2\n'
+        printf 'secure_boot_profile=%s\n' "$1"
+        printf 'update_ca_sha256=%s\n' "$(openssl x509 -in "$publish/ca/files/update-E1.crt" -outform DER | sha256sum | cut -d' ' -f1)"
+        printf 'update_ed25519_sha256=%s\n' "$(openssl pkey -in "$tmp/signing.key" -pubout -outform DER | sha256sum | cut -d' ' -f1)"
+    } >"$publish/build/ca.info"
+    (cd "$publish/build" && sha256sum ca.info >SHA256SUMS)
+}
+publish() { ARCA_TEST_CA_DIR=$publish/ca "$here/publish-build.sh" "$publish/build" "$publish/$1" testing "$tmp/signing.key"; }
+printf 'required\n' >"$publish/tree-required/.secure-boot-profile"
+printf '{}\n' >"$publish/tree-legacy/index.json"
+printf 'no-secure-boot-opt-in\n' >"$publish/tree-opt-in/.secure-boot-profile"
+publish_build no-secure-boot-opt-in
+expect_failure 'this tree serves required Secure Boot images; publish no-secure-boot-opt-in builds' publish tree-required
+expect_failure 'this tree serves required Secure Boot images; publish no-secure-boot-opt-in builds' publish tree-legacy
+[[ $(cat "$publish/tree-legacy/.secure-boot-profile") == required ]]
+publish_build required
+expect_failure 'this tree serves no-secure-boot-opt-in Secure Boot images; publish required builds' publish tree-opt-in
 security_profile mixed no-tpm2-opt-in tpm profile=no-tpm2-opt-in tpm2_present=true \
     volume_root=none-opt-in volume_arca-state=luks2-tpm2 >"$tmp/mixed.json"
 jq -e '.encryption == "mixed" and (.warnings | length) == 1' "$tmp/mixed.json" >/dev/null
@@ -487,6 +578,11 @@ if [[ $(id -u) == 0 ]] && command -v nft >/dev/null; then
 else
     printf '%s\n' 'Perimeter nft -c and namespace tests need root; run this suite again as root'
 fi
+"$lib/perimeter" validate "$lib/nftables/ingress-ports.nft.example"
+printf 'flush ruleset\n' >"$tmp/bad-declaration"
+expect_failure 'Rejected' "$lib/perimeter" validate "$tmp/bad-declaration"
+expect_failure 'usage' "$lib/perimeter" validate
+"$here/test/apply-seed.sh"
 
 # Prod CA material must stay untouched by OS 2 changes when a base revision is given.
 if [[ -n ${ARCA_OS2_UNTOUCHED_BASE:-} ]]; then
