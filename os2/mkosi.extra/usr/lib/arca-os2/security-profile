@@ -36,7 +36,7 @@ verity=false
 usr=$(findmnt -rn -M /usr -o MAJ:MIN 2>/dev/null)
 if [ -n "$usr" ] && mapper=$(cat "/sys/dev/block/$usr/dm/name" 2>/dev/null) && [ -n "$mapper" ] &&
     dmsetup table -- "$mapper" 2>/dev/null |
-    awk '$3 == "verity" {found = 1} END {exit !found}'; then
+    grep -Eq '^[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+verity([[:space:]]|$)'; then
     verity=true
 fi
 root_locked=false

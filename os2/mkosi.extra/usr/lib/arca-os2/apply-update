@@ -20,7 +20,7 @@ for definition in '2 usr-a ' '3 usr-a-verity -verity' '4 usr-a-verity-sig -verit
     number=$1
     label=$2
     suffix=${3:-}
-    current=$(lsblk -nrpo PARTN,PARTLABEL "$disk" | awk -v n="$number" '$1 == n {print $2}')
+    current=$(lsblk -nrpo PARTN,PARTLABEL "$disk" | sed -nE "s/^${number}[[:blank:]]+(.+)$/\\1/p")
     [ -n "$current" ] || die "slot $number has no GPT label"
     [ "$current" = "$label" ] || continue
     case "$label" in

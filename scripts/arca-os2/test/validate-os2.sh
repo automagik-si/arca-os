@@ -346,26 +346,35 @@ for file in lib/arca-os2/boot-message lib/arca-os2/emergency-diag lib/systemd/sy
     cmp "$repo/os2/initrd-tree/usr/$file" "$repo/os2/mkosi.extra/usr/$file"
 done
 diag=$tmp/emergency-diag
-mkdir -p "$diag/bin" "$diag/efivars"
+no_awk=$tmp/no-awk
+mkdir -p "$no_awk" "$diag/bin" "$diag/efivars"
+for command in cat chmod cut grep jq ls mkdir mv od sed sort tail tee tr; do
+    ln -s "$(command -v "$command")" "$no_awk/$command"
+done
 for command in systemctl lsblk; do
     printf '%s\n' '#!/bin/sh' 'exit 0' >"$diag/bin/$command"
 done
 printf '%s\n' '#!/bin/sh' \
-    "echo 'arca-os2-provision: unexpected ESP partition'" "echo 'PrivateKey=synthetic-fixture'" >"$diag/bin/journalctl"
+    "echo 'arca-os2-provision: unexpected ESP partition'" \
+    "echo 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal'" \
+    "echo 'PrivateKey=synthetic-fixture'" >"$diag/bin/journalctl"
 chmod +x "$diag/bin/"*
 touch "$diag/tty0" "$diag/ttyS0"
 printf '%s\n' 'synthetic-efi-content' >"$diag/efivars/LoaderFixture"
-sed -e "s|/dev/|$diag/|g; s|/sys/firmware/efi/efivars/|$diag/efivars/|g" -e 's/\[ -c /[ -f /g' \
-    "$repo/os2/initrd-tree/usr/lib/arca-os2/emergency-diag" >"$diag/run"
-PATH="$diag/bin:$PATH" sh "$diag/run" >"$diag/journal"
-for output in "$diag/tty0" "$diag/ttyS0" "$diag/journal"; do
-    grep -Fxq 'Arca OS 2 emergency diagnostics' "$output"
-    grep -Fxq 'arca-os2-provision: unexpected ESP partition' "$output"
-    grep -Fq 'LoaderFixture' "$output"
-    if grep -Eq 'synthetic-(fixture|efi-content)' "$output"; then
-        printf '%s\n' 'emergency diagnostics replayed sensitive input' >&2
-        exit 1
-    fi
+for tree in initrd-tree mkosi.extra; do
+    sed -e "s|/dev/|$diag/|g; s|/sys/firmware/efi/efivars/|$diag/efivars/|g" -e 's/\[ -c /[ -f /g' \
+        "$repo/os2/$tree/usr/lib/arca-os2/emergency-diag" >"$diag/run"
+    PATH="$diag/bin:$no_awk" /bin/sh "$diag/run" >"$diag/journal"
+    for output in "$diag/tty0" "$diag/ttyS0" "$diag/journal"; do
+        grep -Fxq 'Arca OS 2 emergency diagnostics' "$output"
+        grep -Fxq 'arca-os2-provision: unexpected ESP partition' "$output"
+        grep -Fxq 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal' "$output"
+        grep -Fq 'LoaderFixture' "$output"
+        if grep -Eq 'synthetic-(fixture|efi-content)|awk: not found' "$output"; then
+            printf '%s\n' 'emergency diagnostics replayed sensitive input or used awk' >&2
+            exit 1
+        fi
+    done
 done
 
 # boot-ok's socket probe ignores the arca account's .curlrc and fails on a truncated reply.
@@ -643,7 +652,7 @@ security_profile() {
         -e "s#/usr/sbin/#$root/usr/sbin/#g" -e "s#/usr/bin/#$root/usr/bin/#g" \
         -e "s#/dev/tpmrm\*#$root/dev/tpmrm*#" -e 's/\[ -c /[ -f /' \
         "$repo/os2/mkosi.extra/usr/lib/arca-os2/security-profile" >"$root/run.sh"
-    PATH="$tmp/stub:$PATH" sh "$root/run.sh" >"$root/log"
+    PATH="$tmp/stub:$no_awk" /bin/sh "$root/run.sh" >"$root/log"
     cat "$root/run/arca-os/security-profile.json"
 }
 security_profile opt-in no-tpm2-opt-in tpm1 profile=no-tpm2-opt-in tpm2_present=false \

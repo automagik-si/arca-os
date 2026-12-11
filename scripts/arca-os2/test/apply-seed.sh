@@ -20,8 +20,11 @@ printf '%s\n' '#!/bin/sh' 'cat >/dev/null' >"$stub/nft"
 chmod +x "$stub/getent" "$stub/nft"
 sed "s|/usr/lib/arca-os2/nftables/|$lib/nftables/|" "$lib/perimeter" >"$tmp/perimeter"
 chmod +x "$tmp/perimeter"
+cp "$lib/apply-seed" "$tmp/apply-seed"
+sed -e "s|/dev/|$tmp/|g" -e 's/\[ -c /[ -f /g; s/>"\$terminal"/>>"$terminal"/' \
+    "$lib/boot-message" >"$tmp/boot-message"
 apply() {
-    PATH="$stub:$PATH" ARCA_SEED_ROOT=$root ARCA_SEED_ESP=$esp ARCA_SEED_PERIMETER=$tmp/perimeter sh "$lib/apply-seed"
+    PATH="$stub:$PATH" ARCA_SEED_ROOT=$root ARCA_SEED_ESP=$esp ARCA_SEED_PERIMETER=$tmp/perimeter sh "$tmp/apply-seed"
 }
 
 # A freshly provisioned root: first-boot marker, tmpfiles-style node.json link and a complete seed.
@@ -29,6 +32,8 @@ fresh() {
     rm -rf "$root" "$esp"
     mkdir -p "$root/run/arca-os2" "$root/etc/arca" "$seed/network"
     : >"$root/run/arca-os2/first-boot"
+    : >"$tmp/tty0"
+    : >"$tmp/console"
     ln -s /usr/lib/arca-os2/node.json "$root/etc/arca/node.json"
     printf '%s\n' '[Match]' 'MACAddress=02:00:00:00:00:01' '' '[Network]' 'Address=192.0.2.10/29' \
         'Gateway=192.0.2.9' 'Address=2001:db8::10/64' 'Gateway=2001:db8::1' 'DNS=192.0.2.53' \
@@ -115,7 +120,7 @@ apply >/dev/null
 fresh
 rm -r "$seed/network/20-wg0.netdev" "$seed/ingress-ports.nft" "$seed/node.json"
 mkdir "$root/etc/hostname"
-expect_rejected '/etc/hostname is a directory'
+expect_rejected 'commissioning seed destination is a directory'
 [[ ! -e $root/etc/systemd/network/10-uplink.network ]]
 
 # A missing group is refused before anything is written.
@@ -129,23 +134,23 @@ SEED_GROUPS='' apply >/dev/null
 
 fresh
 touch "$seed/authorized_keys"
-expect_rejected 'unexpected entry authorized_keys'
+expect_rejected 'unexpected entry in commissioning seed'
 fresh
 touch "$seed/.hidden"
-expect_rejected 'unexpected entry .hidden'
+expect_rejected 'unexpected entry in commissioning seed'
 fresh
 mkdir "$seed/network/nested"
-expect_rejected 'network/nested is not an allowed unit name'
+expect_rejected 'invalid network unit filename'
 fresh
 rm "$seed/hostname"
 ln -s /etc/passwd "$seed/hostname"
-expect_rejected 'hostname is not a regular file'
+expect_rejected 'commissioning seed entry is not a regular file'
 fresh
 ln -s ../../../root/etc/shadow "$seed/network/30-escape.network"
-expect_rejected 'network/30-escape.network is not a regular file'
+expect_rejected 'commissioning seed entry is not a regular file'
 fresh
 mkdir "$seed/network/40-dir.network"
-expect_rejected 'network/40-dir.network is not a regular file'
+expect_rejected 'commissioning seed entry is not a regular file'
 fresh
 rm -r "$seed/network"
 ln -s "$tmp" "$seed/network"
@@ -153,16 +158,27 @@ expect_rejected 'network is not a directory'
 fresh
 rm -r "$seed"
 ln -s "$tmp" "$seed"
-expect_rejected 'arca-seed is not a directory'
+expect_rejected 'commissioning seed directory invalid'
 fresh
 rm -r "$seed"
 : >"$seed"
-expect_rejected 'arca-seed is not a directory'
+expect_rejected 'commissioning seed directory invalid'
 for name in 80-override.network 99-late.netdev 10-up.conf 1-short.network '10-up network' 10-.network \
     $'10-up.network\n20-wg0.netdev' $'10-up\t.network' 10-up.network.bak; do
     fresh
     : >"$seed/network/$name"
-    expect_rejected 'is not an allowed unit name'
+    expect_rejected 'invalid network unit filename'
+done
+for entry in 'SENSITIVE_MARKER_9999' 'network/SENSITIVE_MARKER_9999'; do
+    fresh
+    : >"$seed/$entry"
+    reason='unexpected entry in commissioning seed'
+    if [[ $entry == network/* ]]; then reason='invalid network unit filename'; fi
+    expect_rejected "$reason"
+    for output in "$tmp/tty0" "$tmp/console"; do
+        grep -Fxq "arca-os2-seed: rejected the commissioning seed: $reason; nothing was installed." "$output"
+        if grep -Fq 'SENSITIVE_MARKER_9999' "$output"; then exit 1; fi
+    done
 done
 for body in '{' '[]' '"text"' '' '{}{}' '{} {"a": 1}'; do
     fresh
@@ -185,11 +201,11 @@ for body in 'Node-A' 'node_a' '-node' 'node-' 'node.example.test' "$long" "$(pri
 done
 fresh
 head -c 65537 /dev/zero | tr '\0' ' ' >"$seed/node.json"
-expect_rejected 'node.json exceeds 65536 bytes'
+expect_rejected 'commissioning seed entry exceeds size limit'
 fresh
 head -c 16385 /dev/zero | tr '\0' '#' >"$seed/network/10-uplink.network"
-expect_rejected 'network/10-uplink.network exceeds 16384 bytes'
+expect_rejected 'commissioning seed entry exceeds size limit'
 fresh
 head -c 257 /dev/zero | tr '\0' 'a' >"$seed/hostname"
-expect_rejected 'hostname exceeds 256 bytes'
+expect_rejected 'commissioning seed entry exceeds size limit'
 printf '%s\n' 'Commissioning seed tests passed'

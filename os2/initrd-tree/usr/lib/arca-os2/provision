@@ -11,6 +11,28 @@ export LC_ALL=C
 die() { boot_message "arca-os2-provision: $*"; exit 1; }
 valid_uuid() { printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'; }
 
+decode_loader_uuid() (
+    [ -r "$1" ] || exit 1
+    bytes=$(od -An -v -j4 -N75 -tu1 "$1") || exit 1
+    set -f
+    # shellcheck disable=SC2086
+    set -- $bytes
+    case $# in
+        72 | 74) ;;
+        *) exit 1 ;;
+    esac
+    units=0
+    while [ "$units" -lt 36 ]; do
+        [ "$1" -gt 0 ] && [ "$1" -lt 128 ] && [ "$2" = 0 ] || exit 1
+        printf '%b' "\\0$(printf '%03o' "$1")"
+        shift 2
+        units=$((units + 1))
+    done
+    if [ "$#" -eq 2 ]; then
+        [ "$1" = 0 ] && [ "$2" = 0 ] || exit 1
+    fi
+)
+
 efivars=/sys/firmware/efi/efivars
 if [ -d /sys/firmware/efi ] && ! findmnt -n -t efivarfs -M "$efivars" >/dev/null; then
     if ! { modprobe efivarfs && mount -t efivarfs efivarfs "$efivars"; }; then
@@ -19,16 +41,16 @@ if [ -d /sys/firmware/efi ] && ! findmnt -n -t efivarfs -M "$efivars" >/dev/null
 fi
 
 esp_from_usrhash() {
-    hash=$(awk '{
-        for (i = 1; i <= NF; i++) if ($i ~ /^usrhash=/) { hash = substr($i, 9); count++ }
-    } END { if (count == 1) print tolower(hash) }' /proc/cmdline)
-    printf '%s\n' "$hash" | grep -Eq '^[0-9a-f]{64}$' || die 'no UEFI boot disk'
+    hash=$(tr '[:space:]' '\n' </proc/cmdline | sed -n '/^usrhash=/p' | tr 'A-F' 'a-f')
+    hash=${hash#usrhash=}
+    [ "${#hash}" -eq 64 ] && printf '%s\n' "$hash" | grep -Eq '^[0-9a-f]{64}$' || die 'no UEFI boot disk'
     usr_uuid=$(printf '%s\n' "$hash" | sed -E 's/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/\1-\2-\3-\4-\5/')
     usr_link=/dev/disk/by-partuuid/$usr_uuid
     udevadm wait --timeout=90 "$usr_link" || die 'no block partition matches UKI usrhash'
     udevadm settle --timeout=30 || die 'could not settle boot disk discovery'
     inventory=$(lsblk -lnpo NAME,TYPE,PARTUUID) || die 'cannot enumerate boot disk candidates'
-    matches=$(printf '%s\n' "$inventory" | awk -v id="$usr_uuid" '$2 == "part" && tolower($3) == id { print $1 }')
+    matches=$(printf '%s\n' "$inventory" |
+        sed -nE "s/^([^[:space:]]+)[[:blank:]]+part[[:blank:]]+${usr_uuid}[[:blank:]]*$/\\1/Ip")
     case "$matches" in
         '') die 'no block partition matches UKI usrhash' ;;
         *"
@@ -40,25 +62,35 @@ esp_from_usrhash() {
         die 'unexpected /usr partition for UKI usrhash'
     disk=$(lsblk -dnpo PKNAME "$matches") || die 'cannot resolve parent disk for UKI usrhash'
     [ -b "$disk" ] || die 'UKI usrhash partition has no parent block device'
-    candidates=$(lsblk -lnpo NAME,PARTN,PARTLABEL "$disk") || die 'cannot list ESP candidates'
-    esp=$(printf '%s\n' "$candidates" | awk '$2 == 1 && $3 == "esp" { print $1 }')
-    [ -b "$esp" ] || die 'unexpected ESP partition'
-    uuid=$(lsblk -dnro PARTUUID "$esp" | tr 'A-F' 'a-f')
-    valid_uuid "$uuid" || die 'invalid ESP identity'
-    boot_message 'Arca OS 2: LoaderDevicePartUUID absent; resolved boot disk from signed UKI usrhash'
+    candidates=$(lsblk -nrpo NAME,PARTN "$disk") || die 'cannot list ESP candidates'
+    esp=$(printf '%s\n' "$candidates" | sed -nE 's/^([^[:space:]]+)[[:blank:]]+1[[:blank:]]*$/\1/p')
 }
 
 var=$efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
-if loader=$(od -An -v -j4 -tu2 "$var" 2>/dev/null); then
-    uuid=$(printf '%s\n' "$loader" | awk '{ for (i = 1; i <= NF; i++) if ($i) printf "%c", $i < 128 ? $i : 63 }' | tr 'A-F' 'a-f')
+loader=
+if [ -e "$var" ]; then
+    loader=$(decode_loader_uuid "$var" 2>/dev/null) || die 'invalid ESP identity'
+    uuid=$(printf '%s\n' "$loader" | tr 'A-F' 'a-f')
     valid_uuid "$uuid" || die 'invalid ESP identity'
     esp=/dev/disk/by-partuuid/$uuid
     udevadm wait --timeout=90 "$esp" || die 'could not find the UEFI boot partition'
     disk=$(lsblk -dnpo PKNAME "$esp") || die 'cannot resolve the ESP parent disk'
     [ -b "$disk" ] || die 'ESP has no parent block device'
-    [ "$(lsblk -dnro PARTN,PARTLABEL "$esp")" = '1 esp' ] || die 'unexpected ESP partition'
 else
     esp_from_usrhash
+fi
+[ -b "$esp" ] || die 'unexpected ESP partition'
+esp_number=$(lsblk -ndro PARTN "$esp") || die 'unexpected ESP partition'
+esp_label=$(lsblk -ndro PARTLABEL "$esp") || die 'unexpected ESP partition'
+esp_type=$(lsblk -ndro PARTTYPE "$esp") || die 'unexpected ESP partition'
+esp_type=$(printf '%s\n' "$esp_type" | tr 'A-F' 'a-f')
+[ "$esp_number" = 1 ] && [ "$esp_label" = esp ] &&
+    [ "$esp_type" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b ] || die 'unexpected ESP partition'
+if [ -z "$loader" ]; then
+    uuid=$(lsblk -dnro PARTUUID "$esp") || die 'invalid ESP identity'
+    uuid=$(printf '%s\n' "$uuid" | tr 'A-F' 'a-f')
+    valid_uuid "$uuid" || die 'invalid ESP identity'
+    boot_message 'Arca OS 2: LoaderDevicePartUUID absent; resolved boot disk from signed UKI usrhash'
 fi
 
 # Refuses unless Secure Boot is enforcing or the image explicitly opted out of it.
@@ -88,25 +120,21 @@ printf '%s\n' "$disk" >/run/arca-os2/disk
 # Read the partition table once per step; a failed listing must never look like a fresh disk.
 layout() {
     parts=$(lsblk -nrpo NAME,PARTN "$disk") || die 'cannot list the boot disk partitions'
-    numbers=$(printf '%s\n' "$parts" | awk 'NF == 2 { print $2 }' | sort -n | xargs)
+    numbers=$(printf '%s\n' "$parts" | sed -nE 's/^[^[:space:]]+[[:blank:]]+([0-9]+)[[:blank:]]*$/\1/p' | sort -n | xargs)
 }
 part() {
-    printf '%s\n' "$parts" | awk -v n="$1" 'NF == 2 && $2 == n { print $1 }'
+    printf '%s\n' "$parts" | sed -nE "s/^([^[:space:]]+)[[:blank:]]+$1[[:blank:]]*$/\\1/p"
 }
 repart() {
-    log=$(mktemp /run/arca-os2/repart.XXXXXX) || die 'cannot capture systemd-repart output'
     # MakeDirectories= honours the umask; /etc and /var must stay world-readable.
     if (umask 022
-        set -o pipefail
         # Repart has already discarded the new partitions before formatting them.
         PATH="/usr/lib/arca-os2/mkfs:$PATH" SYSTEMD_REPART_MKFS_OPTIONS_XFS="-K -m reflink=1,crc=1" \
-            systemd-repart --dry-run=no --empty=refuse "$@" "$disk" 2>&1 | tee "$log" >&2); then
-        rm -f "$log"
+            systemd-repart --dry-run=no --empty=refuse "$@" "$disk"); then
         return
+    else
+        die "systemd-repart failed (exit $?); check boot journal"
     fi
-    boot_message "$(cat "$log")"
-    rm -f "$log"
-    die 'systemd-repart failed'
 }
 layout
 case "$numbers" in

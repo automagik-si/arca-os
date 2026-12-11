@@ -13,11 +13,28 @@ uuid=0f0e0d0c-0b0a-4908-8706-050403020100
 usr_uuid=11111111-2222-3333-4444-555555555555
 hash=${usr_uuid//-/}0123456789abcdef0123456789abcdef
 parttype=8484680c-9521-48c6-9c11-b0720656f69e
+esp_type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
 loader=$tmp/sys/firmware/efi/efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
-python3 - "$loader" "$uuid" <<'PY'
+printf 'esp\n' >"$tmp/esp-label"
+printf '%s\n' "$esp_type" >"$tmp/esp-type"
+loader_fixture() {
+    python3 - "$loader" "$uuid" "$1" <<'PY'
+from pathlib import Path
 import sys
-open(sys.argv[1], "wb").write(b"\x06\0\0\0" + sys.argv[2].upper().encode("utf-16-le") + b"\0\0")
+
+uuid = sys.argv[2].upper().encode("utf-16-le")
+payload = {
+    "terminated": uuid + b"\0\0",
+    "unterminated": uuid,
+    "embedded-nul": uuid[:8] + b"\0\0" + uuid[8:],
+    "trailing-garbage": uuid + b"x\0",
+    "odd-length": uuid + b"\0",
+    "non-ascii": uuid[:1] + b"\x01" + uuid[2:],
+}[sys.argv[3]]
+Path(sys.argv[1]).write_bytes(b"\x06\0\0\0" + payload)
 PY
+}
+loader_fixture terminated
 # Device nodes are plain files here, so block-device tests become existence tests.
 sed -e "s|/sys/firmware|$tmp/sys/firmware|g; s|/run/|$tmp/run/|g; s|/usr/lib/arca-os2/|$tmp/lib/|g" \
     -e "s|/dev/disk/by-partuuid|$tmp/dev/disk/by-partuuid|g; s|/proc/cmdline|$tmp/cmdline|" \
@@ -32,10 +49,11 @@ cat >"$stub/lsblk" <<EOF
 #!/bin/sh
 case "\$*" in
     '-dnpo PKNAME $tmp/dev/disk/by-partuuid/$uuid' | '-dnpo PKNAME $tmp/part2' | '-dnpo PKNAME $tmp/part5') echo "$tmp/disk" ;;
-    '-dnro PARTN,PARTLABEL $tmp/dev/disk/by-partuuid/$uuid') echo '1 esp' ;;
+    '-ndro PARTN $tmp/dev/disk/by-partuuid/$uuid' | '-ndro PARTN $tmp/part1') echo 1 ;;
+    '-ndro PARTLABEL $tmp/dev/disk/by-partuuid/$uuid' | '-ndro PARTLABEL $tmp/part1') cat "$tmp/esp-label" ;;
+    '-ndro PARTTYPE $tmp/dev/disk/by-partuuid/$uuid' | '-ndro PARTTYPE $tmp/part1') cat "$tmp/esp-type" ;;
     '-lnpo NAME,TYPE,PARTUUID') cat "$tmp/inventory" ;;
     '-dnro PARTN,PARTLABEL,PARTTYPE $tmp/part2' | '-dnro PARTN,PARTLABEL,PARTTYPE $tmp/part5') cat "$tmp/slot" ;;
-    '-lnpo NAME,PARTN,PARTLABEL $tmp/disk') cat "$tmp/esp-layout" ;;
     '-dnro PARTUUID $tmp/part1') echo '$uuid' ;;
     '-ndo PARTLABEL $tmp/part8') echo root ;;
     -nrpo*) [ ! -e "$tmp/lsblk-fails" ] || exit 32; cat "$tmp/layout" ;;
@@ -48,8 +66,14 @@ cat >"$stub/systemd-repart" <<EOF
 echo repart >>"$tmp/calls"
 umask >"$tmp/repart-umask"
 [ "\$SYSTEMD_REPART_MKFS_OPTIONS_XFS" = '-K -m reflink=1,crc=1' ] || exit 1
-if [ -e "$tmp/repart-fails" ]; then echo 'fixture repart error' >&2; exit 1; fi
+if [ -e "$tmp/repart-fails" ]; then echo 'SENSITIVE_MARKER_9999' >&2; exit 13; fi
 for n in 5 6 7 8 9 10; do echo "$tmp/part\$n \$n" >>"$tmp/layout"; : >"$tmp/part\$n"; done
+EOF
+# Model a failed read even when the fixture runs with privileged filesystem access.
+cat >"$stub/od" <<EOF
+#!/bin/sh
+[ ! -e "$tmp/loader-read-fails" ] || exit 1
+exec "$(command -v od)" "\$@"
 EOF
 printf '%s\n' '#!/bin/sh' 'exit 0' >"$stub/udevadm"
 printf '%s\n' '#!/bin/sh' 'test "${UNMOUNTED_EFIVARS:-0}" = 0' >"$stub/findmnt"
@@ -66,6 +90,7 @@ run() {
     mkdir -p "$tmp/run/systemd"
     : >"$tmp/dev/tty0"
     : >"$tmp/dev/console"
+    : >"$tmp/part1"
     echo key >"$tmp/run/systemd/tpm2-pcr-public-key.pem"
     printf '%s \n' "$tmp/disk" >"$tmp/layout"
     for n in "$@"; do
@@ -112,9 +137,10 @@ run 1 2 3 4
 touch "$tmp/repart-fails"
 provision
 closed 'failed repart'
-for output in "$tmp/log" "$tmp/dev/tty0" "$tmp/dev/console"; do
-    grep -Fxq 'fixture repart error' "$output"
-    grep -Fxq 'arca-os2-provision: systemd-repart failed' "$output"
+grep -Fxq 'SENSITIVE_MARKER_9999' "$tmp/log"
+for output in "$tmp/dev/tty0" "$tmp/dev/console"; do
+    grep -Fxq 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal' "$output"
+    if grep -Fq 'SENSITIVE_MARKER_9999' "$output"; then exit 1; fi
 done
 # An existing disk is never repartitioned and never reopens the window.
 for layout in '1 2 3 4 5 6 7 8 9 10' '1 2 3 4 5 6 7 8 9 10 11'; do
@@ -135,7 +161,6 @@ done
 closed 'missing loader UUID and usrhash'
 [[ ! -e $tmp/calls ]]
 printf 'usrhash=%s\n' "$hash" >"$tmp/cmdline"
-printf '%s 1 esp\n' "$tmp/part1" >"$tmp/esp-layout"
 printf '%s part %s\n' "$tmp/part2" "$usr_uuid" >"$tmp/inventory"
 printf '2 usr-a %s\n' "$parttype" >"$tmp/slot"
 
@@ -147,12 +172,44 @@ grep -Fxq 'modprobe efivarfs' "$tmp/mounts"
 grep -Fxq "mount -t efivarfs efivarfs $tmp/sys/firmware/efi/efivars" "$tmp/mounts"
 [[ -e $tmp/run/arca-os2/first-boot ]]
 if grep -Fq 'resolved boot disk from signed UKI usrhash' "$tmp/log"; then exit 1; fi
-printf 'bad EFI data' >"$loader"
+loader_fixture unterminated
 run 1 2 3 4
 provision
-grep -Fxq 'arca-os2-provision: invalid ESP identity' "$tmp/log"
-closed 'readable but invalid loader UUID'
-rm "$loader"
+[[ -e $tmp/run/arca-os2/first-boot ]]
+if grep -Fq 'resolved boot disk from signed UKI usrhash' "$tmp/log"; then exit 1; fi
+
+refuses() {
+    run 1 2 3 4
+    provision
+    grep -Fxq "arca-os2-provision: $1" "$tmp/log"
+    closed "$1"
+    [[ ! -e $tmp/calls && ! -e $tmp/run/udev/rules.d/99-arca-os2-esp.rules ]]
+}
+for bad_loader in embedded-nul trailing-garbage odd-length non-ascii; do
+    loader_fixture "$bad_loader"
+    refuses 'invalid ESP identity'
+    if grep -Fq 'resolved boot disk from signed UKI usrhash' "$tmp/log"; then exit 1; fi
+done
+loader_fixture terminated
+chmod 000 "$loader"
+touch "$tmp/loader-read-fails"
+refuses 'invalid ESP identity'
+if grep -Fq 'resolved boot disk from signed UKI usrhash' "$tmp/log"; then exit 1; fi
+chmod 644 "$loader"
+rm "$tmp/loader-read-fails"
+
+# Both discovery paths reject the wrong GPT type and any variation of the label.
+for identity in loader fallback; do
+    if [[ $identity == fallback ]]; then rm "$loader"; fi
+    printf '0fc63daf-8483-4772-8e79-3d69d8477de4\n' >"$tmp/esp-type"
+    refuses 'unexpected ESP partition'
+    printf '%s\n' "$esp_type" >"$tmp/esp-type"
+    for label in 'esp extra' ' esp' 'esp '; do
+        printf '%s\n' "$label" >"$tmp/esp-label"
+        refuses 'unexpected ESP partition'
+    done
+    printf 'esp\n' >"$tmp/esp-label"
+done
 
 warn='Arca OS 2: LoaderDevicePartUUID absent; resolved boot disk from signed UKI usrhash'
 for slot in '2 usr-a' '2 ArcaOS_202601010001' '5 usr-b' '5 ArcaOS_202601010002'; do
@@ -178,13 +235,6 @@ ln -sfn "$tmp/part2" "$tmp/dev/disk/by-partuuid/$usr_uuid"
 provision
 [[ -e $tmp/run/arca-os2/first-boot && $(cat "$tmp/calls") == repart ]]
 
-refuses() {
-    run 1 2 3 4
-    provision
-    grep -Fxq "arca-os2-provision: $1" "$tmp/log"
-    closed "$1"
-    [[ ! -e $tmp/calls ]]
-}
 printf '%s part %s\n' "$tmp/other/part2" "$usr_uuid" >>"$tmp/inventory"
 refuses 'multiple block partitions match UKI usrhash'
 : >"$tmp/inventory"
@@ -195,9 +245,12 @@ refuses 'unexpected /usr partition for UKI usrhash'
 printf '2 usr-b %s\n' "$parttype" >"$tmp/slot"
 refuses 'unexpected /usr partition for UKI usrhash'
 printf '2 usr-a %s\n' "$parttype" >"$tmp/slot"
-printf '%s 1 wrong-label\n' "$tmp/part1" >"$tmp/esp-layout"
+printf 'wrong-label\n' >"$tmp/esp-label"
 refuses 'unexpected ESP partition'
+printf 'esp\n' >"$tmp/esp-label"
 printf 'usrhash=%s usrhash=%s\n' "$hash" "$hash" >"$tmp/cmdline"
+refuses 'no UEFI boot disk'
+printf 'usrhash=%s usrhash=\n' "$hash" >"$tmp/cmdline"
 refuses 'no UEFI boot disk'
 
 printf '%s\n' 'Provisioning gate tests passed'

@@ -3,7 +3,7 @@
 set -eu
 
 jq -r '"Security profile: \(.profile), encryption \(.encryption)",
-    "Secure Boot: \(.secure_boot) (\(.secure_boot_profile // "required"))", ("Warning: " + .warnings[])' \
+    "Secure Boot: \(.secure_boot) (\(.secure_boot_profile // "required"))", "Verity: \(.verity)", ("Warning: " + .warnings[])' \
     /run/arca-os/security-profile.json 2>/dev/null || printf '%s\n' 'Security profile: unavailable'
 printf '\nArca OS 2 enrollment\nPress Enter to request the first-passkey setup code.\n'
 while IFS= read -r _; do

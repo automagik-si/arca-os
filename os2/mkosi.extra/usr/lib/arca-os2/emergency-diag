@@ -12,13 +12,13 @@ diagnostics() {
     journalctl -b -u arca-os2-provision.service -u systemd-repart.service -u sysusr-usr.mount \
         -u systemd-veritysetup@usr.service -u arca-os2-seed.service -u arca-boot-ok.service \
         --no-pager -n 60 -o cat |
-        awk '
-            /^arca-os2-provision: (no UEFI boot disk|invalid ESP identity|unexpected ESP partition|systemd-repart failed)$/ ||
-            /^arca-os2-provision: (no block partition matches UKI usrhash|multiple block partitions match UKI usrhash|unexpected \/usr partition for UKI usrhash)$/ ||
-            /^arca-os2-provision: unexpected boot disk layout: partitions (none|[0-9]+( [0-9]+)*)$/ ||
-            /^arca-boot-ok: (engine is not mounted as XFS|the Layer 1 perimeter is not loaded|Arca socket did not answer)$/ ||
-            /^Failed to (start (Provision and unlock the Arca OS system disk|Integrity Protection Setup for usr|Apply the Arca OS first-boot commissioning seed)|mount \/sysusr\/usr)\.$/
-        '
+        grep -E \
+            -e '^arca-os2-provision: (no UEFI boot disk|invalid ESP identity|unexpected ESP partition)$' \
+            -e '^arca-os2-provision: systemd-repart failed \(exit [0-9]{1,3}\); check boot journal$' \
+            -e '^arca-os2-provision: (no block partition matches UKI usrhash|multiple block partitions match UKI usrhash|unexpected /usr partition for UKI usrhash)$' \
+            -e '^arca-os2-provision: unexpected boot disk layout: partitions (none|[0-9]+( [0-9]+)*)$' \
+            -e '^arca-boot-ok: (engine is not mounted as XFS|the Layer 1 perimeter is not loaded|Arca socket did not answer)$' \
+            -e '^Failed to (start (Provision and unlock the Arca OS system disk|Integrity Protection Setup for usr|Apply the Arca OS first-boot commissioning seed)|mount /sysusr/usr)\.$' || :
 }
 
 set --

@@ -80,7 +80,7 @@ link_info=$(dump.erofs --path="/${emergency_link#usr/}" "$usr")
 [[ $link_info == *'symlink file'* ]] || die 'EROFS /usr lacks the emergency diagnostics symlink'
 [[ $(dump.erofs --cat --path="/${emergency_link#usr/}" "$usr") == "../${diagnostics##*/}" ]] ||
     die 'EROFS /usr emergency diagnostics symlink has the wrong target'
-for file in usr/lib/arca-os2/boot-message usr/lib/arca-os2/emergency-diag "$diagnostics"; do
+for file in usr/lib/arca-os2/{boot-message,emergency-diag,security-profile,apply-update,apply-seed,boot-ok} "$diagnostics"; do
     expected=$(cat "$media/mkosi.extra/$file")
     [[ -n $expected && $(dump.erofs --cat --path="/${file#usr/}" "$usr") == "$expected" ]] ||
         die "EROFS /usr lacks the expected $file"
@@ -89,6 +89,23 @@ done
 initrd_file() {
     zstd -dc "$initrd" | cpio --quiet -i --to-stdout "usr/lib/arca-os2/$1" "./usr/lib/arca-os2/$1"
 }
+# Fresh roots have no /etc/alternatives/awk. Check the emitted scripts as well as their source copies.
+check_no_awk() {
+    [[ -n $2 ]] || die "missing boot script $1"
+    local pattern='(^|[^[:alnum:]_-])awk([^[:alnum:]_-]|$)'
+    if grep -Eq "$pattern" <<<"$2"; then
+        die "$1 requires an awk alternative on a fresh root"
+    fi
+}
+for name in security-profile emergency-diag apply-update apply-seed boot-ok; do
+    script=$(dump.erofs --cat --path="/lib/arca-os2/$name" "$usr") || die "cannot read $name from the EROFS /usr"
+    check_no_awk "$name (EROFS)" "$script"
+done
+for name in provision emergency-diag; do
+    script=$(initrd_file "$name") || die "cannot read $name from the UKI initrd"
+    [[ $script == "$(cat "$media/initrd-tree/usr/lib/arca-os2/$name")" ]] || die "UKI initrd carries a different $name"
+    check_no_awk "$name (initrd)" "$script"
+done
 grep -qxF erofs "$build/initrd-modules.txt" || die 'UKI initrd lacks the erofs module for /usr'
 [[ $(zstd -dc "$initrd" | cpio --quiet -i --to-stdout usr/lib/modules-load.d/arca-os2.conf \
     ./usr/lib/modules-load.d/arca-os2.conf) == erofs ]] || die 'UKI initrd does not load erofs early'
