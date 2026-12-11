@@ -320,7 +320,10 @@ sed -e 's|/proc/cpuinfo|"$CPUINFO_FIXTURE"|' -e 's|/run/arca/arca.sock|"$SOCKET_
     "$repo/os2/mkosi.extra/usr/lib/arca-os2/boot-ok" >"$ok/boot-ok"
 cat >"$ok/server.py" <<'SERVER'
 import os, socket, sys
+# A relative name keeps the socket under sun_path's 108 bytes for any TMPDIR.
 path, mode, log = sys.argv[1:]
+os.chdir(os.path.dirname(path))
+path = os.path.basename(path)
 server = socket.socket(socket.AF_UNIX)
 server.bind(path)
 server.listen()
@@ -349,8 +352,8 @@ boot_ok() {
     rm -f "$ok/sock" "$ok/sock.pid" "$ok/requests"
     python3 "$ok/server.py" "$ok/sock" "$mode" "$ok/requests"
     local result=0
-    PATH="$ok/bin:$PATH" FIXTURE_HOME="$ok/home" CPUINFO_FIXTURE="$ok/cpuinfo" SOCKET_FIXTURE="$ok/sock" \
-        sh "$ok/boot-ok" || result=$?
+    (cd "$ok" && PATH="$ok/bin:$PATH" FIXTURE_HOME="$ok/home" CPUINFO_FIXTURE="$ok/cpuinfo" SOCKET_FIXTURE=sock \
+        sh "$ok/boot-ok") || result=$?
     kill "$(cat "$ok/sock.pid")"
     return "$result"
 }
@@ -884,8 +887,7 @@ sed "s|/usr/lib/arca-os2/nftables/|$lib/nftables/|" "$lib/perimeter" >"$tmp/peri
 # tmpfiles tightens a /root that provisioning left at 0755 and keeps /etc at 0755.
 if [[ $(id -u) == 0 ]]; then
     tf=$tmp/tmpfiles-root
-    mkdir -p "$tf/etc"
-    install -d -m 0755 "$tf/root"
+    install -d -m 0755 "$tf/etc" "$tf/root"
     printf '%s\n' 'root:x:0:0::/root:/bin/sh' 'arca:x:900:900::/var/lib/arca:/usr/sbin/nologin' >"$tf/etc/passwd"
     printf '%s\n' 'root:x:0:' 'arca:x:900:' >"$tf/etc/group"
     systemd-tmpfiles --root="$tf" --create "$repo/os2/mkosi.extra/usr/lib/tmpfiles.d/arca.conf"
