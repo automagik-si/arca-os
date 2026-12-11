@@ -1,0 +1,6 @@
+#%PAM-1.0
+# runuser is root-only; Arca OS has no /etc/pam.d/other to fall back on.
+auth     sufficient pam_rootok.so
+auth     required   pam_deny.so
+account  required   pam_unix.so
+session  required   pam_unix.so

@@ -96,6 +96,11 @@ assert "refusing a disk that mixes encrypted and unencrypted volumes" in provisi
 assert provision.index("run_hooks") < provision.index("systemd-cryptsetup attach")
 boot_ok = (os2 / "mkosi.extra/usr/lib/arca-os2/boot-ok").read_text()
 assert 'xfs_info "$engine"' in boot_ok and "reflink=1" in boot_ok
+assert "runuser -u arca -- curl -q --silent --max-time 1 --unix-socket /run/arca/arca.sock" in boot_ok
+# tmpfiles tightens /root, so repart must not create it under the provisioning umask.
+assert "/root" not in config(os2 / "repart.d/30-root.conf", "Partition")["MakeDirectories"].split()
+tmpfiles = (os2 / "mkosi.extra/usr/lib/tmpfiles.d/arca.conf").read_text().splitlines()
+assert {"d /root 0700 root root -", "z /root 0700 root root -"} <= set(tmpfiles)
 assert provision.index("/usr/lib/arca-os2/security-mode") < provision.index("systemd-repart --dry-run=no")
 assert 'SYSTEMD_REPART_MKFS_OPTIONS_XFS="-m reflink=1,crc=1"' in provision
 assert "efivars/SecureBoot" not in provision
@@ -105,6 +110,8 @@ assert provision.index("'1 2 3 4')") < provision.index("if $tpm2") < provision.i
     < provision.index(": >/run/arca-os2/first-boot")
 build = (scripts / "build.sh").read_text()
 assert "enroll=manual\nif [[ $secure == required ]]; then\n    enroll=force\nfi" in build
+assert build.index('cp -a "$repo/os2/." "$work/media/"') < build.index('chmod -R go-w "$work/media"')
+assert '! -type l -perm /022' in (os2 / "mkosi.finalize.d/90-audit").read_text()
 assert "printf '\\nsecure-boot-enroll %s\\n' \"$enroll\"" in build
 esp = (os2 / "mkosi.repart/00-esp.conf").read_text()
 assert esp.index("CopyFiles=/efi:/") < esp.index("CopyFiles=/boot:/")
@@ -149,12 +156,17 @@ assert all("elements" not in sets[name] for name in ("ingress_tcp", "ingress_udp
 assert "elements = { 22, 7445 }" in sets["admin_tcp"]
 assert all("flags dynamic, timeout" in body for name, body in sets.items() if name.startswith(("banned", "syn", "probe")))
 assert not re.search(r"\b(22|ssh)\b[^\n]*accept", rules)
+# The image has no /etc/protocols, so nft only resolves its built-in protocol keywords.
+assert "ipv6-icmp" not in rules
 assert config(units / r"var-lib-arca\x2dengine.mount", "Mount")["Options"] == "exec,dev,nosuid"
 assert config(units / "arca.service", "Service")["User"] == "arca"
 for name in ("arca.service", "arca-boot-ok.service"):
     assert "systemd-user-sessions.service" in config(units / name, "Unit")["After"].split()
 health = config(units / "arca-boot-ok.service", "Unit")
 assert "boot-complete.target" in health["Before"].split()
+assert config(units / "arca-boot-ok.service", "Install")["WantedBy"] == "multi-user.target"
+# An update keeps /etc, so the link ships in /usr for nodes enabled before WantedBy existed.
+assert (units / "multi-user.target.wants/arca-boot-ok.service").readlink() == Path("../arca-boot-ok.service")
 assert health["OnFailure"] == "arca-boot-fail-reboot.service"
 reboot = config(units / "arca-boot-fail-reboot.service", "Service")
 assert reboot["Type"] == "oneshot" and reboot["ExecStart"] == "/usr/lib/arca-os2/reboot-unblessed"
@@ -165,6 +177,10 @@ usr = units.parents[2]
 pam = (usr / "lib/arca-os2/sudo.pam").read_text()
 assert "pam_unix.so" in pam and "pam_nologin" not in pam
 assert "L+ /etc/pam.d/sudo - - - - /usr/lib/arca-os2/sudo.pam" in (usr / "lib/tmpfiles.d/arca.conf").read_text()
+# The root is created empty, so runuser for boot-ok and the console needs its own PAM service.
+runuser = (usr / "lib/arca-os2/runuser.pam").read_text()
+assert "auth     sufficient pam_rootok.so" in runuser and "pam_deny.so" in runuser
+assert "L+ /etc/pam.d/runuser - - - - /usr/lib/arca-os2/runuser.pam" in (usr / "lib/tmpfiles.d/arca.conf").read_text()
 
 transfers = sorted((os2 / "mkosi.extra/usr/lib/sysupdate.d").glob("*.transfer"))
 assert len(transfers) == 4
@@ -180,6 +196,11 @@ assert targets[-1]["TriesLeft"] == "3" and targets[-1]["PathRelativeTo"] == "boo
 
 mkosi = config(os2 / "mkosi.conf", "Content")
 assert "panic=10" in mkosi["KernelCommandLine"].split()
+# /usr is EROFS; without this the fstab generator mounts it with rootfstype=ext4.
+assert "mount.usrfstype=erofs" in mkosi["KernelCommandLine"].split()
+assert (os2 / "initrd-tree/usr/lib/modules-load.d/arca-os2.conf").read_text().split() == ["erofs"]
+usr_mount = config(os2 / "initrd-tree/usr/lib/systemd/system/sysusr-usr.mount.d/arca-os2.conf", "Unit")
+assert usr_mount["After"] == usr_mount["Wants"] == "systemd-modules-load.service"
 assert mkosi["MicrocodeHost"] == "no"
 assert {"lvm2", "thin-provisioning-tools", "wireguard-tools", "drbd-utils", "nftables"} <= NEEDED
 assert "dmsetup" in config(os2 / "initrd/mkosi.conf", "Content")["Packages"].split()
@@ -213,6 +234,7 @@ assert settings <= kernel, settings - kernel
 assert not any(line.startswith("CONFIG_BLK_DEV_DRBD=") for line in kernel)
 audit = (scripts / "audit-build.sh").read_text()
 assert 'python3 "$here/microcode.py" "$build/$prefix.efi"' in audit and "rbd amdgpu be2net" in audit
+assert "mount.usrfstype=erofs" in audit and "usr/lib/modules-load.d/arca-os2.conf" in audit
 assert "modinfo -F firmware" in (os2 / "mkosi.finalize.d/90-audit").read_text()
 
 pins = repo / "scripts/arca"
@@ -242,11 +264,16 @@ for name in incus-osd lxc-utils docker.io containerd kubelet openssh-server pyth
     expect_failure "forbidden packages: $name" python3 "$here/audit.py" "$tmp/$name.json"
 done
 mkdir -p "$tmp/image/usr/"{bin,sbin/nested}
+chmod -R go-w "$tmp/image"
 for name in bin/apt-get bin/gcc-14 bin/cc bin/c++ sbin/nested/x86_64-linux-gnu-gcc-14 sbin/nested/dropbear sbin/nested/sshd-session; do
     touch "$tmp/image/usr/$name"
     expect_failure "forbidden executable: /usr/$name" env "BUILDROOT=$tmp/image" "$repo/os2/mkosi.finalize.d/90-audit"
     rm -- "$tmp/image/usr/$name"
 done
+touch "$tmp/image/usr/bin/tool"
+chmod 0664 "$tmp/image/usr/bin/tool"
+expect_failure 'group- or world-writable file: /usr/bin/tool' env "BUILDROOT=$tmp/image" "$repo/os2/mkosi.finalize.d/90-audit"
+rm -- "$tmp/image/usr/bin/tool"
 expect_failure 'missing first-boot root password credential' env "BUILDROOT=$tmp/image" "$repo/os2/mkosi.finalize.d/90-audit"
 # Only the image loader.conf reaches the ESP, and it must set the enrollment mode.
 mkdir -p "$tmp/loader/boot/loader" "$tmp/loader/efi/loader"
@@ -277,6 +304,66 @@ ln -sf ../arca-os2-seed.service ../arca-perimeter.service "$unit_root/usr/lib/sy
 python3 "$here/test/unit-order.py" "$unit_root" multi-user.target --expect arca-os2-seed.service boot.mount \
     systemd-sysusers.service arca-perimeter.service network-pre.target systemd-networkd.service \
     systemd-tmpfiles-setup.service arca.service
+
+# boot-ok's socket probe ignores the arca account's .curlrc and fails on a truncated reply.
+ok=$tmp/boot-ok
+mkdir -p "$ok/bin" "$ok/home"
+printf '%s\n' 'request = "DELETE"' 'user-agent = "curlrc-fixture"' 'fail' >"$ok/home/.curlrc"
+printf 'flags\t\t: fpu\n' >"$ok/cpuinfo"
+printf '%s\n' '#!/bin/sh' 'printf "rw,nosuid,relatime\n"' >"$ok/bin/findmnt"
+printf '%s\n' '#!/bin/sh' 'printf "meta-data=fixture reflink=1\n"' >"$ok/bin/xfs_info"
+printf '%s\n' '#!/bin/sh' ':' >"$ok/bin/nft"
+printf '%s\n' '#!/bin/sh' ':' >"$ok/bin/sleep"
+printf '%s\n' '#!/bin/sh' 'shift 3' '[ "$1" != sudo ] || { printf "[]"; exit; }' 'exec env -u CURL_HOME -u XDG_CONFIG_HOME HOME="$FIXTURE_HOME" "$@"' >"$ok/bin/runuser"
+chmod +x "$ok/bin/"*
+sed -e 's|/proc/cpuinfo|"$CPUINFO_FIXTURE"|' -e 's|/run/arca/arca.sock|"$SOCKET_FIXTURE"|' \
+    "$repo/os2/mkosi.extra/usr/lib/arca-os2/boot-ok" >"$ok/boot-ok"
+cat >"$ok/server.py" <<'SERVER'
+import os, socket, sys
+# A relative name keeps the socket under sun_path's 108 bytes for any TMPDIR.
+path, mode, log = sys.argv[1:]
+os.chdir(os.path.dirname(path))
+path = os.path.basename(path)
+server = socket.socket(socket.AF_UNIX)
+server.bind(path)
+server.listen()
+child = os.fork()
+if child:
+    with open(path + ".pid", "w") as out:
+        out.write(str(child))
+    os._exit(0)
+devnull = os.open(os.devnull, os.O_RDWR)
+for fd in (0, 1, 2):
+    os.dup2(devnull, fd)
+while True:
+    peer, _ = server.accept()
+    request = b""
+    while not request.endswith(b"\r\n\r\n"):
+        request += peer.recv(1)
+    with open(log, "ab") as out:
+        out.write(request)
+    reply = {"notfound": b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+             "truncated": b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort"}[mode]
+    peer.sendall(reply)
+    peer.close()
+SERVER
+boot_ok() {
+    local mode=$1
+    rm -f "$ok/sock" "$ok/sock.pid" "$ok/requests"
+    python3 "$ok/server.py" "$ok/sock" "$mode" "$ok/requests"
+    local result=0
+    (cd "$ok" && PATH="$ok/bin:$PATH" FIXTURE_HOME="$ok/home" CPUINFO_FIXTURE="$ok/cpuinfo" SOCKET_FIXTURE=sock \
+        sh "$ok/boot-ok") || result=$?
+    kill "$(cat "$ok/sock.pid")"
+    return "$result"
+}
+boot_ok notfound
+grep -q '^GET / ' "$ok/requests"
+if grep -Eqi '^DELETE|curlrc-fixture' "$ok/requests"; then
+    printf '%s\n' "boot-ok's curl read the arca account's .curlrc" >&2
+    exit 1
+fi
+expect_failure 'Arca socket did not answer' boot_ok truncated
 
 mkdir "$tmp/bin"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$BOOT_STATUS"; exit "${BOOT_STATUS_EXIT:-0}"' >"$tmp/bin/bless-boot"
@@ -797,8 +884,19 @@ rm "$tmp/ingress-ports.nft"
 perimeter reload | grep -Fq 'perimeter is closed'
 grep -Fxq 'flush set inet arca_perimeter fabric_udp' "$tmp/nft-calls"
 sed "s|/usr/lib/arca-os2/nftables/|$lib/nftables/|" "$lib/perimeter" >"$tmp/perimeter-validate"
+# tmpfiles tightens a /root that provisioning left at 0755 and keeps /etc at 0755.
+if [[ $(id -u) == 0 ]]; then
+    tf=$tmp/tmpfiles-root
+    install -d -m 0755 "$tf/etc" "$tf/root"
+    printf '%s\n' 'root:x:0:0::/root:/bin/sh' 'arca:x:900:900::/var/lib/arca:/usr/sbin/nologin' >"$tf/etc/passwd"
+    printf '%s\n' 'root:x:0:' 'arca:x:900:' >"$tf/etc/group"
+    systemd-tmpfiles --root="$tf" --create "$repo/os2/mkosi.extra/usr/lib/tmpfiles.d/arca.conf"
+    [[ $(stat -c '%a %u:%g' "$tf/root") == '700 0:0' && $(stat -c '%a %u:%g' "$tf/etc") == '755 0:0' ]]
+fi
+
 if [[ $(id -u) == 0 ]] && command -v nft >/dev/null; then
-    nft -c -f "$lib/nftables/perimeter.nft"
+    # The image ships no /etc/protocols, so check the rules without it too.
+    unshare -m sh -c 'mount --bind /dev/null /etc/protocols && nft -c -f "$1"' sh "$lib/nftables/perimeter.nft"
     cat "$lib/nftables/perimeter.nft" "$lib/nftables/ingress-ports.nft.example" | nft -c -f -
     sh "$tmp/perimeter-validate" validate "$lib/nftables/ingress-ports.nft.example"
     "$here/test/perimeter-netns.sh"

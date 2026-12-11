@@ -26,12 +26,14 @@ answer=$(runuser -u arca -- sudo -n /usr/local/sbin/arca-fc-helper list os2-heal
     die 'Firecracker helper self-test failed'
 [ "$answer" = '[]' ] || die 'unexpected Firecracker helper self-test response'
 
+# Arca resets socket peers other than its own user, root included; -q skips the account's .curlrc.
 for _ in $(seq 1 30); do
-    status=$(curl --silent --max-time 1 --unix-socket /run/arca/arca.sock --output /dev/null \
-        --write-out '%{http_code}' http://localhost/ || :)
-    case "$status" in
-        [234][0-9][0-9]) exit 0 ;;
-    esac
+    if status=$(runuser -u arca -- curl -q --silent --max-time 1 --unix-socket /run/arca/arca.sock --output /dev/null \
+        --write-out '%{http_code}' http://localhost/); then
+        case "$status" in
+            [234][0-9][0-9]) exit 0 ;;
+        esac
+    fi
     sleep 1
 done
 die 'Arca socket did not answer'

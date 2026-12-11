@@ -18,6 +18,10 @@ sections=$(objdump -h "$build/$prefix.efi")
 for section in .pcrsig .pcrpkey; do
     grep -Fq "$section" <<<"$sections" || die "UKI lacks signed PCR section $section"
 done
+# The fstab generator would otherwise mount the EROFS /usr with rootfstype=ext4.
+objcopy -O binary --only-section=.cmdline "$build/$prefix.efi" "$build/cmdline.txt"
+tr '\0' ' ' <"$build/cmdline.txt" | tr -s ' ' '\n' | grep -qxF mount.usrfstype=erofs ||
+    die 'UKI command line lacks mount.usrfstype=erofs'
 for name in usr-x86-64 usr-x86-64-verity usr-x86-64-verity-sig; do
     files=("$build/$prefix.$name".*.raw)
     [[ ${#files[@]} == 1 && -s ${files[0]} ]] || die "missing split partition $name"
@@ -55,7 +59,8 @@ fi
 opt_in=usr/lib/arca-os2/repart-no-tpm2.d/30-root.conf.d/10-no-tpm2.conf
 files=(usr/lib/arca-os2/provision usr/lib/arca-os2/security-mode usr/lib/arca-os2/encryption-profile
        usr/lib/arca-os2/secure-boot-mode usr/lib/arca-os2/secure-boot-profile
-       usr/lib/arca-os2/mkfs/mkfs.xfs usr/lib/arca-os2/repart.d/30-root.conf)
+       usr/lib/arca-os2/mkfs/mkfs.xfs usr/lib/arca-os2/repart.d/30-root.conf
+       usr/lib/modules-load.d/arca-os2.conf usr/lib/systemd/system/sysusr-usr.mount.d/arca-os2.conf)
 case "$(cat "$media/initrd-tree/usr/lib/arca-os2/encryption-profile")" in
     tpm2) ! grep -qF repart-no-tpm2.d "$build/initrd-contents.txt" || die 'tpm2 image carries unencrypted layouts' ;;
     no-tpm2-opt-in) files+=("$opt_in") ;;
@@ -68,6 +73,9 @@ done
 initrd_file() {
     zstd -dc "$initrd" | cpio --quiet -i --to-stdout "usr/lib/arca-os2/$1" "./usr/lib/arca-os2/$1"
 }
+grep -qxF erofs "$build/initrd-modules.txt" || die 'UKI initrd lacks the erofs module for /usr'
+[[ $(zstd -dc "$initrd" | cpio --quiet -i --to-stdout usr/lib/modules-load.d/arca-os2.conf \
+    ./usr/lib/modules-load.d/arca-os2.conf) == erofs ]] || die 'UKI initrd does not load erofs early'
 for name in secure-boot-profile encryption-profile; do
     expected=$(cat "$media/initrd-tree/usr/lib/arca-os2/$name") || die "cannot read the requested $name"
     [[ -n $expected ]] || die "empty requested $name"

@@ -94,7 +94,7 @@ table inet arca_perimeter {
 		icmpv6 type echo-request limit rate 10/second burst 20 packets accept
 		icmp type { destination-unreachable, time-exceeded, parameter-problem } limit rate 100/second accept
 		icmp type echo-request limit rate 10/second burst 20 packets accept
-		meta l4proto { icmp, ipv6-icmp } counter drop comment "icmp over limit"
+		meta l4proto { icmp, icmpv6 } counter drop comment "icmp over limit"
 
 		udp sport 67 udp dport 68 meta nfproto ipv4 accept comment "DHCPv4 client"
 		ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept comment "DHCPv6 client"

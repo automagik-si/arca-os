@@ -86,6 +86,8 @@ trap 'remove_workdir "$work"' EXIT
 export TMPDIR=$work/tmp
 mkdir -p "$TMPDIR" "$work/media" "$work/stage"
 cp -a "$repo/os2/." "$work/media/"
+# Git keeps only the exec bit; the checkout umask must not make image files group-writable.
+chmod -R go-w "$work/media"
 media=$work/media
 checkout=$work/ca-checkout
 mkdir -p "$checkout/scripts/arca"

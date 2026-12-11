@@ -32,6 +32,7 @@ EOF
 cat >"$stub/systemd-repart" <<EOF
 #!/bin/sh
 echo repart >>"$tmp/calls"
+umask >"$tmp/repart-umask"
 [ ! -e "$tmp/repart-fails" ] || exit 1
 for n in 5 6 7 8 9 10; do echo "$tmp/part\$n \$n" >>"$tmp/layout"; : >"$tmp/part\$n"; done
 EOF
@@ -67,6 +68,7 @@ printf 'no-tpm2-opt-in\n' >"$tmp/lib/encryption-profile"
 run 1 2 3 4
 provision
 [[ -e $tmp/run/arca-os2/first-boot && $(cat "$tmp/calls") == repart ]]
+[[ $(cat "$tmp/repart-umask") == 0022 ]]
 grep -Fxq 'profile=no-tpm2-opt-in' "$tmp/run/arca-os2/posture"
 grep -Fxq 'tpm2_present=true' "$tmp/run/arca-os2/posture"
 rm "$tmp/lib/encryption-profile"
