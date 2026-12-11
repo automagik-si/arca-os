@@ -35,9 +35,9 @@ decode_loader_uuid() (
 
 efivars=/sys/firmware/efi/efivars
 if [ -d /sys/firmware/efi ] && ! findmnt -n -t efivarfs -M "$efivars" >/dev/null; then
-    if ! { modprobe efivarfs && mount -t efivarfs efivarfs "$efivars"; }; then
-        boot_message 'Arca OS 2: could not mount efivarfs; checking available EFI boot information'
-    fi
+    modprobe efivarfs 2>/dev/null || true
+    mount -t efivarfs efivarfs "$efivars" 2>/dev/null || true
+    findmnt -n -t efivarfs -M "$efivars" >/dev/null || die 'EFI variable store unavailable'
 fi
 
 esp_from_usrhash() {

@@ -76,8 +76,13 @@ cat >"$stub/od" <<EOF
 exec "$(command -v od)" "\$@"
 EOF
 printf '%s\n' '#!/bin/sh' 'exit 0' >"$stub/udevadm"
-printf '%s\n' '#!/bin/sh' 'test "${UNMOUNTED_EFIVARS:-0}" = 0' >"$stub/findmnt"
-printf '%s\n' '#!/bin/sh' "echo \"mount \$*\" >>\"$tmp/mounts\"" >"$stub/mount"
+printf '%s\n' '#!/bin/sh' "test ! -e \"$tmp/unmounted-efivars\"" >"$stub/findmnt"
+cat >"$stub/mount" <<EOF
+#!/bin/sh
+echo "mount \$*" >>"$tmp/mounts"
+[ ! -e "$tmp/efivars-mount-fails" ] || exit 1
+rm -f "$tmp/unmounted-efivars"
+EOF
 printf '%s\n' '#!/bin/sh' "echo \"modprobe \$*\" >>\"$tmp/mounts\"" >"$stub/modprobe"
 printf '%s\n' '#!/bin/sh' 'exit 1' >"$stub/cryptsetup"
 chmod +x "$stub"/* "$tmp/lib"/*
@@ -86,7 +91,7 @@ chmod +x "$stub"/* "$tmp/lib"/*
 # Layout lines, then whether the window opened and repart ran.
 run() {
     local n
-    rm -rf "$tmp/run" "$tmp/calls" "$tmp"/part* "$tmp/lsblk-fails" "$tmp/repart-fails"
+    rm -rf "$tmp/run" "$tmp/calls" "$tmp"/part* "$tmp/lsblk-fails" "$tmp/repart-fails" "$tmp/mounts"
     mkdir -p "$tmp/run/systemd"
     : >"$tmp/dev/tty0"
     : >"$tmp/dev/console"
@@ -100,7 +105,7 @@ run() {
 }
 # Every case here ends in a failure: the stubs cannot unlock a volume.
 provision() {
-    if PATH="$stub:$PATH" bash "$tmp/provision" >"$tmp/log" 2>&1; then
+    if PATH="$stub:$PATH" bash "$tmp/provision" >"$tmp/stdout" 2>"$tmp/log"; then
         printf '%s\n' 'provision unexpectedly succeeded' >&2
         exit 1
     fi
@@ -164,10 +169,27 @@ printf 'usrhash=%s\n' "$hash" >"$tmp/cmdline"
 printf '%s part %s\n' "$tmp/part2" "$usr_uuid" >"$tmp/inventory"
 printf '2 usr-a %s\n' "$parttype" >"$tmp/slot"
 
+# An unavailable EFI variable store must prevent fallback even with a valid usrhash.
+run 1 2 3 4
+touch "$tmp/unmounted-efivars" "$tmp/efivars-mount-fails"
+provision
+grep -Fxq 'modprobe efivarfs' "$tmp/mounts"
+grep -Fxq "mount -t efivarfs efivarfs $tmp/sys/firmware/efi/efivars" "$tmp/mounts"
+for output in "$tmp/log" "$tmp/dev/tty0" "$tmp/dev/console"; do
+    grep -Fx 'arca-os2-provision: EFI variable store unavailable' "$output" >/dev/null || {
+        printf 'missing EFI variable store error in %s\n' "${output##*/}" >&2
+        exit 1
+    }
+done
+closed 'unavailable EFI variable store'
+[[ ! -e $tmp/calls && ! -e $tmp/run/udev/rules.d/99-arca-os2-esp.rules ]]
+rm "$tmp/unmounted-efivars" "$tmp/efivars-mount-fails"
+
 # The loader UUID is authoritative when readable, even when usrhash is present.
 cp "$loader.fixture" "$loader"
 run 1 2 3 4
-UNMOUNTED_EFIVARS=1 provision
+touch "$tmp/unmounted-efivars"
+provision
 grep -Fxq 'modprobe efivarfs' "$tmp/mounts"
 grep -Fxq "mount -t efivarfs efivarfs $tmp/sys/firmware/efi/efivars" "$tmp/mounts"
 [[ -e $tmp/run/arca-os2/first-boot ]]
