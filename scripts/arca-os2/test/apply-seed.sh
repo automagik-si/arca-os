@@ -103,6 +103,21 @@ apply >"$tmp/log"
 [[ -f $root/etc/arca/node.json && ! -L $root/etc/arca/node.json ]]
 [[ -z $(find "$root" -name '.arca-seed.*') ]]
 
+# Cleanup removes only this run's temporaries, never a matching name it did not create.
+fresh
+rm -r "$seed/network" "$seed/ingress-ports.nft" "$seed/node.json"
+mkdir -p "$root/etc/systemd/network"
+: >"$root/etc/systemd/network/.arca-seed.abcdef"
+apply >/dev/null
+[[ -e $root/etc/systemd/network/.arca-seed.abcdef && $(cat "$root/etc/hostname") == node-a ]]
+
+# A directory at a late destination is refused before the earlier network unit is published.
+fresh
+rm -r "$seed/network/20-wg0.netdev" "$seed/ingress-ports.nft" "$seed/node.json"
+mkdir "$root/etc/hostname"
+expect_rejected '/etc/hostname is a directory'
+[[ ! -e $root/etc/systemd/network/10-uplink.network ]]
+
 # A missing group is refused before anything is written.
 fresh
 SEED_GROUPS=arca expect_rejected 'the systemd-network group does not exist'

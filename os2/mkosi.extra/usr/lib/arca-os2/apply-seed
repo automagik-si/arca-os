@@ -103,9 +103,26 @@ if $netdev; then
 fi
 
 network_dir=$root/etc/systemd/network
+
+# A rename cannot replace a directory, so refuse one at any destination before staging anything.
+vacant() {
+    [ -L "$1" ] || [ ! -d "$1" ] || fail "${1#"$root"} is a directory"
+}
+for file in "$seed/network"/*; do
+    [ -e "$file" ] || continue
+    vacant "$network_dir/${file##*/}"
+done
+[ ! -e "$seed/ingress-ports.nft" ] || vacant "$root/etc/arca-os/ingress-ports.nft"
+[ ! -e "$seed/node.json" ] || vacant "$root/etc/arca/node.json"
+[ ! -e "$seed/hostname" ] || vacant "$root/etc/hostname"
+
+# Unpublished temporaries, relative to the root; mktemp names hold no blanks or glob characters.
+pending=
 cleanup() {
-    rm -f -- "$network_dir"/.arca-seed.?????? "$root"/etc/arca-os/.arca-seed.?????? \
-        "$root"/etc/arca/.arca-seed.?????? "$root"/etc/.arca-seed.??????
+    set -f
+    for path in $pending; do
+        rm -f -- "$root$path"
+    done
 }
 trap cleanup EXIT
 
@@ -113,6 +130,7 @@ trap cleanup EXIT
 stage() {
     install -d -m 0755 "${2%/*}"
     staged=$(mktemp "${2%/*}/.arca-seed.XXXXXX") || fail "cannot stage ${2#"$root"}"
+    pending="$pending ${staged#"$root"}"
     if ! { cat -- "$1" >"$staged" && chmod "$3" "$staged" && { ! live || chown "$4" "$staged"; }; }; then
         fail "cannot stage ${2#"$root"}"
     fi
@@ -147,6 +165,7 @@ fi
 installed=
 while [ $# -gt 0 ]; do
     mv -fT -- "$1" "$2"
+    pending=${pending#" ${1#"$root"}"}
     installed="$installed ${2#"$root"}"
     shift 2
 done
