@@ -48,6 +48,8 @@ repart() {
     systemd-repart --dry-run=no --empty=refuse "$@" "$disk"
 }
 if [ -z "$(part 10)" ]; then
+    # Only the boot that creates the data volumes may apply the ESP commissioning seed.
+    : >/run/arca-os2/first-boot
     if $tpm2; then
         pcr_key=/run/systemd/tpm2-pcr-public-key.pem
         [ -s "$pcr_key" ] || pcr_key=/.extra/tpm2-pcr-public-key.pem

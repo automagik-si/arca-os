@@ -7,6 +7,10 @@ declared=/etc/arca-os/ingress-ports.nft
 sets='ingress_tcp ingress_udp fabric_ifaces fabric_tcp fabric_udp'
 
 reject() {
+    if [ "$mode" = validate ]; then
+        printf '<3>Rejected %s: %s.\n' "$declared" "$1" >&2
+        exit 1
+    fi
     printf '<3>Rejected %s: %s; the previous declared ingress stays in force.\n' "$declared" "$1"
     # At boot the closed base stays loaded and networking may start; a reload reports the failure.
     if [ "$mode" = start ]; then
@@ -15,12 +19,16 @@ reject() {
     exit 1
 }
 
+usage() { printf 'usage: %s start|reload|validate FILE\n' "$0" >&2; exit 2; }
+
 # Load the closed perimeter first so a bad declaration can never open the host.
 mode=${1:-}
 case "$mode" in
     start) nft -f "$base" ;;
     reload) ;;
-    *) printf 'usage: %s start|reload\n' "$0" >&2; exit 2 ;;
+    # The commissioning seed checks a candidate declaration with this same grammar.
+    validate) [ $# -eq 2 ] || usage; declared=$2 ;;
+    *) usage ;;
 esac
 # An absent file is an empty declaration; read the file once so the checked text is what loads.
 snapshot=
@@ -32,6 +40,9 @@ names=$(printf '%s' "$sets" | tr ' ' '|')
 if printf '%s\n' "$snapshot" | grep -Ev -e '^[[:space:]]*(#.*)?$' \
     -e "^[[:space:]]*add element inet arca_perimeter ($names) \{[^{};]*\}[[:space:]]*;?[[:space:]]*\$" >/dev/null; then
     reject 'only one-line add element statements for the declared sets are allowed'
+fi
+if [ "$mode" = validate ]; then
+    exit 0
 fi
 {
     for set in $sets; do

@@ -1,0 +1,138 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Apply the ESP commissioning seed once, on the boot that provisioned the disk.
+set -eu
+umask 077
+
+# The overrides exist for the test suite; the service sets none of them.
+root=${ARCA_SEED_ROOT:-}
+seed=${ARCA_SEED_ESP:-/boot}/arca-seed
+perimeter=${ARCA_SEED_PERIMETER:-/usr/lib/arca-os2/perimeter}
+first_boot=$root/run/arca-os2/first-boot
+state=$root/var/lib/arca-os2
+applied=$state/.seed-applied
+network_name='^[0-7][0-9]-[A-Za-z0-9._-]+\.(network|netdev)$'
+host_name='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+
+fail() {
+    printf 'arca-os2-seed: rejected the commissioning seed: %s; nothing was installed.\n' "$*" >&2
+    exit 1
+}
+
+# The ESP is writable from outside the verified image, so only the provisioning boot may read it.
+[ -e "$first_boot" ] || exit 0
+if [ -e "$applied" ] || [ -L "$applied" ]; then
+    exit 0
+fi
+
+mark_applied() {
+    install -d -m 0700 "$state"
+    : >"$applied"
+    chmod 0600 "$applied"
+}
+
+if [ ! -e "$seed" ] && [ ! -L "$seed" ]; then
+    mark_applied
+    exit 0
+fi
+[ ! -L "$seed" ] && [ -d "$seed" ] || fail 'arca-seed is not a directory'
+
+# Ownership applies to the live system; a test root keeps the invoking user.
+live() { [ -z "$root" ]; }
+
+# A regular file, not a symlink, of at most $2 bytes.
+check_file() {
+    [ ! -L "$1" ] && [ -f "$1" ] || fail "${1#"$seed"/} is not a regular file"
+    [ "$(wc -c <"$1")" -le "$2" ] || fail "${1#"$seed"/} exceeds $2 bytes"
+}
+
+# Validate every entry before writing anything.
+network=
+for entry in "$seed"/* "$seed"/.*; do
+    name=${entry##*/}
+    case "$name" in
+        . | ..) continue ;;
+    esac
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    case "$name" in
+        network)
+            [ ! -L "$entry" ] && [ -d "$entry" ] || fail 'network is not a directory'
+            for file in "$entry"/* "$entry"/.*; do
+                base=${file##*/}
+                case "$base" in
+                    . | ..) continue ;;
+                esac
+                [ -e "$file" ] || [ -L "$file" ] || continue
+                printf '%s\n' "$base" | grep -Eqx "$network_name" || fail "network/$base is not an allowed unit name"
+                check_file "$file" 16384
+                network="$network $base"
+            done
+            ;;
+        ingress-ports.nft)
+            check_file "$entry" 16384
+            "$perimeter" validate "$entry" || fail 'ingress-ports.nft does not pass the perimeter grammar'
+            ;;
+        node.json)
+            check_file "$entry" 65536
+            jq -e 'type == "object"' "$entry" >/dev/null 2>&1 || fail 'node.json is not a JSON object'
+            ! live || getent group arca >/dev/null || fail 'the arca group does not exist'
+            ;;
+        hostname)
+            check_file "$entry" 256
+            [ "$(grep -c '' "$entry")" = 1 ] && grep -Eqx "$host_name" "$entry" ||
+                fail 'hostname is not a single RFC 1123 host label'
+            ;;
+        *) fail "unexpected entry $name" ;;
+    esac
+done
+
+own() {
+    ! live || chown "$1" "$2"
+}
+
+# Write next to the target, then rename, so a reader sees the old or new file.
+put() {
+    src=$1 dest=$2 mode=$3 owner=$4
+    install -d -m 0755 "${dest%/*}"
+    tmp=$dest.seed-tmp
+    rm -f "$tmp"
+    cp "$src" "$tmp"
+    chmod "$mode" "$tmp"
+    own "$owner" "$tmp"
+    if [ -L "$dest" ]; then
+        rm -f "$dest"
+    fi
+    mv -f "$tmp" "$dest"
+    installed="$installed ${dest#"$root"}"
+}
+
+installed=
+netdev_group=root
+if live && getent group systemd-network >/dev/null; then
+    netdev_group=systemd-network
+fi
+for base in $network; do
+    case "$base" in
+        *.network) put "$seed/network/$base" "$root/etc/systemd/network/$base" 0644 root:root ;;
+        *.netdev) put "$seed/network/$base" "$root/etc/systemd/network/$base" 0640 "root:$netdev_group" ;;
+    esac
+done
+if [ -e "$seed/ingress-ports.nft" ]; then
+    put "$seed/ingress-ports.nft" "$root/etc/arca-os/ingress-ports.nft" 0644 root:root
+fi
+if [ -e "$seed/node.json" ]; then
+    put "$seed/node.json" "$root/etc/arca/node.json" 0640 root:arca
+fi
+if [ -e "$seed/hostname" ]; then
+    put "$seed/hostname" "$root/etc/hostname" 0644 root:root
+    if [ -z "$root" ]; then
+        tr -d '\n' <"$seed/hostname" >/proc/sys/kernel/hostname
+    fi
+fi
+
+# Scrub the ESP copy, which may hold WireGuard private keys, before recording the seed as applied.
+rm -rf "$seed"
+sync
+mark_applied
+# Log names only; seed files may contain secrets.
+printf 'arca-os2-seed: applied the commissioning seed:%s\n' "${installed:- nothing}"

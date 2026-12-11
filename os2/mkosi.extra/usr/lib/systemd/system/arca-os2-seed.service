@@ -1,0 +1,18 @@
+[Unit]
+Description=Apply the Arca OS first-boot commissioning seed
+DefaultDependencies=no
+ConditionPathExists=/run/arca-os2/first-boot
+RequiresMountsFor=/boot
+After=boot.mount systemd-remount-fs.service systemd-sysusers.service
+Before=arca-perimeter.service network-pre.target systemd-networkd.service systemd-tmpfiles-setup.service arca.service sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/arca-os2/apply-seed
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=sysinit.target
