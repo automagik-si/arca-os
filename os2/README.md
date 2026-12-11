@@ -142,13 +142,20 @@ automatically.
 
 - `required` adds `secure-boot-enroll force` to `loader.conf`, and the
   initrd refuses to provision or boot unless the `SecureBoot` variable reads 1.
-- `no-secure-boot-opt-in` leaves key enrollment at the systemd-boot default,
-  which offers the enrollment entries without forcing them, so firmware with
-  Secure Boot off, or without `SecureBoot` and `SetupMode` variables, boots
-  without stalling. The UKI and the verity `/usr` are still signed with the
+- `no-secure-boot-opt-in` adds `secure-boot-enroll manual`. systemd-boot
+  offers the enrollment entries without acting on them, even on a
+  setup-mode VM where the default `if-safe` would enroll the keys, so
+  firmware with Secure Boot off, or without `SecureBoot` and `SetupMode`
+  variables, boots without stalling. The UKI and the verity `/usr` are still signed with the
   build CA. When Secure Boot is off, the initrd prints a warning on the
   console. When firmware does enforce Secure Boot, the image runs exactly as
   a `required` image.
+
+The build removes the stock `loader.conf` that `bootctl` installs, so the
+image's is the only one on the ESP. `audit-build.sh` reads `loader.conf` from
+the ESP in the emitted disk image and both profile files from the signed UKI
+initrd and the emitted EROFS `/usr`, and fails the build if any is missing or
+differs.
 
 The initrd records `secure_boot_profile` and `secure_boot_at_initrd` in
 `/run/arca-os2/posture`. The security report adds `secure_boot_profile`,
@@ -190,16 +197,21 @@ root of the seed disk's ESP, which the image mounts at `/boot`:
 | `node.json` | 64 KiB | `/etc/arca/node.json`, `0640 root:arca`, replacing the image link |
 | `hostname` | 256 bytes | `/etc/hostname`, `0644 root:root` |
 
-Every entry is optional. Network file names match
-`^[0-7][0-9]-[A-Za-z0-9._-]+\.(network|netdev)$`, so they sort ahead of the
-image's `80-arca-dhcp.network`. `ingress-ports.nft` must pass the same
-grammar as the perimeter loader (`perimeter validate FILE`). `node.json` must
-be a JSON object and `hostname` a single RFC 1123 host label.
+Every entry is optional. Each whole network file name matches
+`^[0-7][0-9]-[A-Za-z0-9._-]+\.(network|netdev)$`, so names with spaces or
+control characters are refused and units sort ahead of the image's
+`80-arca-dhcp.network`. `ingress-ports.nft` must pass the perimeter's own
+check (`perimeter validate FILE`). `node.json` must hold exactly one JSON
+object and `hostname` a single RFC 1123 host label. A `.netdev` requires the
+`systemd-network` group and `node.json` the `arca` group.
 
 `arca-os2-seed.service` runs after `/boot` is mounted and system users exist,
 and before the perimeter, `network-pre.target`, `systemd-networkd`,
 `systemd-tmpfiles-setup` and Arca. It validates every entry before writing
-anything. Any symlink, hidden or unknown entry, oversized file or invalid
+anything, then copies each file to a short temporary name beside its target
+with its final mode and owner. Only when every copy succeeded does it rename
+them into place, so a target such as the `node.json` link is replaced in one
+step. Any symlink, hidden or unknown entry, oversized file or invalid
 content rejects the whole seed. Nothing is installed, the error appears on
 the console and in the journal, and the boot continues with the unseeded
 defaults. After a successful apply it deletes `arca-seed/` from the ESP and
@@ -208,7 +220,10 @@ hold a WireGuard private key.
 
 The ESP is outside the verified image, so the seed is read on one boot only.
 The initrd writes `/run/arca-os2/first-boot` only on the boot that creates
-the data volumes. The helper also exits without reading the ESP once
+the data volumes: the partition listing must succeed, the disk must hold
+exactly the four seed partitions, and partitions 5 to 10 must exist after
+`systemd-repart`. A failed listing or any other layout stops the boot without
+opening the window. The helper also exits without reading the ESP once
 `/var/lib/arca-os2/.seed-applied` exists. A first boot with no seed writes
 that marker too. A rejected seed writes no marker, but the window still
 closes at the next reboot, so fix the seed and reflash. A seed placed on the
@@ -284,7 +299,11 @@ left to Arca.
 
 Declared ingress lives in `/etc/arca-os/ingress-ports.nft`, as one-line
 `add element inet arca_perimeter SET { ... }` statements for `ingress_tcp`,
-`ingress_udp`, `fabric_ifaces`, `fabric_tcp` and `fabric_udp`. The fabric
+`ingress_udp`, `fabric_ifaces`, `fabric_tcp` and `fabric_udp`. Port sets take
+comma-separated ports or ranges from 0 to 65535, and `fabric_ifaces` takes
+quoted interface names of up to 15 characters. `perimeter validate FILE`
+also runs `nft -c` against the base table, which never changes the live
+ruleset. The fabric
 sets open ports only on private WireGuard and storage interfaces. Without the
 file the perimeter is closed. `systemctl reload arca-perimeter.service`
 replaces the declared sets in one transaction, and clears them if the file
