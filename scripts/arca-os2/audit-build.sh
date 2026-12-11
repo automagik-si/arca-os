@@ -64,18 +64,29 @@ esac
 for file in "${files[@]}"; do
     grep -qxF -e "$file" -e "./$file" "$build/initrd-contents.txt" || die "$file is absent from the UKI initrd"
 done
-# The initrd and /usr carry the same Secure Boot profile, and only required forces key enrollment.
+# The signed initrd, the emitted EROFS /usr and the emitted ESP must all carry the requested profiles.
+initrd_file() {
+    zstd -dc "$initrd" | cpio --quiet -i --to-stdout "usr/lib/arca-os2/$1" "./usr/lib/arca-os2/$1"
+}
+for name in secure-boot-profile encryption-profile; do
+    expected=$(cat "$media/initrd-tree/usr/lib/arca-os2/$name") || die "cannot read the requested $name"
+    [[ -n $expected ]] || die "empty requested $name"
+    actual=$(initrd_file "$name") || die "cannot read $name from the UKI initrd"
+    [[ $actual == "$expected" ]] || die "UKI initrd carries a different $name"
+    actual=$(dump.erofs --cat --path="/lib/arca-os2/$name" "$usr") || die "cannot read $name from the EROFS /usr"
+    [[ $actual == "$expected" ]] || die "EROFS /usr carries a different $name"
+done
 secure=$(cat "$media/initrd-tree/usr/lib/arca-os2/secure-boot-profile")
-[[ $(zstd -dc "$initrd" | cpio --quiet -i --to-stdout usr/lib/arca-os2/secure-boot-profile \
-     ./usr/lib/arca-os2/secure-boot-profile) == "$secure" ]] || die 'UKI initrd carries a different Secure Boot profile'
 grep -qxF "secure_boot_profile=$secure" "$build/profiles.info" || die '/usr carries a different Secure Boot profile'
 case "$secure" in
-    required) grep -qxF 'secure-boot-enroll force' "$media/mkosi.extra/boot/loader/loader.conf" ||
-        die 'required image does not force Secure Boot key enrollment' ;;
-    no-secure-boot-opt-in) ! grep -q '^secure-boot-enroll' "$media/mkosi.extra/boot/loader/loader.conf" ||
-        die 'opt-in image must not force Secure Boot key enrollment' ;;
+    required) enroll=force ;;
+    no-secure-boot-opt-in) enroll=manual ;;
     *) die 'unknown Secure Boot profile' ;;
 esac
+loader=$(python3 "$here/esp.py" "$build/$prefix.raw" loader/loader.conf) || die 'cannot read loader.conf from the emitted ESP'
+grep -qxF 'editor no' <<<"$loader" || die 'the emitted loader.conf leaves the boot editor enabled'
+[[ $(grep -c '^secure-boot-enroll' <<<"$loader") == 1 ]] && grep -qxF "secure-boot-enroll $enroll" <<<"$loader" ||
+    die "the emitted loader.conf does not set secure-boot-enroll $enroll"
 modules=$(sed -n '/^KernelInitrdModules=/,/^RemoveFiles=/{ /^        /p; }' "$media/mkosi.conf")
 for driver in $modules; do
     grep -qxF "$driver" "$build/modules.txt" || die "missing installed module $driver"

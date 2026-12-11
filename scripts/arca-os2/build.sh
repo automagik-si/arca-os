@@ -108,10 +108,12 @@ install -d -m0755 "$efi"
 for var in PK KEK DB DBX; do
     install -m0644 "$certs/$var.auth" "$efi/$var.auth"
 done
-# Opt-in images leave enrollment manual so firmware with Secure Boot off boots without stalling.
+# Required images force key enrollment; opt-in images keep it manual, even on a setup-mode VM.
+enroll=manual
 if [[ $secure == required ]]; then
-    printf '\nsecure-boot-enroll force\n' >>"$media/mkosi.extra/boot/loader/loader.conf"
+    enroll=force
 fi
+printf '\nsecure-boot-enroll %s\n' "$enroll" >>"$media/mkosi.extra/boot/loader/loader.conf"
 openssl pkey -pubin -in "$pub" -outform DER >"$work/update.der"
 [[ $(od -An -v -tx1 -N12 "$work/update.der" | tr -d ' \n') == 302a300506032b6570032100 &&
    $(stat -c %s "$work/update.der") == 44 ]] || die 'expected an Ed25519 public key'
