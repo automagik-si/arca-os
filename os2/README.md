@@ -153,7 +153,9 @@ automatically.
 
 The build removes the stock `loader.conf` that `bootctl` installs, so the
 image's is the only one on the ESP. `audit-build.sh` reads `loader.conf` from
-the ESP in the emitted disk image and both profile files from the signed UKI
+the ESP in the emitted disk image, following firmware's long-name rules, and
+requires it to equal the generated file with exactly one `editor` and one
+`secure-boot-enroll` line. It reads both profile files from the signed UKI
 initrd and the emitted EROFS `/usr`, and fails the build if any is missing or
 differs.
 

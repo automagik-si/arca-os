@@ -83,10 +83,9 @@ case "$secure" in
     no-secure-boot-opt-in) enroll=manual ;;
     *) die 'unknown Secure Boot profile' ;;
 esac
-loader=$(python3 "$here/esp.py" "$build/$prefix.raw" loader/loader.conf) || die 'cannot read loader.conf from the emitted ESP'
-grep -qxF 'editor no' <<<"$loader" || die 'the emitted loader.conf leaves the boot editor enabled'
-[[ $(grep -c '^secure-boot-enroll' <<<"$loader") == 1 ]] && grep -qxF "secure-boot-enroll $enroll" <<<"$loader" ||
-    die "the emitted loader.conf does not set secure-boot-enroll $enroll"
+python3 "$here/esp.py" "$build/$prefix.raw" loader/loader.conf >"$build/loader.conf" ||
+    die 'cannot read loader.conf from the emitted ESP'
+"$here/loader-policy.sh" "$build/loader.conf" "$media/mkosi.extra/boot/loader/loader.conf" "$enroll"
 modules=$(sed -n '/^KernelInitrdModules=/,/^RemoveFiles=/{ /^        /p; }' "$media/mkosi.conf")
 for driver in $modules; do
     grep -qxF "$driver" "$build/modules.txt" || die "missing installed module $driver"
