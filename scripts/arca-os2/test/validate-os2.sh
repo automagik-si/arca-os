@@ -97,6 +97,10 @@ assert provision.index("run_hooks") < provision.index("systemd-cryptsetup attach
 boot_ok = (os2 / "mkosi.extra/usr/lib/arca-os2/boot-ok").read_text()
 assert 'xfs_info "$engine"' in boot_ok and "reflink=1" in boot_ok
 assert "runuser -u arca -- curl -q --silent --max-time 1 --unix-socket /run/arca/arca.sock" in boot_ok
+# tmpfiles tightens /root, so repart must not create it under the provisioning umask.
+assert "/root" not in config(os2 / "repart.d/30-root.conf", "Partition")["MakeDirectories"].split()
+tmpfiles = (os2 / "mkosi.extra/usr/lib/tmpfiles.d/arca.conf").read_text().splitlines()
+assert {"d /root 0700 root root -", "z /root 0700 root root -"} <= set(tmpfiles)
 assert provision.index("/usr/lib/arca-os2/security-mode") < provision.index("systemd-repart --dry-run=no")
 assert 'SYSTEMD_REPART_MKFS_OPTIONS_XFS="-m reflink=1,crc=1"' in provision
 assert "efivars/SecureBoot" not in provision
@@ -877,6 +881,17 @@ rm "$tmp/ingress-ports.nft"
 perimeter reload | grep -Fq 'perimeter is closed'
 grep -Fxq 'flush set inet arca_perimeter fabric_udp' "$tmp/nft-calls"
 sed "s|/usr/lib/arca-os2/nftables/|$lib/nftables/|" "$lib/perimeter" >"$tmp/perimeter-validate"
+# tmpfiles tightens a /root that provisioning left at 0755 and keeps /etc at 0755.
+if [[ $(id -u) == 0 ]]; then
+    tf=$tmp/tmpfiles-root
+    mkdir -p "$tf/etc"
+    install -d -m 0755 "$tf/root"
+    printf '%s\n' 'root:x:0:0::/root:/bin/sh' 'arca:x:900:900::/var/lib/arca:/usr/sbin/nologin' >"$tf/etc/passwd"
+    printf '%s\n' 'root:x:0:' 'arca:x:900:' >"$tf/etc/group"
+    systemd-tmpfiles --root="$tf" --create "$repo/os2/mkosi.extra/usr/lib/tmpfiles.d/arca.conf"
+    [[ $(stat -c '%a %u:%g' "$tf/root") == '700 0:0' && $(stat -c '%a %u:%g' "$tf/etc") == '755 0:0' ]]
+fi
+
 if [[ $(id -u) == 0 ]] && command -v nft >/dev/null; then
     # The image ships no /etc/protocols, so check the rules without it too.
     unshare -m sh -c 'mount --bind /dev/null /etc/protocols && nft -c -f "$1"' sh "$lib/nftables/perimeter.nft"
