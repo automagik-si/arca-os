@@ -1,14 +1,46 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fail on an ordering cycle in the boot transaction systemd would build for the given targets."""
+import atexit
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
+import tempfile
 
-# usage: unit-order.py ROOT GOAL... [--expect UNIT...]
+# usage: unit-order.py [ROOT GOAL... [--expect UNIT...]]
 args = sys.argv[1:]
-expect = args[args.index("--expect") + 1:] if "--expect" in args else []
-root, *goals = args[:args.index("--expect")] if expect else args
+if args:
+    expect = args[args.index("--expect") + 1:] if "--expect" in args else []
+    root, *goals = args[:args.index("--expect")] if "--expect" in args else args
+else:
+    # Without arguments, check the image units over the host's with the seed and perimeter enabled.
+    repo = Path(__file__).resolve().parents[3]
+    root = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, root)
+    units = Path(root) / "usr/lib/systemd/system"
+    shutil.copytree("/usr/lib/systemd/system", units, symlinks=True)
+    # Image units, masks and links replace the host's, as cp -a does in validate-os2.sh.
+    for tree in ("mkosi.extra", "initrd-tree", "rehearsal-tree"):
+        source = repo / "os2" / tree / "usr/lib/systemd/system"
+        for path in sorted(source.rglob("*")):
+            target = units / path.relative_to(source)
+            if path.is_dir() and not path.is_symlink():
+                target.mkdir(exist_ok=True)
+                continue
+            if target.is_symlink() or target.exists():
+                target.unlink()
+            shutil.copy2(path, target, follow_symlinks=False)
+    (units / "sysinit.target.wants").mkdir(exist_ok=True)
+    for unit in ("arca-os2-seed.service", "arca-perimeter.service"):
+        link = units / "sysinit.target.wants" / unit
+        link.unlink(missing_ok=True)
+        link.symlink_to(f"../{unit}")
+    goals = ["multi-user.target"]
+    expect = ["arca-os2-seed.service", "boot.mount", "systemd-sysusers.service", "arca-perimeter.service",
+              "network-pre.target", "systemd-networkd.service", "systemd-tmpfiles-setup.service", "arca.service"]
+if not goals:
+    raise SystemExit("usage: unit-order.py [ROOT GOAL... [--expect UNIT...]]")
 unit_dir = Path(root) / "usr/lib/systemd/system"
 PULLS = ("Requires", "Wants", "BindsTo", "Requisite")
 ORDER = ("After", "Before")

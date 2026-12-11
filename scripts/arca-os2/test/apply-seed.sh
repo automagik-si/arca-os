@@ -11,8 +11,17 @@ root=$tmp/root
 esp=$tmp/esp
 seed=$esp/arca-seed
 
+# Stubs answer for the groups in SEED_GROUPS and accept every nft -c check.
+stub=$tmp/stub
+mkdir -p "$stub"
+printf '%s\n' '#!/bin/sh' 'case " ${SEED_GROUPS-arca systemd-network} " in *" $2 "*) echo "$2:x:100:" ;; *) exit 2 ;; esac' \
+    >"$stub/getent"
+printf '%s\n' '#!/bin/sh' 'cat >/dev/null' >"$stub/nft"
+chmod +x "$stub/getent" "$stub/nft"
+sed "s|/usr/lib/arca-os2/nftables/|$lib/nftables/|" "$lib/perimeter" >"$tmp/perimeter"
+chmod +x "$tmp/perimeter"
 apply() {
-    ARCA_SEED_ROOT=$root ARCA_SEED_ESP=$esp ARCA_SEED_PERIMETER=$lib/perimeter sh "$lib/apply-seed"
+    PATH="$stub:$PATH" ARCA_SEED_ROOT=$root ARCA_SEED_ESP=$esp ARCA_SEED_PERIMETER=$tmp/perimeter sh "$lib/apply-seed"
 }
 
 # A freshly provisioned root: first-boot marker, tmpfiles-style node.json link and a complete seed.
@@ -51,7 +60,7 @@ expect_rejected() {
 
 # A valid seed installs every file with its mode, replaces the node.json link and scrubs the ESP.
 fresh
-apply >"$tmp/log"
+apply >"$tmp/log" 2>"$tmp/err"
 [[ $(mode etc/systemd/network/10-uplink.network) == 644 ]]
 [[ $(mode etc/systemd/network/20-wg0.netdev) == 640 ]]
 [[ $(mode etc/arca-os/ingress-ports.nft) == 644 ]]
@@ -60,8 +69,11 @@ jq -e '.approvalOrigin == "https://node-a.example.test"' "$root/etc/arca/node.js
 [[ $(mode etc/hostname) == 644 && $(cat "$root/etc/hostname") == node-a ]]
 [[ ! -e $seed && $(mode var/lib/arca-os2/.seed-applied) == 600 && $(mode var/lib/arca-os2) == 700 ]]
 grep -Fq '/etc/systemd/network/20-wg0.netdev' "$tmp/log"
-! grep -Fq SYNTHETIC "$tmp/log"
-[[ -z $(find "$root" -name '*.seed-tmp') ]]
+if grep -Fq SYNTHETIC "$tmp/log" "$tmp/err"; then
+    printf '%s\n' 'The seed helper logged a seed secret' >&2
+    exit 1
+fi
+[[ -z $(find "$root" -name '.arca-seed.*') ]]
 
 # Later boots never read the ESP, even when a new seed appears there.
 installed=$(snapshot)
@@ -79,6 +91,26 @@ fresh
 rm -rf "$seed"
 apply
 [[ -L $root/etc/arca/node.json && ! -e $root/etc/systemd && -e $root/var/lib/arca-os2/.seed-applied ]]
+
+# A 255-byte unit name stages under a short name; a link to a directory is replaced, not followed.
+fresh
+long=10-$(printf 'a%.0s' {1..244}).network
+cp "$seed/network/10-uplink.network" "$seed/network/$long"
+mkdir "$tmp/elsewhere"
+ln -sfn "$tmp/elsewhere" "$root/etc/arca/node.json"
+apply >"$tmp/log"
+[[ $(mode "etc/systemd/network/$long") == 644 && -z $(ls -A "$tmp/elsewhere") ]]
+[[ -f $root/etc/arca/node.json && ! -L $root/etc/arca/node.json ]]
+[[ -z $(find "$root" -name '.arca-seed.*') ]]
+
+# A missing group is refused before anything is written.
+fresh
+SEED_GROUPS=arca expect_rejected 'the systemd-network group does not exist'
+fresh
+SEED_GROUPS=systemd-network expect_rejected 'the arca group does not exist'
+fresh
+rm "$seed/network/20-wg0.netdev" "$seed/node.json"
+SEED_GROUPS='' apply >/dev/null
 
 fresh
 touch "$seed/authorized_keys"
@@ -111,19 +143,21 @@ fresh
 rm -r "$seed"
 : >"$seed"
 expect_rejected 'arca-seed is not a directory'
-for name in 80-override.network 99-late.netdev 10-up.conf 1-short.network '10-up network' 10-.network; do
+for name in 80-override.network 99-late.netdev 10-up.conf 1-short.network '10-up network' 10-.network \
+    $'10-up.network\n20-wg0.netdev' $'10-up\t.network' 10-up.network.bak; do
     fresh
     : >"$seed/network/$name"
-    expect_rejected "network/$name is not an allowed unit name"
+    expect_rejected 'is not an allowed unit name'
 done
-for body in '{' '[]' '"text"' ''; do
+for body in '{' '[]' '"text"' '' '{}{}' '{} {"a": 1}'; do
     fresh
     printf '%s\n' "$body" >"$seed/node.json"
-    expect_rejected 'node.json is not a JSON object'
+    expect_rejected 'node.json is not a single JSON object'
 done
 for body in 'flush ruleset' 'add rule inet arca_perimeter input accept' \
     'add element inet arca_perimeter ingress_tcp { 443; flush ruleset }' \
-    'add element inet arca_perimeter admin_tcp { 2222 }' 'add element inet arca_perimeter ingress_tcp {'; do
+    'add element inet arca_perimeter admin_tcp { 2222 }' 'add element inet arca_perimeter ingress_tcp {' \
+    'add element inet arca_perimeter ingress_tcp { 443,,80 }'; do
     fresh
     printf '%s\n' "$body" >"$seed/ingress-ports.nft"
     expect_rejected 'ingress-ports.nft does not pass the perimeter grammar'

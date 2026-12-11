@@ -99,10 +99,16 @@ assert 'SYSTEMD_REPART_MKFS_OPTIONS_XFS="-m reflink=1,crc=1"' in provision
 assert "efivars/SecureBoot" not in provision
 assert provision.index("/usr/lib/arca-os2/secure-boot-mode") < provision.index("systemd-repart --dry-run=no")
 assert "secure_boot_profile=%s\\nsecure_boot_at_initrd=%s" in provision
-assert provision.index('if [ -z "$(part 10)" ]') < provision.index(": >/run/arca-os2/first-boot") < provision.index("if $tpm2")
+assert provision.index("'1 2 3 4')") < provision.index("if $tpm2") < provision.index('[ -b "$(part 10)" ]') \
+    < provision.index(": >/run/arca-os2/first-boot")
 build = (scripts / "build.sh").read_text()
-assert "if [[ $secure == required ]]; then\n    printf '\\nsecure-boot-enroll force\\n'" in build
+assert "enroll=manual\nif [[ $secure == required ]]; then\n    enroll=force\nfi" in build
+assert "printf '\\nsecure-boot-enroll %s\\n' \"$enroll\"" in build
+esp = (os2 / "mkosi.repart/00-esp.conf").read_text()
+assert esp.index("CopyFiles=/efi:/") < esp.index("CopyFiles=/boot:/")
+assert 'rm -f -- "$BUILDROOT/efi/loader/loader.conf"' in (os2 / "mkosi.finalize.d/10-loader").read_text()
 assert "secure_boot_profile=" in (scripts / "audit-build.sh").read_text()
+assert 'python3 "$here/esp.py" "$build/$prefix.raw" loader/loader.conf' in (scripts / "audit-build.sh").read_text()
 assert "secure_boot_profile=" in (os2 / "mkosi.finalize.d/90-audit").read_text()
 units = os2 / "mkosi.extra/usr/lib/systemd/system"
 preset = (units.parent / "system-preset/00-arca.preset").read_text().splitlines()
@@ -236,6 +242,14 @@ for name in bin/apt-get bin/gcc-14 bin/cc bin/c++ sbin/nested/x86_64-linux-gnu-g
     rm -- "$tmp/image/usr/$name"
 done
 expect_failure 'missing first-boot root password credential' env "BUILDROOT=$tmp/image" "$repo/os2/mkosi.finalize.d/90-audit"
+# Only the image loader.conf reaches the ESP, and it must set the enrollment mode.
+mkdir -p "$tmp/loader/boot/loader" "$tmp/loader/efi/loader"
+printf 'editor no\n' >"$tmp/loader/boot/loader/loader.conf"
+printf '#timeout 3\n' >"$tmp/loader/efi/loader/loader.conf"
+expect_failure 'sets no Secure Boot enrollment mode' env "BUILDROOT=$tmp/loader" "$repo/os2/mkosi.finalize.d/10-loader"
+printf 'secure-boot-enroll manual\n' >>"$tmp/loader/boot/loader/loader.conf"
+BUILDROOT=$tmp/loader "$repo/os2/mkosi.finalize.d/10-loader"
+[[ ! -e $tmp/loader/efi/loader/loader.conf && -s $tmp/loader/boot/loader/loader.conf ]]
 
 # systemd-analyze validates the units against a root containing executables and the host's dependency units.
 unit_root=$tmp/unit-root
@@ -540,10 +554,56 @@ expect_failure 'invalid AMD microcode container' python3 "$here/microcode.py" "$
 expect_failure 'truncated Intel extended signature table' python3 "$here/microcode.py" "$tmp/ucode-intel-extended"
 expect_failure '.initrd lacks an uncompressed early' python3 "$here/microcode.py" "$tmp/uki-none.efi"
 
+# The build audit reads loader.conf from the emitted ESP: a GPT disk holding a FAT32 ESP with a long file name.
+if command -v mkfs.fat >/dev/null; then
+    truncate -s 64M "$tmp/esp.fat"
+    mkfs.fat -F 32 -s 1 "$tmp/esp.fat" >/dev/null
+    python3 - "$tmp/esp.fat" "$tmp/disk.raw" <<'PY'
+import struct, sys
+fat = bytearray(open(sys.argv[1], "rb").read())
+reserved, fats = struct.unpack_from("<H", fat, 14)[0], fat[16]
+fat_size, root = struct.unpack_from("<II", fat, 36)[0], struct.unpack_from("<I", fat, 44)[0]
+data = (reserved + fats * fat_size) * 512
+def end(cluster):
+    for copy in range(fats):
+        struct.pack_into("<I", fat, (reserved + copy * fat_size) * 512 + 4 * cluster, 0x0FFFFFFF)
+def put(cluster, entries):
+    at = data + (cluster - 2) * 512
+    while fat[at]:
+        at += 32
+    fat[at:at + len(entries)] = entries
+    end(cluster)
+def short(name, attributes, cluster, size):
+    return name.encode() + bytes([attributes]) + bytes(8) + struct.pack("<H", cluster >> 16) + bytes(4) + struct.pack("<HI", cluster & 0xFFFF, size)
+text = b"default ArcaOS_*\ntimeout 3\neditor no\n\nsecure-boot-enroll manual\n"
+chars = "loader.conf".encode("utf-16-le") + b"\0\0" + b"\xff" * 4
+lfn = bytes([0x41]) + chars[:10] + b"\x0f\0\0" + chars[10:22] + bytes(2) + chars[22:26]
+put(root, short("LOADER     ", 0x10, 3, 0))
+put(3, lfn + short("LOADER~1CON", 0x20, 4, len(text)))
+fat[data + 2 * 512:data + 2 * 512 + len(text)] = text
+end(4)
+disk = bytearray(2048 * 512) + fat + bytearray(34 * 512)
+struct.pack_into("<8s", disk, 512, b"EFI PART")
+struct.pack_into("<QII", disk, 512 + 72, 2, 128, 128)
+esp = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
+disk[1024:1040] = esp
+struct.pack_into("<QQ", disk, 1024 + 32, 2048, 2048 + len(fat) // 512 - 1)
+open(sys.argv[2], "wb").write(disk)
+PY
+    [[ $(python3 "$here/esp.py" "$tmp/disk.raw" /loader/loader.conf | tail -n 1) == 'secure-boot-enroll manual' ]]
+    expect_failure 'loader/missing.conf is not a single file on the ESP' python3 "$here/esp.py" "$tmp/disk.raw" loader/missing.conf
+    expect_failure 'no GPT header' python3 "$here/esp.py" "$tmp/esp.fat" loader/loader.conf
+else
+    printf '%s\n' 'ESP reader test needs mkfs.fat; run this suite again with dosfstools'
+fi
+
 # Perimeter loader: the closed base loads first and only declared set elements are accepted.
 lib=$repo/os2/mkosi.extra/usr/lib/arca-os2
-printf '%s\n' '#!/bin/sh' 'printf "nft %s\n" "$*" >>"$NFT_CALLS"; [ "$2" != - ] || cat >>"$NFT_CALLS"' >"$tmp/stub/nft"
-chmod +x "$tmp/stub/nft"
+printf '%s\n' '#!/bin/sh' 'printf "nft %s\n" "$*" >>"$NFT_CALLS"' 'case "$*" in *" -") cat >>"$NFT_CALLS" ;; esac' \
+    'exit "${NFT_EXIT:-0}"' >"$tmp/stub/nft"
+mkdir "$tmp/grep-error"
+printf '%s\n' '#!/bin/sh' 'exit 2' >"$tmp/grep-error/grep"
+chmod +x "$tmp/stub/nft" "$tmp/grep-error/grep"
 sed -e "s|/etc/arca-os/ingress-ports.nft|$tmp/ingress-ports.nft|" "$lib/perimeter" >"$tmp/perimeter"
 perimeter() { PATH="$tmp/stub:$PATH" NFT_CALLS=$tmp/nft-calls sh "$tmp/perimeter" "$@"; }
 perimeter start | grep -Fq 'perimeter is closed'
@@ -556,7 +616,9 @@ grep -Fxq 'flush set inet arca_perimeter ingress_tcp' "$tmp/nft-calls"
 grep -Fxq 'add element inet arca_perimeter ingress_tcp { 443 }' "$tmp/nft-calls"
 for bad in 'flush ruleset' 'add rule inet arca_perimeter input accept' \
     'add element inet arca_perimeter admin_tcp { 2222 }' 'add element inet arca_perimeter ingress_tcp { 443; flush ruleset }' \
-    'add element inet arca_perimeter ingress_tcp {'; do
+    'add element inet arca_perimeter ingress_tcp {' 'add element inet arca_perimeter ingress_tcp { 443,,80 }' \
+    'add element inet arca_perimeter ingress_tcp { 443 80 }' 'add element inet arca_perimeter ingress_udp { 65536 }' \
+    'add element inet arca_perimeter fabric_ifaces { wg0 }' 'add element inet arca_perimeter fabric_tcp { "wg0" }'; do
     printf '%s\n' "$bad" >"$tmp/ingress-ports.nft"
     : >"$tmp/nft-calls"
     expect_failure 'Rejected' perimeter reload
@@ -568,21 +630,46 @@ sed -e "s|/etc/arca-os/ingress-ports.nft|$tmp/directory-declaration|" "$lib/peri
 : >"$tmp/nft-calls"
 expect_failure 'not a regular file' env PATH="$tmp/stub:$PATH" NFT_CALLS="$tmp/nft-calls" sh "$tmp/perimeter-dir" reload
 [[ ! -s $tmp/nft-calls ]]
+# A failing grammar checker never lets a declaration reach nft.
+cp "$lib/nftables/ingress-ports.nft.example" "$tmp/ingress-ports.nft"
+: >"$tmp/nft-calls"
+expect_failure 'the grammar check failed' env PATH="$tmp/grep-error:$tmp/stub:$PATH" NFT_CALLS="$tmp/nft-calls" \
+    sh "$tmp/perimeter" reload
+[[ ! -s $tmp/nft-calls ]]
+env PATH="$tmp/grep-error:$tmp/stub:$PATH" NFT_CALLS="$tmp/nft-calls" sh "$tmp/perimeter" start | grep -Fq 'grammar check failed'
+[[ $(cat "$tmp/nft-calls") == "nft -f /usr/lib/arca-os2/nftables/perimeter.nft" ]]
+: >"$tmp/nft-calls"
+expect_failure 'the grammar check failed' env PATH="$tmp/grep-error:$tmp/stub:$PATH" NFT_CALLS="$tmp/nft-calls" \
+    sh "$lib/perimeter" validate "$tmp/ingress-ports.nft"
+[[ ! -s $tmp/nft-calls ]]
 rm "$tmp/ingress-ports.nft"
 perimeter reload | grep -Fq 'perimeter is closed'
 grep -Fxq 'flush set inet arca_perimeter fabric_udp' "$tmp/nft-calls"
 if [[ $(id -u) == 0 ]] && command -v nft >/dev/null; then
     nft -c -f "$lib/nftables/perimeter.nft"
     cat "$lib/nftables/perimeter.nft" "$lib/nftables/ingress-ports.nft.example" | nft -c -f -
+    "$lib/perimeter" validate "$lib/nftables/ingress-ports.nft.example"
     "$here/test/perimeter-netns.sh"
 else
     printf '%s\n' 'Perimeter nft -c and namespace tests need root; run this suite again as root'
 fi
-"$lib/perimeter" validate "$lib/nftables/ingress-ports.nft.example"
+# Validation checks the declaration against the base table with nft -c and never loads it.
+sed "s|/usr/lib/arca-os2/nftables/|$lib/nftables/|" "$lib/perimeter" >"$tmp/perimeter-validate"
+validate() { PATH="$tmp/stub:$PATH" NFT_CALLS=$tmp/nft-calls sh "$tmp/perimeter-validate" validate "$@"; }
+: >"$tmp/nft-calls"
+validate "$lib/nftables/ingress-ports.nft.example"
+[[ $(grep '^nft ' "$tmp/nft-calls") == 'nft -c -f -' ]]
+grep -Fxq 'table inet arca_perimeter {' "$tmp/nft-calls"
+grep -Fxq 'add element inet arca_perimeter fabric_tcp { 7000-7999 }' "$tmp/nft-calls"
+expect_failure 'nft refused the declaration' env NFT_EXIT=1 PATH="$tmp/stub:$PATH" NFT_CALLS="$tmp/nft-calls" \
+    sh "$tmp/perimeter-validate" validate "$lib/nftables/ingress-ports.nft.example"
 printf 'flush ruleset\n' >"$tmp/bad-declaration"
-expect_failure 'Rejected' "$lib/perimeter" validate "$tmp/bad-declaration"
+: >"$tmp/nft-calls"
+expect_failure 'Rejected' validate "$tmp/bad-declaration"
+[[ ! -s $tmp/nft-calls ]]
 expect_failure 'usage' "$lib/perimeter" validate
 "$here/test/apply-seed.sh"
+"$here/test/provision.sh"
 
 # Prod CA material must stay untouched by OS 2 changes when a base revision is given.
 if [[ -n ${ARCA_OS2_UNTOUCHED_BASE:-} ]]; then
