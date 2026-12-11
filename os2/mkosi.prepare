@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+
+lock=${BUILDROOT:?}/var/lock
+# Apt runs dpkg with a separate tmpfs on /run, so the shared directory cannot be a symlink.
+if [ -L "$lock" ]; then
+    [ "$(readlink "$lock")" = /run/lock ] || { printf '%s\n' 'Arca OS 2: unexpected /var/lock link' >&2; exit 1; }
+    unlink "$lock"
+fi
+mkdir -p "$lock"

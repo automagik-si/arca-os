@@ -7,11 +7,16 @@ here=$(cd "$(dirname "$0")" && pwd)
 source "$here/common.sh"
 [[ $# == 3 ]] || die "usage: $0 ARTIFACT_DIR EXTRA_TREE SCRATCH"
 src=$(realpath -e "$1")
+pins=$here/../arca
 tree=$2
 work=$3
 dest=$tree/usr/share/arca/firecracker
 version=v1.18.0
 archive_sha=1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd
+release=$(cat "$pins/arca.version")
+release_binary=arca-${release#v}-linux-x86_64
+release_sha=$(awk -v name="$release_binary" '$2 == name || $2 == "*" name {print $1}' "$pins/arca.SHA256SUMS")
+[[ $release_sha =~ ^[0-9a-f]{64}$ ]] || die 'missing or ambiguous pinned x86-64 Arca release digest'
 files=(arca arca-fc-helper arca-fc-agent vmlinux workload.ext4 empty.ext4 ARCA_COMMIT)
 for file in "${files[@]}" SHA256SUMS; do
     [[ -s $src/$file && ! -L $src/$file ]] || die "missing regular input $file"
@@ -20,10 +25,12 @@ done
 for file in "${files[@]}"; do
     sum=$(awk -v name="$file" '$2 == name || $2 == "*" name {print $1}' "$src/SHA256SUMS")
     [[ $sum =~ ^[0-9a-f]{64}$ ]] || die "missing or ambiguous SHA-256 for $file"
+    [[ $file != arca || $sum == "$release_sha" ]] || die 'arca SHA-256 differs from the pinned x86-64 release'
     printf '%s  %s\n' "$sum" "$src/$file" | sha256sum -c --quiet -
 done
 commit=$(cat "$src/ARCA_COMMIT")
-[[ $commit =~ ^[0-9a-f]{40}$ ]] || die 'ARCA_COMMIT must pin the exact Arca source revision'
+expected_commit=$(cat "$pins/arca.commit")
+[[ $commit =~ ^[0-9a-f]{40}$ && $commit == "$expected_commit" ]] || die 'ARCA_COMMIT differs from the pinned Arca revision'
 for file in arca arca-fc-helper arca-fc-agent vmlinux; do
     LC_ALL=C readelf -h "$src/$file" | grep -F 'Advanced Micro Devices X86-64' >/dev/null ||
         die "$file is not an x86-64 ELF"

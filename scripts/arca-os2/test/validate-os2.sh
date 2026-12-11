@@ -25,6 +25,8 @@ if command -v mkosi >/dev/null; then
     mkosi -C "$repo/os2" --image-version 202601010001 summary >"$tmp/mkosi"
     grep -q 'Image ID: ArcaOS' "$tmp/mkosi"
     grep -q 'Image Version: 202601010001' "$tmp/mkosi"
+    grep -Fq "$repo/os2/mkosi.prepare" "$tmp/mkosi"
+    grep -Fq "$repo/os2/mkosi.postinst" "$tmp/mkosi"
     mkosi -C "$repo/os2/initrd" summary >"$tmp/initrd"
     grep -Fq "$repo/os2/initrd-tree" "$tmp/initrd"
     if grep -q 'Remove Packages: dpkg' "$tmp/initrd"; then
@@ -193,7 +195,9 @@ kvm kvm_intel kvm_amd vhost_vsock vhost_net tun bridge nf_tables wireguard
 ipmi_si ipmi_devintf ipmi_ssif ipmi_msghandler tpm_tis tpm_crb efivarfs acpi_ipmi ast skx_edac
 """.split())
 assert required <= drivers, required - drivers
-assert NEEDED <= set(mkosi["Packages"].split())
+assert "drbd-utils" in mkosi["VolatilePackages"].split()
+assert "drbd-utils" not in mkosi["Packages"].split()
+assert NEEDED <= set(mkosi["Packages"].split() + mkosi["VolatilePackages"].split())
 kernel = set((repo / "kernel/os2.config").read_text().splitlines())
 settings = {
     "CONFIG_DRM_AST=m", "CONFIG_EDAC_SKX=m", "CONFIG_CRYPTO_AES_NI_INTEL=y", "CONFIG_CRYPTO_XTS=y",
@@ -301,6 +305,14 @@ sed 's|exec /usr/sbin/mkfs.xfs|exec printf "%s\\n"|' \
 bash "$tmp/mkfs-xfs" -m uuid=fixture -m reflink=1 /dev/fixture -m reflink=1,crc=1 >"$tmp/xfs-args"
 printf '%s\n' -m uuid=fixture /dev/fixture -m reflink=1,crc=1 | diff -u - "$tmp/xfs-args"
 
+# The shared lock directory stays real during dpkg's volatile package install.
+mkdir -p "$tmp/lock-image/var"
+ln -s /run/lock "$tmp/lock-image/var/lock"
+BUILDROOT=$tmp/lock-image "$repo/os2/mkosi.prepare" final
+[[ -d $tmp/lock-image/var/lock && ! -L $tmp/lock-image/var/lock ]]
+BUILDROOT=$tmp/lock-image "$repo/os2/mkosi.postinst" final
+[[ $(readlink "$tmp/lock-image/var/lock") == ../run/lock && ! -e $tmp/lock-image/run/lock ]]
+
 expect_failure '--ca prod requires --prod-fingerprints' "$here/build.sh" --ca prod --check
 mkdir "$tmp/pin-check"
 touch "$tmp/plain-pin"
@@ -370,25 +382,56 @@ cmp "$tmp/intake.der" "$tmp/existing-certs/dbDefault-2.der"
 
 # Encryption profile: only an explicit opt-in image without any TPM 2.0 device runs unencrypted.
 mkdir "$tmp/stub"
-printf '%s\n' '#!/bin/sh' 'exit 1' >"$tmp/stub/udevadm"
+printf '%s\n' '#!/bin/sh' '[ "$*" = "settle --timeout=10" ] && exit "${SETTLE_RESULT:-0}"' >"$tmp/stub/udevadm"
 chmod +x "$tmp/stub/udevadm"
 security_mode() {
-    local dir=$tmp/mode-$1-$2-$3
-    mkdir -p "$dir/tpm0"
+    local dir entry
+    dir=$(mktemp -d "$tmp/mode.XXXXXX")
+    mkdir -p "$dir/dev" "$dir/sys/class" "$dir/acpi"
     [[ $1 == default ]] || printf '%s\n' "$1" >"$dir/profile"
-    [[ $2 == no-tpm ]] || touch "$dir/tpmrm0"
-    [[ $3 == no-bank ]] || mkdir "$dir/tpm0/pcr-sha256"
-    sed -e "s|/usr/lib/arca-os2/encryption-profile|$dir/profile|g" -e "s|\[ -c /dev/tpmrm0 \]|[ -e $dir/tpmrm0 ]|" \
-        -e "s|/sys/class/tpm/tpm0|$dir/tpm0|" "$repo/os2/initrd-tree/usr/lib/arca-os2/security-mode" >"$dir/run"
-    PATH="$tmp/stub:$PATH" sh "$dir/run"
+    shift
+    for entry in "$@"; do
+        if [[ $entry == *=* ]]; then
+            mkdir -p "$dir/${entry%/*}"
+            printf '%s\n' "${entry#*=}" >"$dir/${entry%%=*}"
+        elif [[ $entry == */ ]]; then
+            mkdir -p "$dir/$entry"
+        else
+            mkdir -p "$dir/${entry%/*}"
+            touch "$dir/$entry"
+        fi
+    done
+    sed -e "s|/usr/lib/arca-os2/encryption-profile|$dir/profile|g" -e "s|/dev|$dir/dev|g" \
+        -e "s|/sys/class|$dir/sys/class|g" -e 's/\[ -c /[ -f /' \
+        "$repo/os2/initrd-tree/usr/lib/arca-os2/security-mode" >"$dir/run"
+    PATH="$tmp/stub:$PATH" ARCA_OS2_ACPI_TABLES_DIR="$dir/acpi" sh "$dir/run"
 }
-expect_failure 'TPM 2.0 resource manager missing' security_mode default no-tpm no-bank
-expect_failure 'TPM 2.0 resource manager missing' security_mode tpm2 no-tpm no-bank
-expect_failure 'SHA-256 PCR bank is not allocated' security_mode no-tpm2-opt-in tpm no-bank
-expect_failure 'unknown encryption profile silent' security_mode silent no-tpm no-bank
-[[ $(security_mode default tpm bank) == 'tpm2 true' ]]
-[[ $(security_mode no-tpm2-opt-in tpm bank) == 'no-tpm2-opt-in true' ]]
-[[ $(security_mode no-tpm2-opt-in no-tpm bank) == 'no-tpm2-opt-in false' ]]
+tpm1=sys/class/tpm/tpm0/tpm_version_major=1
+tpm2=sys/class/tpm/tpm0/tpm_version_major=2
+tpm1_result=$(security_mode no-tpm2-opt-in "$tpm1" dev/tpm0 acpi/TCPA 2>"$tmp/tpm1-warning")
+[[ $tpm1_result == 'no-tpm2-opt-in false' ]]
+grep -Fxq 'arca-os2-provision: TPM 1.2 chip(s) ignored under no-tpm2-opt-in; no TPM 2.0 present' "$tmp/tpm1-warning"
+expect_failure 'only TPM 1.2 found; TPM 2.0 required' security_mode default "$tpm1" dev/tpm0
+expect_failure 'TPM 2.0 resource manager missing' security_mode no-tpm2-opt-in "$tpm2" dev/tpm0
+expect_failure 'cannot read TPM version' security_mode no-tpm2-opt-in dev/tpm0
+expect_failure 'unknown TPM version' security_mode no-tpm2-opt-in sys/class/tpm/tpm0/tpm_version_major=3 dev/tpm0
+expect_failure 'firmware advertises ACPI TPM2 table but no TPM 2.0 kernel device bound; refusing plaintext fallback' \
+    security_mode no-tpm2-opt-in acpi/TPM2
+expect_failure 'firmware advertises ACPI TPM2 table' security_mode no-tpm2-opt-in "$tpm1" dev/tpm0 acpi/TPM2
+expect_failure 'TPM 1.2 chip has a TPM 2.0 resource manager' security_mode no-tpm2-opt-in "$tpm1" dev/tpmrm0
+expect_failure 'TPM 2.0 resource manager missing' security_mode default
+expect_failure 'TPM 2.0 resource manager missing' security_mode no-tpm2-opt-in "$tpm2" sys/class/tpm/tpm0/pcr-sha256/
+expect_failure 'SHA-256 PCR bank is not allocated' security_mode no-tpm2-opt-in "$tpm2" dev/tpmrm0
+expect_failure 'cannot read TPM version' security_mode no-tpm2-opt-in "$tpm2" dev/tpmrm1 sys/class/tpm/tpm0/pcr-sha256/
+expect_failure 'ambiguous TPM hardware' security_mode no-tpm2-opt-in "$tpm2" sys/class/tpm/tpm1/tpm_version_major=2
+expect_failure 'ambiguous TPM hardware' security_mode no-tpm2-opt-in dev/tpm-foo
+SETTLE_RESULT=1 expect_failure 'could not settle TPM device discovery' security_mode no-tpm2-opt-in
+expect_failure 'unknown encryption profile silent' security_mode silent
+[[ $(security_mode default "$tpm2" dev/tpmrm0 sys/class/tpm/tpm0/pcr-sha256/) == 'tpm2 true' ]]
+[[ $(security_mode no-tpm2-opt-in "$tpm1" dev/tpm0 sys/class/tpm/tpm1/tpm_version_major=2 \
+    dev/tpm1 dev/tpmrm1 sys/class/tpm/tpm1/pcr-sha256/ acpi/TPM2) == 'tpm2 true' ]]
+[[ $(security_mode no-tpm2-opt-in sys/class/tpm/) == 'no-tpm2-opt-in false' ]]
+[[ $(security_mode no-tpm2-opt-in) == 'no-tpm2-opt-in false' ]]
 expect_failure 'unknown encryption profile: none' "$here/build.sh" --encryption-profile none --check
 
 # Secure Boot profile: only an explicit opt-in image boots without Secure Boot, and enforcing stays reported.
@@ -424,7 +467,7 @@ printf '%s\n' '#!/bin/sh' 'echo "root:!:20000:0:99999:7:::"' >"$tmp/stub/getent"
 chmod +x "$tmp/stub/"{findmnt,dmsetup,getent}
 security_profile() {
     local root=$tmp/profile-$1
-    mkdir -p "$root/run/arca-os2" "$root/usr/lib/arca-os2" "$root/sys/firmware/efi/efivars" "$root/sys/class/tpm/tpm0"
+    mkdir -p "$root/run/arca-os2" "$root/usr/lib/arca-os2" "$root/sys/firmware/efi/efivars"
     printf '%s\n' "$2" >"$root/usr/lib/arca-os2/encryption-profile"
     printf '%s\n' "${@:4}" >"$root/run/arca-os2/posture"
     [[ -z ${SB_PROFILE:-} ]] || printf '%s\n' "$SB_PROFILE" >"$root/usr/lib/arca-os2/secure-boot-profile"
@@ -432,20 +475,24 @@ security_profile() {
         printf '\007\000\000\000\001' >"$root/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
     fi
     if [[ $3 == tpm ]]; then
-        mkdir -p "$root/dev" "$root/sys/class/tpm/tpm0/pcr-sha256"
-        touch "$root/dev/tpmrm0"
+        mkdir -p "$root/dev" "$root/sys/class/tpm/tpm1/pcr-sha256"
+        touch "$root/dev/tpmrm1"
+    elif [[ $3 == tpm1 ]]; then
+        mkdir -p "$root/dev" "$root/sys/class/tpm/tpm0"
+        printf '1\n' >"$root/sys/class/tpm/tpm0/tpm_version_major"
+        touch "$root/dev/tpm0"
     fi
     sed -e "s#/run/#$root/run/#g" -e "s#/sys/#$root/sys/#g" -e "s#/usr/lib/arca-os#$root/usr/lib/arca-os#g" \
         -e "s#/usr/sbin/#$root/usr/sbin/#g" -e "s#/usr/bin/#$root/usr/bin/#g" \
-        -e "s#\[ -c /dev/tpmrm0 \]#[ -e $root/dev/tpmrm0 ]#" \
+        -e "s#/dev/tpmrm\*#$root/dev/tpmrm*#" -e 's/\[ -c /[ -f /' \
         "$repo/os2/mkosi.extra/usr/lib/arca-os2/security-profile" >"$root/run.sh"
     PATH="$tmp/stub:$PATH" sh "$root/run.sh" >"$root/log"
     cat "$root/run/arca-os/security-profile.json"
 }
-security_profile opt-in no-tpm2-opt-in no-tpm profile=no-tpm2-opt-in tpm2_present=false \
+security_profile opt-in no-tpm2-opt-in tpm1 profile=no-tpm2-opt-in tpm2_present=false \
     volume_root=none-opt-in volume_arca-state=none-opt-in volume_arca-engine=none-opt-in >"$tmp/opt-in.json"
 jq -e '.profile == "no-tpm2-opt-in" and .encryption == "none-opt-in" and .tpm2_present == false and .verity
-    and .secure_boot and .uki_signed and .root_locked and (.ssh_server | not) and (.package_manager | not)
+    and .secure_boot and .secure_boot_enforced and .uki_signed and .root_locked and (.ssh_server | not) and (.package_manager | not)
     and (.warnings | index("data volumes are unencrypted by explicit no-tpm2-opt-in") != null)' "$tmp/opt-in.json" >/dev/null
 grep -q '^<4>Security warning: data volumes are unencrypted' "$tmp/profile-opt-in/log"
 security_profile sealed tpm2 tpm profile=tpm2 tpm2_present=true \
@@ -455,7 +502,7 @@ jq -e '.encryption == "luks2-tpm2" and .tpm2_present and .warnings == [] and .un
 SB_PROFILE=no-secure-boot-opt-in SB_STATE=absent security_profile no-secure-boot tpm2 tpm profile=tpm2 tpm2_present=true \
     secure_boot_profile=no-secure-boot-opt-in secure_boot_at_initrd=false \
     volume_root=luks2-tpm2 volume_arca-state=luks2-tpm2 volume_arca-engine=luks2-tpm2 >"$tmp/no-secure-boot.json"
-jq -e '.secure_boot_profile == "no-secure-boot-opt-in" and (.secure_boot | not) and (.uki_signed | not)
+jq -e '.secure_boot_profile == "no-secure-boot-opt-in" and (.secure_boot | not) and (.secure_boot_enforced | not) and (.uki_signed | not)
     and .encryption == "luks2-tpm2" and .warnings == ["Secure Boot is disabled by explicit no-secure-boot-opt-in"]' \
     "$tmp/no-secure-boot.json" >/dev/null
 grep -q '^<4>Security warning: Secure Boot is disabled by explicit' "$tmp/profile-no-secure-boot/log"
@@ -509,31 +556,47 @@ import struct
 import sys
 
 out = Path(sys.argv[1])
-def newc(files):
+def newc(files, extra=()):
     data = b""
-    for name, body in list(files.items()) + [("TRAILER!!!", b"")]:
+    regular = [(name, body, 0o100644) for name, body in files.items()]
+    for name, body, mode in [*regular, *extra, ("TRAILER!!!", b"", 0)]:
         raw = name.encode() + b"\0"
-        head = b"070701" + b"".join(b"%08X" % v for v in (0, 0o100644, 0, 0, 1, 0, len(body), 0, 0, 0, 0, len(raw), 0))
+        head = b"070701" + b"".join(b"%08X" % v for v in (0, mode, 0, 0, 1, 0, len(body), 0, 0, 0, 0, len(raw), 0))
         data += head + raw + b"\0" * (-(110 + len(raw)) % 4) + body + b"\0" * (-len(body) % 4)
     return data
 def intel(fix=True):
     body = struct.pack("<9I", 1, 0x100, 0x20250101, 0x50657, 0, 1, 0xBF, 16, 64) + bytes(12) + bytes(range(16))
     total = sum(struct.unpack("<16I", body[:64])) & 0xFFFFFFFF
     return body[:16] + struct.pack("<I", (-total & 0xFFFFFFFF) if fix else 1) + body[20:]
-amd = struct.pack("<III", 0x00414D44, 0, 16) + bytes(16) + struct.pack("<II", 1, 32) + bytes(32)
-good = {"kernel/x86/microcode/GenuineIntel.bin": intel(), "kernel/x86/microcode/AuthenticAMD.bin": amd}
+def amd_container(equiv=16, size=64, processor_rev=0x6012):
+    patch = bytearray(size)
+    struct.pack_into("<H", patch, 24, processor_rev)
+    return struct.pack("<III", 0x00414D44, 0, equiv) + bytes(equiv) + struct.pack("<II", 1, size) + patch
+
+intel_path = "kernel/x86/microcode/GenuineIntel.bin"
+amd_path = "kernel/x86/microcode/AuthenticAMD.bin"
+amd = amd_container()
+good = {intel_path: intel(), amd_path: amd}
 (out / "ucode-good").write_bytes(newc(good) + b"\x28\xb5\x2f\xfd")
-(out / "ucode-no-amd").write_bytes(newc({k: v for k, v in good.items() if "AMD" not in k}))
-(out / "ucode-no-intel").write_bytes(newc({k: v for k, v in good.items() if "Intel" not in k}))
-(out / "ucode-checksum").write_bytes(newc({**good, "kernel/x86/microcode/GenuineIntel.bin": intel(False)}))
-(out / "ucode-amd").write_bytes(newc({**good, "kernel/x86/microcode/AuthenticAMD.bin": b"\0" * 32}))
+(out / "ucode-no-amd").write_bytes(newc({intel_path: intel()}))
+(out / "ucode-no-intel").write_bytes(newc({amd_path: amd}))
+(out / "ucode-checksum").write_bytes(newc({**good, intel_path: intel(False)}))
+(out / "ucode-amd").write_bytes(newc({**good, amd_path: b"\0" * 32}))
+(out / "ucode-amd-short").write_bytes(newc({**good, amd_path: amd_container(size=32)}))
+(out / "ucode-amd-equiv").write_bytes(newc({**good, amd_path: amd_container(equiv=17)}))
+(out / "ucode-amd-pre-zen").write_bytes(newc({**good, amd_path: amd_container(equiv=0)}))
+(out / "ucode-amd-zen").write_bytes(newc({**good, amd_path: amd_container(equiv=0, processor_rev=0x8001)}))
+(out / "ucode-dot").write_bytes(newc({intel_path: intel(), "./" + amd_path: amd}))
+(out / "ucode-symlink").write_bytes(newc({intel_path: intel()}, [(amd_path, amd, 0o120777)]))
+(out / "ucode-duplicate").write_bytes(newc({**good, amd_path: bytes(32)}, [(amd_path, amd, 0o100644)]))
+(out / "ucode-shadow").write_bytes(newc({amd_path + ".old": bytes(32), **good}))
 (out / "ucode-compressed").write_bytes(gzip.compress(newc(good)))
-(out / "ucode-amd-truncated").write_bytes(newc({**good, "kernel/x86/microcode/AuthenticAMD.bin": amd + struct.pack("<III", 0x00414D44, 0, 4096)}))
+(out / "ucode-amd-truncated").write_bytes(newc({**good, amd_path: amd + struct.pack("<III", 0x00414D44, 0, 4096)}))
 short = bytearray(intel())
 struct.pack_into("<I", short, 32, 80)
 struct.pack_into("<I", short, 16, 0)
 struct.pack_into("<I", short, 16, -sum(struct.unpack_from("<16I", short)) & 0xFFFFFFFF)
-(out / "ucode-intel-extended").write_bytes(newc({**good, "kernel/x86/microcode/GenuineIntel.bin": bytes(short) + bytes(16)}))
+(out / "ucode-intel-extended").write_bytes(newc({**good, intel_path: bytes(short) + bytes(16)}))
 def pe(sections):
     table, blobs, offset = b"", b"", 0x200
     for name, blob in sections.items():
@@ -546,15 +609,54 @@ def pe(sections):
 (out / "uki-none.efi").write_bytes(pe({b".linux": b"\0" * 8, b".initrd": b"\x28\xb5\x2f\xfd"}))
 PY
 python3 "$here/microcode.py" "$tmp/ucode-good" | grep -Fxq 'initrd: 1 Intel updates, 1 AMD patches'
+python3 "$here/microcode.py" "$tmp/ucode-amd-zen" | grep -Fxq 'initrd: 1 Intel updates, 1 AMD patches'
 python3 "$here/microcode.py" "$tmp/uki-good.efi" | grep -Fxq '.ucode: 1 Intel updates, 1 AMD patches'
 expect_failure 'lacks an uncompressed early kernel/x86/microcode/AuthenticAMD.bin' python3 "$here/microcode.py" "$tmp/ucode-no-amd"
 expect_failure 'lacks an uncompressed early kernel/x86/microcode/GenuineIntel.bin' python3 "$here/microcode.py" "$tmp/ucode-no-intel"
 expect_failure 'Intel microcode checksum mismatch' python3 "$here/microcode.py" "$tmp/ucode-checksum"
 expect_failure 'invalid AMD microcode container' python3 "$here/microcode.py" "$tmp/ucode-amd"
+expect_failure 'invalid AMD microcode patch' python3 "$here/microcode.py" "$tmp/ucode-amd-short"
+expect_failure 'invalid AMD microcode container' python3 "$here/microcode.py" "$tmp/ucode-amd-equiv"
+expect_failure 'missing AMD equivalence table for pre-Zen patch' python3 "$here/microcode.py" "$tmp/ucode-amd-pre-zen"
+expect_failure 'lacks an uncompressed early kernel/x86/microcode/AuthenticAMD.bin' python3 "$here/microcode.py" "$tmp/ucode-dot"
+expect_failure 'non-regular early cpio member' python3 "$here/microcode.py" "$tmp/ucode-symlink"
+expect_failure 'duplicate early cpio member' python3 "$here/microcode.py" "$tmp/ucode-duplicate"
+expect_failure 'ambiguous early cpio member' python3 "$here/microcode.py" "$tmp/ucode-shadow"
 expect_failure 'initrd lacks an uncompressed early' python3 "$here/microcode.py" "$tmp/ucode-compressed"
 expect_failure 'invalid AMD microcode container' python3 "$here/microcode.py" "$tmp/ucode-amd-truncated"
 expect_failure 'truncated Intel extended signature table' python3 "$here/microcode.py" "$tmp/ucode-intel-extended"
 expect_failure '.initrd lacks an uncompressed early' python3 "$here/microcode.py" "$tmp/uki-none.efi"
+
+# Exercise release pins offline in a disposable checkout before the other artifact checks.
+stage=$tmp/stage
+mkdir -p "$stage/scripts/"{arca,arca-os2} "$stage/bundle"
+cp "$here/"{stage-arca.sh,common.sh} "$stage/scripts/arca-os2/"
+cp "$repo/scripts/arca/"{arca.commit,arca.version} "$stage/scripts/arca/"
+release=$(cat "$stage/scripts/arca/arca.version")
+cp /bin/true "$stage/bundle/arca"
+sha256sum "$stage/bundle/arca" | awk -v name="arca-${release#v}-linux-x86_64" '{print $1 "  " name}' \
+    >"$stage/scripts/arca/arca.SHA256SUMS"
+for input in arca-fc-helper arca-fc-agent vmlinux workload.ext4 empty.ext4; do
+    printf '%s\n' "$input" >"$stage/bundle/$input"
+done
+cp "$stage/scripts/arca/arca.commit" "$stage/bundle/ARCA_COMMIT"
+stage_sums() {
+    (cd "$stage/bundle" && sha256sum arca arca-fc-helper arca-fc-agent vmlinux workload.ext4 empty.ext4 ARCA_COMMIT) \
+        >"$stage/bundle/SHA256SUMS"
+}
+stage_arca() {
+    "$stage/scripts/arca-os2/stage-arca.sh" "$stage/bundle" "$stage/tree" "$stage"
+}
+stage_sums
+expect_failure 'arca-fc-helper is not an x86-64 ELF' stage_arca
+printf '%040d\n' 1 >"$stage/bundle/ARCA_COMMIT"
+stage_sums
+expect_failure 'ARCA_COMMIT differs from the pinned Arca revision' stage_arca
+cp "$stage/scripts/arca/arca.commit" "$stage/bundle/ARCA_COMMIT"
+printf 'changed\n' >>"$stage/bundle/arca"
+stage_sums
+expect_failure 'arca SHA-256 differs from the pinned x86-64 release' stage_arca
+[[ ! -e $stage/tree ]]
 
 # The build audit reads loader.conf from the emitted ESP: a GPT disk holding a FAT32 ESP with a long file name.
 if command -v mkfs.fat >/dev/null && command -v fsck.fat >/dev/null; then
@@ -694,16 +796,16 @@ expect_failure 'the grammar check failed' env PATH="$tmp/grep-error:$tmp/stub:$P
 rm "$tmp/ingress-ports.nft"
 perimeter reload | grep -Fq 'perimeter is closed'
 grep -Fxq 'flush set inet arca_perimeter fabric_udp' "$tmp/nft-calls"
+sed "s|/usr/lib/arca-os2/nftables/|$lib/nftables/|" "$lib/perimeter" >"$tmp/perimeter-validate"
 if [[ $(id -u) == 0 ]] && command -v nft >/dev/null; then
     nft -c -f "$lib/nftables/perimeter.nft"
     cat "$lib/nftables/perimeter.nft" "$lib/nftables/ingress-ports.nft.example" | nft -c -f -
-    "$lib/perimeter" validate "$lib/nftables/ingress-ports.nft.example"
+    sh "$tmp/perimeter-validate" validate "$lib/nftables/ingress-ports.nft.example"
     "$here/test/perimeter-netns.sh"
 else
     printf '%s\n' 'Perimeter nft -c and namespace tests need root; run this suite again as root'
 fi
 # Validation checks the declaration against the base table with nft -c and never loads it.
-sed "s|/usr/lib/arca-os2/nftables/|$lib/nftables/|" "$lib/perimeter" >"$tmp/perimeter-validate"
 validate() { PATH="$tmp/stub:$PATH" NFT_CALLS=$tmp/nft-calls sh "$tmp/perimeter-validate" validate "$@"; }
 : >"$tmp/nft-calls"
 validate "$lib/nftables/ingress-ports.nft.example"

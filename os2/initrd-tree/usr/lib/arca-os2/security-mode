@@ -13,13 +13,76 @@ case "$profile" in
     tpm2 | no-tpm2-opt-in) ;;
     *) die "unknown encryption profile $profile" ;;
 esac
-# A TPM 2.0 device always selects sealed encryption, so an opt-in image never downgrades it.
-if [ -c /dev/tpmrm0 ] || udevadm wait --timeout=30 /dev/tpmrm0; then
-    [ -d /sys/class/tpm/tpm0/pcr-sha256 ] ||
-        die 'TPM 2.0 SHA-256 PCR bank is not allocated; enable SHA-256 bank in UEFI setup before installing'
-    printf '%s true\n' "$profile"
-elif [ "$profile" = tpm2 ]; then
-    die 'TPM 2.0 resource manager missing; enable or install TPM 2.0 before provisioning'
-else
-    printf '%s false\n' "$profile"
+udevadm settle --timeout=10 || die 'could not settle TPM device discovery'
+for dir in /dev /sys/class /sys/class/tpm; do
+    if [ "$dir" = /sys/class/tpm ] && [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+        continue
+    fi
+    [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ] || die 'cannot enumerate TPM hardware'
+done
+
+chip=''
+tpm1=false
+seen=' '
+# A raw device or sysfs entry counts even when the TPM has no resource manager.
+for path in /sys/class/tpm/tpm* /dev/tpm*; do
+    [ -e "$path" ] || [ -L "$path" ] || continue
+    case "$path" in
+        /dev/tpmrm*) index=${path##*/tpmrm} ;;
+        *) index=${path##*/tpm} ;;
+    esac
+    case $index in
+        '' | *[!0-9]*) die 'ambiguous TPM hardware' ;;
+    esac
+    case $seen in
+        *" $index "*) continue ;;
+    esac
+    seen="$seen$index "
+    version_file=/sys/class/tpm/tpm$index/tpm_version_major
+    [ -f "$version_file" ] && [ -r "$version_file" ] && version=$(cat "$version_file") ||
+        die "cannot read TPM version for tpm$index"
+    case $version in
+        2)
+            # systemd TPM auto-discovery requires an unambiguous device.
+            [ -z "$chip" ] || die 'ambiguous TPM hardware'
+            chip=$index
+            ;;
+        1)
+            device=/dev/tpmrm$index
+            if [ -e "$device" ] || [ -L "$device" ]; then
+                die "TPM 1.2 chip has a TPM 2.0 resource manager: tpm$index"
+            fi
+            tpm1=true
+            ;;
+        *) die "unknown TPM version for tpm$index" ;;
+    esac
+done
+
+acpi_tables=${ARCA_OS2_ACPI_TABLES_DIR:-/sys/firmware/acpi/tables}
+if [ -e "$acpi_tables" ] || [ -L "$acpi_tables" ]; then
+    [ -d "$acpi_tables" ] && [ -r "$acpi_tables" ] && [ -x "$acpi_tables" ] ||
+        die 'cannot enumerate ACPI tables'
 fi
+
+if [ -n "$chip" ]; then
+    device=/dev/tpmrm$chip
+    [ -c "$device" ] || die 'TPM 2.0 resource manager missing; enable or install TPM 2.0 before provisioning'
+    bank=/sys/class/tpm/tpm$chip/pcr-sha256
+    [ -d "$bank" ] && [ -r "$bank" ] && [ -x "$bank" ] ||
+        die 'TPM 2.0 SHA-256 PCR bank is not allocated or readable; check SHA-256 bank in UEFI setup'
+    [ -r "$device" ] && [ -w "$device" ] && ( : < "$device" ) || die 'cannot open TPM 2.0 resource manager'
+    printf 'tpm2 true\n'
+    exit 0
+fi
+
+if [ -e "$acpi_tables/TPM2" ] || [ -L "$acpi_tables/TPM2" ]; then
+    die 'firmware advertises ACPI TPM2 table but no TPM 2.0 kernel device bound; refusing plaintext fallback'
+fi
+if [ "$profile" = tpm2 ]; then
+    ! "$tpm1" || die 'only TPM 1.2 found; TPM 2.0 required'
+    die 'TPM 2.0 resource manager missing; enable or install TPM 2.0 before provisioning'
+fi
+if "$tpm1"; then
+    printf '%s\n' 'arca-os2-provision: TPM 1.2 chip(s) ignored under no-tpm2-opt-in; no TPM 2.0 present' >&2
+fi
+printf 'no-tpm2-opt-in false\n'
