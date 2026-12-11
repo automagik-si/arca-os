@@ -57,10 +57,13 @@ if grep -Eq '(^|/)(bin|sbin)/(apt[^/]*|dpkg[^/]*|python3[^/]*|sshd|incus[^/]*)$'
     die 'forbidden package tool or executable in the initrd'
 fi
 opt_in=usr/lib/arca-os2/repart-no-tpm2.d/30-root.conf.d/10-no-tpm2.conf
+diagnostics=usr/lib/systemd/system/arca-os2-emergency-diag.service
+emergency_link=usr/lib/systemd/system/emergency.target.wants/${diagnostics##*/}
 files=(usr/lib/arca-os2/provision usr/lib/arca-os2/security-mode usr/lib/arca-os2/encryption-profile
        usr/lib/arca-os2/secure-boot-mode usr/lib/arca-os2/secure-boot-profile
        usr/lib/arca-os2/mkfs/mkfs.xfs usr/lib/arca-os2/repart.d/30-root.conf
-       usr/lib/modules-load.d/arca-os2.conf usr/lib/systemd/system/sysusr-usr.mount.d/arca-os2.conf)
+       usr/lib/modules-load.d/arca-os2.conf usr/lib/systemd/system/sysusr-usr.mount.d/arca-os2.conf
+       usr/lib/arca-os2/boot-message usr/lib/arca-os2/emergency-diag "$diagnostics" "$emergency_link")
 case "$(cat "$media/initrd-tree/usr/lib/arca-os2/encryption-profile")" in
     tpm2) ! grep -qF repart-no-tpm2.d "$build/initrd-contents.txt" || die 'tpm2 image carries unencrypted layouts' ;;
     no-tpm2-opt-in) files+=("$opt_in") ;;
@@ -69,10 +72,40 @@ esac
 for file in "${files[@]}"; do
     grep -qxF -e "$file" -e "./$file" "$build/initrd-contents.txt" || die "$file is absent from the UKI initrd"
 done
+link_info=$(zstd -dc "$initrd" | cpio --quiet -itv "$emergency_link" "./$emergency_link")
+[[ $link_info == l*" $emergency_link -> ../${diagnostics##*/}" ||
+   $link_info == l*" ./$emergency_link -> ../${diagnostics##*/}" ]] ||
+    die 'UKI initrd lacks the emergency diagnostics symlink'
+link_info=$(dump.erofs --path="/${emergency_link#usr/}" "$usr")
+[[ $link_info == *'symlink file'* ]] || die 'EROFS /usr lacks the emergency diagnostics symlink'
+[[ $(dump.erofs --cat --path="/${emergency_link#usr/}" "$usr") == "../${diagnostics##*/}" ]] ||
+    die 'EROFS /usr emergency diagnostics symlink has the wrong target'
+for file in usr/lib/arca-os2/{boot-message,emergency-diag,security-profile,apply-update,apply-seed,boot-ok} "$diagnostics"; do
+    expected=$(cat "$media/mkosi.extra/$file")
+    [[ -n $expected && $(dump.erofs --cat --path="/${file#usr/}" "$usr") == "$expected" ]] ||
+        die "EROFS /usr lacks the expected $file"
+done
 # The signed initrd, the emitted EROFS /usr and the emitted ESP must all carry the requested profiles.
 initrd_file() {
     zstd -dc "$initrd" | cpio --quiet -i --to-stdout "usr/lib/arca-os2/$1" "./usr/lib/arca-os2/$1"
 }
+# Fresh roots have no /etc/alternatives/awk. Check the emitted scripts as well as their source copies.
+check_no_awk() {
+    [[ -n $2 ]] || die "missing boot script $1"
+    local pattern='(^|[^[:alnum:]_-])awk([^[:alnum:]_-]|$)'
+    if grep -Eq "$pattern" <<<"$2"; then
+        die "$1 requires an awk alternative on a fresh root"
+    fi
+}
+for name in security-profile emergency-diag apply-update apply-seed boot-ok; do
+    script=$(dump.erofs --cat --path="/lib/arca-os2/$name" "$usr") || die "cannot read $name from the EROFS /usr"
+    check_no_awk "$name (EROFS)" "$script"
+done
+for name in provision emergency-diag; do
+    script=$(initrd_file "$name") || die "cannot read $name from the UKI initrd"
+    [[ $script == "$(cat "$media/initrd-tree/usr/lib/arca-os2/$name")" ]] || die "UKI initrd carries a different $name"
+    check_no_awk "$name (initrd)" "$script"
+done
 grep -qxF erofs "$build/initrd-modules.txt" || die 'UKI initrd lacks the erofs module for /usr'
 [[ $(zstd -dc "$initrd" | cpio --quiet -i --to-stdout usr/lib/modules-load.d/arca-os2.conf \
     ./usr/lib/modules-load.d/arca-os2.conf) == erofs ]] || die 'UKI initrd does not load erofs early'

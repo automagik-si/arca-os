@@ -5,6 +5,10 @@ set -eu
 umask 077
 export LC_ALL=C
 
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=boot-message
+. "${0%/*}/boot-message"
+
 # The overrides exist for the test suite; the service sets none of them.
 root=${ARCA_SEED_ROOT:-}
 seed=${ARCA_SEED_ESP:-/boot}/arca-seed
@@ -15,7 +19,7 @@ applied=$state/.seed-applied
 host_name='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
 
 fail() {
-    printf 'arca-os2-seed: rejected the commissioning seed: %s; nothing was installed.\n' "$*" >&2
+    boot_message "arca-os2-seed: rejected the commissioning seed: $*; nothing was installed."
     exit 1
 }
 
@@ -35,7 +39,7 @@ if [ ! -e "$seed" ] && [ ! -L "$seed" ]; then
     mark_applied
     exit 0
 fi
-[ ! -L "$seed" ] && [ -d "$seed" ] || fail 'arca-seed is not a directory'
+[ ! -L "$seed" ] && [ -d "$seed" ] || fail 'commissioning seed directory invalid'
 
 # Ownership applies to the live system; a test root keeps the invoking user.
 live() { [ -z "$root" ]; }
@@ -51,8 +55,9 @@ unit_name() {
 
 # A regular file, not a symlink, of at most $2 bytes.
 check_file() {
-    [ ! -L "$1" ] && [ -f "$1" ] || fail "${1#"$seed"/} is not a regular file"
-    [ "$(wc -c <"$1")" -le "$2" ] || fail "${1#"$seed"/} exceeds $2 bytes"
+    [ ! -L "$1" ] && [ -f "$1" ] || fail 'commissioning seed entry is not a regular file'
+    size=$(wc -c <"$1") || fail 'commissioning seed entry could not be read'
+    [ "$size" -le "$2" ] || fail 'commissioning seed entry exceeds size limit'
 }
 
 # Validate every entry before writing anything.
@@ -72,7 +77,7 @@ for entry in "$seed"/* "$seed"/.*; do
                     . | ..) continue ;;
                 esac
                 [ -e "$file" ] || [ -L "$file" ] || continue
-                unit_name "$base" || fail "network/$base is not an allowed unit name"
+                unit_name "$base" || fail 'invalid network unit filename'
                 check_file "$file" 16384
                 case "$base" in
                     *.netdev) netdev=true ;;
@@ -94,7 +99,7 @@ for entry in "$seed"/* "$seed"/.*; do
             [ "$(grep -c '' "$entry")" = 1 ] && grep -Eqx "$host_name" "$entry" ||
                 fail 'hostname is not a single RFC 1123 host label'
             ;;
-        *) fail "unexpected entry $name" ;;
+        *) fail 'unexpected entry in commissioning seed' ;;
     esac
 done
 # networkd reads a netdev, which may hold a WireGuard key, through its group.
@@ -106,7 +111,7 @@ network_dir=$root/etc/systemd/network
 
 # A rename cannot replace a directory, so refuse one at any destination before staging anything.
 vacant() {
-    [ -L "$1" ] || [ ! -d "$1" ] || fail "${1#"$root"} is a directory"
+    [ -L "$1" ] || [ ! -d "$1" ] || fail 'commissioning seed destination is a directory'
 }
 for file in "$seed/network"/*; do
     [ -e "$file" ] || continue
@@ -128,11 +133,11 @@ trap cleanup EXIT
 
 # Copy a file to a short temporary name next to its target, with its final mode and owner.
 stage() {
-    install -d -m 0755 "${2%/*}"
-    staged=$(mktemp "${2%/*}/.arca-seed.XXXXXX") || fail "cannot stage ${2#"$root"}"
+    install -d -m 0755 "${2%/*}" || fail 'commissioning seed staging failed'
+    staged=$(mktemp "${2%/*}/.arca-seed.XXXXXX") || fail 'commissioning seed staging failed'
     pending="$pending ${staged#"$root"}"
     if ! { cat -- "$1" >"$staged" && chmod "$3" "$staged" && { ! live || chown "$4" "$staged"; }; }; then
-        fail "cannot stage ${2#"$root"}"
+        fail 'commissioning seed staging failed'
     fi
 }
 
@@ -141,7 +146,7 @@ set --
 for file in "$seed/network"/*; do
     [ -e "$file" ] || continue
     base=${file##*/}
-    unit_name "$base" || fail "network/$base is not an allowed unit name"
+    unit_name "$base" || fail 'invalid network unit filename'
     case "$base" in
         *.network) stage "$file" "$network_dir/$base" 0644 root:root ;;
         *) stage "$file" "$network_dir/$base" 0640 root:systemd-network ;;

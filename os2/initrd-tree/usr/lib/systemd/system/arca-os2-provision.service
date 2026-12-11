@@ -2,8 +2,10 @@
 Description=Provision and unlock the Arca OS system disk
 DefaultDependencies=no
 Requires=systemd-udev-trigger.service
-After=systemd-udev-trigger.service systemd-pcrphase-initrd.service
-Before=initrd-root-device.target sysroot.mount
+Wants=systemd-modules-load.service
+After=systemd-udev-trigger.service systemd-modules-load.service systemd-pcrphase-initrd.service
+Before=systemd-veritysetup@usr.service sysusr-usr.mount initrd-root-device.target sysroot.mount
+OnFailure=emergency.target
 
 [Service]
 Type=oneshot

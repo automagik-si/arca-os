@@ -17,7 +17,7 @@ expect_failure() {
     grep -Fq -- "$pattern" "$tmp/failure" || { cat "$tmp/failure" >&2; exit 1; }
 }
 
-find "$here" "$repo/os2" -type f \( -name '*.sh' -o -perm /111 \) -print0 |
+find "$here" "$repo/os2" -type f \( -name '*.sh' -o -name boot-message -o -perm /111 \) -print0 |
     xargs -0 shellcheck -S warning -x -P "$repo" "$repo/kernel/build-os2-kernel.sh"
 grep -qxF 'MinimumVersion=27.1' "$repo/os2/mkosi.conf"
 if command -v mkosi >/dev/null; then
@@ -69,7 +69,8 @@ slots = [
 ]
 layout = [config(p, "Partition") for p in sorted((os2 / "repart.d").glob("*.conf"))]
 assert [(p["Label"], p["Type"], p["SizeMinBytes"]) for p in layout] == slots
-assert all(p["SizeMinBytes"] == p["SizeMaxBytes"] and p["Weight"] == "0" for p in layout[:-1])
+assert all(p["SizeMinBytes"] == p["SizeMaxBytes"] for p in layout[:-1])
+assert all(p["Weight"] == ("1000" if p["Type"] == "usr-verity-sig" else "0") for p in layout[:-1])
 assert "SizeMinBytes" not in config(os2 / "mkosi.repart/12-usr-verity-sig.conf", "Partition")
 assert all(p["NoAuto"] == "yes" and "Format" not in p for p in layout[4:7])
 assert all(p["Encrypt"] == "tpm2" for p in layout[-3:])
@@ -102,7 +103,7 @@ assert "/root" not in config(os2 / "repart.d/30-root.conf", "Partition")["MakeDi
 tmpfiles = (os2 / "mkosi.extra/usr/lib/tmpfiles.d/arca.conf").read_text().splitlines()
 assert {"d /root 0700 root root -", "z /root 0700 root root -"} <= set(tmpfiles)
 assert provision.index("/usr/lib/arca-os2/security-mode") < provision.index("systemd-repart --dry-run=no")
-assert 'SYSTEMD_REPART_MKFS_OPTIONS_XFS="-m reflink=1,crc=1"' in provision
+assert 'SYSTEMD_REPART_MKFS_OPTIONS_XFS="-K -m reflink=1,crc=1"' in provision
 assert "efivars/SecureBoot" not in provision
 assert provision.index("/usr/lib/arca-os2/secure-boot-mode") < provision.index("systemd-repart --dry-run=no")
 assert "secure_boot_profile=%s\\nsecure_boot_at_initrd=%s" in provision
@@ -198,9 +199,15 @@ mkosi = config(os2 / "mkosi.conf", "Content")
 assert "panic=10" in mkosi["KernelCommandLine"].split()
 # /usr is EROFS; without this the fstab generator mounts it with rootfstype=ext4.
 assert "mount.usrfstype=erofs" in mkosi["KernelCommandLine"].split()
+assert "rootflags=noexec,nodev,nosuid,x-systemd.device-timeout=6min" in mkosi["KernelCommandLine"].split()
+assert "mount.usrflags=ro,x-systemd.device-timeout=6min" in mkosi["KernelCommandLine"].split()
 assert (os2 / "initrd-tree/usr/lib/modules-load.d/arca-os2.conf").read_text().split() == ["erofs"]
 usr_mount = config(os2 / "initrd-tree/usr/lib/systemd/system/sysusr-usr.mount.d/arca-os2.conf", "Unit")
 assert usr_mount["After"] == usr_mount["Wants"] == "systemd-modules-load.service"
+unit = config(os2 / "initrd-tree/usr/lib/systemd/system/arca-os2-provision.service", "Unit")
+assert "systemd-modules-load.service" in unit["After"].split()
+assert {"sysusr-usr.mount", "systemd-veritysetup@usr.service"} <= set(unit["Before"].split())
+assert unit["OnFailure"] == "emergency.target"
 assert mkosi["MicrocodeHost"] == "no"
 assert {"lvm2", "thin-provisioning-tools", "wireguard-tools", "drbd-utils", "nftables"} <= NEEDED
 assert "dmsetup" in config(os2 / "initrd/mkosi.conf", "Content")["Packages"].split()
@@ -213,7 +220,7 @@ ixgbe i40e ice be2net mlx5_core mlx5_ib bnxt_en igb igc e1000e r8169 tg3 sfc vir
 nvme nvme_core mpt3sas megaraid_sas smartpqi hpsa ahci sd_mod scsi_transport_sas vmd
 virtio_blk virtio_scsi dm_crypt dm_verity dm_thin_pool xfs ext4 erofs overlay
 kvm kvm_intel kvm_amd vhost_vsock vhost_net tun bridge nf_tables wireguard
-ipmi_si ipmi_devintf ipmi_ssif ipmi_msghandler tpm_tis tpm_crb efivarfs acpi_ipmi ast skx_edac
+ipmi_si ipmi_devintf ipmi_ssif ipmi_msghandler tpm_tis tpm_crb efivarfs acpi_ipmi ast virtio_gpu skx_edac
 """.split())
 assert required <= drivers, required - drivers
 assert "drbd-utils" in mkosi["VolatilePackages"].split()
@@ -288,14 +295,14 @@ BUILDROOT=$tmp/loader "$repo/os2/mkosi.finalize.d/10-loader"
 unit_root=$tmp/unit-root
 mkdir -p "$unit_root/usr/lib/systemd" "$unit_root/etc" "$unit_root/usr/local/bin" "$unit_root/usr/lib/arca-os2"
 cp -a /usr/lib/systemd/system "$unit_root/usr/lib/systemd/"
-cp -a "$repo/os2/"{mkosi.extra,initrd-tree,rehearsal-tree}/usr/lib/systemd/system/. "$unit_root/usr/lib/systemd/system/"
-for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,provision,enrollment-console,rehearsal,perimeter,security-profile,apply-seed} \
+cp -a "$repo/os2/"{mkosi.extra,rehearsal-tree}/usr/lib/systemd/system/. "$unit_root/usr/lib/systemd/system/"
+for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,emergency-diag,enrollment-console,rehearsal,perimeter,security-profile,apply-seed} \
     usr/local/bin/arca usr/bin/test; do
     install -D -m0755 /usr/bin/true "$unit_root/$executable"
 done
 printf 'ID=debian\n' >"$unit_root/etc/os-release"
 systemd-analyze --root="$unit_root" verify --man=no --generators=no --recursive-errors=no \
-    arca.service arca-boot-ok.service arca-boot-fail-reboot.service arca-console.service arca-os2-provision.service \
+    arca.service arca-boot-ok.service arca-boot-fail-reboot.service arca-console.service arca-os2-emergency-diag.service \
     arca-os2-rehearsal.service arca-perimeter.service arca-security-profile.service arca-os2-seed.service \
     boot.mount var-lib-arca.mount 'var-lib-arca\x2dengine.mount'
 # The seed runs between the ESP mount and the perimeter and network without an ordering cycle.
@@ -304,6 +311,71 @@ ln -sf ../arca-os2-seed.service ../arca-perimeter.service "$unit_root/usr/lib/sy
 python3 "$here/test/unit-order.py" "$unit_root" multi-user.target --expect arca-os2-seed.service boot.mount \
     systemd-sysusers.service arca-perimeter.service network-pre.target systemd-networkd.service \
     systemd-tmpfiles-setup.service arca.service
+python3 "$here/test/unit-order.py" "$unit_root" emergency.target --expect arca-os2-emergency-diag.service
+
+# Check the initrd transaction with the mount and verity units produced by systemd's generators.
+initrd_root=$tmp/initrd-root
+generated=$tmp/generated
+mkdir -p "$initrd_root/usr/lib/systemd" "$generated"
+cp -a /usr/lib/systemd/system "$initrd_root/usr/lib/systemd/"
+units=$initrd_root/usr/lib/systemd/system
+cp -a "$repo/os2/initrd-tree/usr/lib/systemd/system/." "$units/"
+cmdline=$(python3 - "$repo/os2/mkosi.conf" <<'PY'
+from configparser import ConfigParser
+import sys
+
+config = ConfigParser(interpolation=None)
+config.read(sys.argv[1])
+print(" ".join(config["Content"]["KernelCommandLine"].split()))
+PY
+)
+for name in fstab veritysetup; do
+    SYSTEMD_IN_INITRD=1 SYSTEMD_PROC_CMDLINE="$cmdline usrhash=111111112222333344445555555555550123456789abcdef0123456789abcdef" \
+        "/usr/lib/systemd/system-generators/systemd-$name-generator" "$generated" "$generated" "$generated" \
+        >"$tmp/$name-generator.log" 2>&1 || { cat "$tmp/$name-generator.log" >&2; exit 1; }
+done
+cp -a "$generated/." "$units/"
+for volume in root usr; do
+    grep -Fxq 'JobRunningTimeoutSec=6min' "$units/dev-mapper-$volume.device.d/50-device-timeout.conf"
+done
+python3 "$here/test/unit-order.py" "$initrd_root" initrd.target veritysetup.target \
+    --expect arca-os2-provision.service systemd-modules-load.service systemd-veritysetup@usr.service sysusr-usr.mount sysroot.mount
+python3 "$here/test/unit-order.py" "$initrd_root" emergency.target --expect arca-os2-emergency-diag.service
+
+for file in lib/arca-os2/boot-message lib/arca-os2/emergency-diag lib/systemd/system/arca-os2-emergency-diag.service; do
+    cmp "$repo/os2/initrd-tree/usr/$file" "$repo/os2/mkosi.extra/usr/$file"
+done
+diag=$tmp/emergency-diag
+no_awk=$tmp/no-awk
+mkdir -p "$no_awk" "$diag/bin" "$diag/efivars"
+for command in cat chmod cut grep jq ls mkdir mv od sed sort tail tee tr; do
+    ln -s "$(command -v "$command")" "$no_awk/$command"
+done
+for command in systemctl lsblk; do
+    printf '%s\n' '#!/bin/sh' 'exit 0' >"$diag/bin/$command"
+done
+printf '%s\n' '#!/bin/sh' \
+    "echo 'arca-os2-provision: unexpected ESP partition'" \
+    "echo 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal'" \
+    "echo 'PrivateKey=synthetic-fixture'" >"$diag/bin/journalctl"
+chmod +x "$diag/bin/"*
+touch "$diag/tty0" "$diag/ttyS0"
+printf '%s\n' 'synthetic-efi-content' >"$diag/efivars/LoaderFixture"
+for tree in initrd-tree mkosi.extra; do
+    sed -e "s|/dev/|$diag/|g; s|/sys/firmware/efi/efivars/|$diag/efivars/|g" -e 's/\[ -c /[ -f /g' \
+        "$repo/os2/$tree/usr/lib/arca-os2/emergency-diag" >"$diag/run"
+    PATH="$diag/bin:$no_awk" /bin/sh "$diag/run" >"$diag/journal"
+    for output in "$diag/tty0" "$diag/ttyS0" "$diag/journal"; do
+        grep -Fxq 'Arca OS 2 emergency diagnostics' "$output"
+        grep -Fxq 'arca-os2-provision: unexpected ESP partition' "$output"
+        grep -Fxq 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal' "$output"
+        grep -Fq 'LoaderFixture' "$output"
+        if grep -Eq 'synthetic-(fixture|efi-content)|awk: not found' "$output"; then
+            printf '%s\n' 'emergency diagnostics replayed sensitive input or used awk' >&2
+            exit 1
+        fi
+    done
+done
 
 # boot-ok's socket probe ignores the arca account's .curlrc and fails on a truncated reply.
 ok=$tmp/boot-ok
@@ -318,6 +390,7 @@ printf '%s\n' '#!/bin/sh' 'shift 3' '[ "$1" != sudo ] || { printf "[]"; exit; }'
 chmod +x "$ok/bin/"*
 sed -e 's|/proc/cpuinfo|"$CPUINFO_FIXTURE"|' -e 's|/run/arca/arca.sock|"$SOCKET_FIXTURE"|' \
     "$repo/os2/mkosi.extra/usr/lib/arca-os2/boot-ok" >"$ok/boot-ok"
+cp "$repo/os2/mkosi.extra/usr/lib/arca-os2/boot-message" "$ok/"
 cat >"$ok/server.py" <<'SERVER'
 import os, socket, sys
 # A relative name keeps the socket under sun_path's 108 bytes for any TMPDIR.
@@ -491,6 +564,7 @@ security_mode() {
     sed -e "s|/usr/lib/arca-os2/encryption-profile|$dir/profile|g" -e "s|/dev|$dir/dev|g" \
         -e "s|/sys/class|$dir/sys/class|g" -e 's/\[ -c /[ -f /' \
         "$repo/os2/initrd-tree/usr/lib/arca-os2/security-mode" >"$dir/run"
+    cp "$repo/os2/initrd-tree/usr/lib/arca-os2/boot-message" "$dir/"
     PATH="$tmp/stub:$PATH" ARCA_OS2_ACPI_TABLES_DIR="$dir/acpi" sh "$dir/run"
 }
 tpm1=sys/class/tpm/tpm0/tpm_version_major=1
@@ -533,6 +607,7 @@ secure_boot_mode() {
     sed -e "s|/usr/lib/arca-os2/secure-boot-profile|$dir/profile|g" \
         -e "s|/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c|$dir/SecureBoot|" \
         "$repo/os2/initrd-tree/usr/lib/arca-os2/secure-boot-mode" >"$dir/run"
+    cp "$repo/os2/initrd-tree/usr/lib/arca-os2/boot-message" "$dir/"
     sh "$dir/run"
 }
 for profile in default required; do
@@ -548,13 +623,17 @@ expect_failure 'unknown secure boot profile silent' secure_boot_mode silent on
 expect_failure 'unknown secure boot profile: silent' "$here/build.sh" --secure-boot-profile silent --check
 
 # Telemetry reports the posture the initrd recorded and never fails.
-printf '%s\n' '#!/bin/sh' 'echo /dev/mapper/usr' >"$tmp/stub/findmnt"
-printf '%s\n' '#!/bin/sh' 'echo "0 6291456 verity 1 /dev/sda2 /dev/sda3 4096 4096"' >"$tmp/stub/dmsetup"
+printf '%s\n' '#!/bin/sh' '[ "$*" = "-rn -M /usr -o MAJ:MIN" ] || exit 1' \
+    'echo "${USR_DEVICE:-253:3}"' >"$tmp/stub/findmnt"
+printf '%s\n' '#!/bin/sh' '[ "$*" = "table -- usr" ] || exit 1' \
+    'echo "0 6291456 verity 1 /dev/sda2 /dev/sda3 4096 4096"' >"$tmp/stub/dmsetup"
 printf '%s\n' '#!/bin/sh' 'echo "root:!:20000:0:99999:7:::"' >"$tmp/stub/getent"
 chmod +x "$tmp/stub/"{findmnt,dmsetup,getent}
 security_profile() {
     local root=$tmp/profile-$1
     mkdir -p "$root/run/arca-os2" "$root/usr/lib/arca-os2" "$root/sys/firmware/efi/efivars"
+    mkdir -p "$root/sys/dev/block/253:3/dm"
+    printf '%s\n' usr >"$root/sys/dev/block/253:3/dm/name"
     printf '%s\n' "$2" >"$root/usr/lib/arca-os2/encryption-profile"
     printf '%s\n' "${@:4}" >"$root/run/arca-os2/posture"
     [[ -z ${SB_PROFILE:-} ]] || printf '%s\n' "$SB_PROFILE" >"$root/usr/lib/arca-os2/secure-boot-profile"
@@ -573,7 +652,7 @@ security_profile() {
         -e "s#/usr/sbin/#$root/usr/sbin/#g" -e "s#/usr/bin/#$root/usr/bin/#g" \
         -e "s#/dev/tpmrm\*#$root/dev/tpmrm*#" -e 's/\[ -c /[ -f /' \
         "$repo/os2/mkosi.extra/usr/lib/arca-os2/security-profile" >"$root/run.sh"
-    PATH="$tmp/stub:$PATH" sh "$root/run.sh" >"$root/log"
+    PATH="$tmp/stub:$no_awk" /bin/sh "$root/run.sh" >"$root/log"
     cat "$root/run/arca-os/security-profile.json"
 }
 security_profile opt-in no-tpm2-opt-in tpm1 profile=no-tpm2-opt-in tpm2_present=false \
@@ -593,6 +672,9 @@ jq -e '.secure_boot_profile == "no-secure-boot-opt-in" and (.secure_boot | not) 
     and .encryption == "luks2-tpm2" and .warnings == ["Secure Boot is disabled by explicit no-secure-boot-opt-in"]' \
     "$tmp/no-secure-boot.json" >/dev/null
 grep -q '^<4>Security warning: Secure Boot is disabled by explicit' "$tmp/profile-no-secure-boot/log"
+USR_DEVICE=253:0 security_profile unverified-usr tpm2 tpm profile=tpm2 tpm2_present=true \
+    volume_root=luks2-tpm2 volume_arca-state=luks2-tpm2 volume_arca-engine=luks2-tpm2 >"$tmp/unverified-usr.json"
+jq -e '(.verity | not) and .warnings == ["/usr is not verified by dm-verity"]' "$tmp/unverified-usr.json" >/dev/null
 SB_STATE=absent security_profile secure-boot-off tpm2 tpm profile=tpm2 tpm2_present=true secure_boot_at_initrd=true \
     volume_root=luks2-tpm2 volume_arca-state=luks2-tpm2 volume_arca-engine=luks2-tpm2 >"$tmp/secure-boot-off.json"
 jq -e '.secure_boot_profile == "required"

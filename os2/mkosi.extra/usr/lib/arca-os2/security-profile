@@ -33,8 +33,10 @@ if [ "$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-1
     secure_boot=true
 fi
 verity=false
-usr=$(findmnt -no SOURCE /usr 2>/dev/null)
-if [ -n "$usr" ] && dmsetup table "${usr##*/}" 2>/dev/null | awk '$3 == "verity" {found = 1} END {exit !found}'; then
+usr=$(findmnt -rn -M /usr -o MAJ:MIN 2>/dev/null)
+if [ -n "$usr" ] && mapper=$(cat "/sys/dev/block/$usr/dm/name" 2>/dev/null) && [ -n "$mapper" ] &&
+    dmsetup table -- "$mapper" 2>/dev/null |
+    grep -Eq '^[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+verity([[:space:]]|$)'; then
     verity=true
 fi
 root_locked=false
