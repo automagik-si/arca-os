@@ -54,6 +54,7 @@ if grep -Eq '(^|/)(bin|sbin)/(apt[^/]*|dpkg[^/]*|python3[^/]*|sshd|incus[^/]*)$'
 fi
 opt_in=usr/lib/arca-os2/repart-no-tpm2.d/30-root.conf.d/10-no-tpm2.conf
 files=(usr/lib/arca-os2/provision usr/lib/arca-os2/security-mode usr/lib/arca-os2/encryption-profile
+       usr/lib/arca-os2/secure-boot-mode usr/lib/arca-os2/secure-boot-profile
        usr/lib/arca-os2/mkfs/mkfs.xfs usr/lib/arca-os2/repart.d/30-root.conf)
 case "$(cat "$media/initrd-tree/usr/lib/arca-os2/encryption-profile")" in
     tpm2) ! grep -qF repart-no-tpm2.d "$build/initrd-contents.txt" || die 'tpm2 image carries unencrypted layouts' ;;
@@ -63,6 +64,18 @@ esac
 for file in "${files[@]}"; do
     grep -qxF -e "$file" -e "./$file" "$build/initrd-contents.txt" || die "$file is absent from the UKI initrd"
 done
+# The initrd and /usr carry the same Secure Boot profile, and only required forces key enrollment.
+secure=$(cat "$media/initrd-tree/usr/lib/arca-os2/secure-boot-profile")
+[[ $(zstd -dc "$initrd" | cpio --quiet -i --to-stdout usr/lib/arca-os2/secure-boot-profile \
+     ./usr/lib/arca-os2/secure-boot-profile) == "$secure" ]] || die 'UKI initrd carries a different Secure Boot profile'
+grep -qxF "secure_boot_profile=$secure" "$build/profiles.info" || die '/usr carries a different Secure Boot profile'
+case "$secure" in
+    required) grep -qxF 'secure-boot-enroll force' "$media/mkosi.extra/boot/loader/loader.conf" ||
+        die 'required image does not force Secure Boot key enrollment' ;;
+    no-secure-boot-opt-in) ! grep -q '^secure-boot-enroll' "$media/mkosi.extra/boot/loader/loader.conf" ||
+        die 'opt-in image must not force Secure Boot key enrollment' ;;
+    *) die 'unknown Secure Boot profile' ;;
+esac
 modules=$(sed -n '/^KernelInitrdModules=/,/^RemoveFiles=/{ /^        /p; }' "$media/mkosi.conf")
 for driver in $modules; do
     grep -qxF "$driver" "$build/modules.txt" || die "missing installed module $driver"

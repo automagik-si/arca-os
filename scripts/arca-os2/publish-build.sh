@@ -54,6 +54,16 @@ if [[ ! -e $tree/.encryption-profile ]]; then
 fi
 [[ $(cat "$tree/.encryption-profile") == "$encryption" ]] ||
     die "this tree serves $(cat "$tree/.encryption-profile") images; publish $encryption builds to a separate tree"
+# The Secure Boot profile is part of the same contract; trees from before it serve required images.
+secure=$(sed -n 's/^secure_boot_profile=//p' "$build/ca.info")
+secure=${secure:-required}
+if [[ ! -e $tree/.secure-boot-profile ]]; then
+    served=$secure
+    [[ ! -e $tree/index.json ]] || served=required
+    printf '%s\n' "$served" >"$tree/.secure-boot-profile"
+fi
+[[ $(cat "$tree/.secure-boot-profile") == "$secure" ]] ||
+    die "this tree serves $(cat "$tree/.secure-boot-profile") Secure Boot images; publish $secure builds to a separate tree"
 work=$(make_workdir publish)
 trap 'remove_workdir "$work"' EXIT
 export TMPDIR=$work

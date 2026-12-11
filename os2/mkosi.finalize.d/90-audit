@@ -20,6 +20,11 @@ for file in apt dpkg python3; do
     [[ ! -e $root/usr/lib/$file ]] || die "forbidden directory /usr/lib/$file"
 done
 [[ -f $root/usr/lib/credstore/passwd.hashed-password.root ]] || die 'missing first-boot root password credential'
+for file in encryption-profile secure-boot-profile; do
+    [[ -s $root/usr/lib/arca-os2/$file ]] || die "missing /usr/lib/arca-os2/$file"
+done
+printf 'encryption_profile=%s\nsecure_boot_profile=%s\n' "$(cat "$root/usr/lib/arca-os2/encryption-profile")" \
+    "$(cat "$root/usr/lib/arca-os2/secure-boot-profile")" >"$OUTPUTDIR/profiles.info"
 
 tools=(systemd-cryptenroll systemd-cryptsetup systemd-boot.efi systemd-udevd systemd-networkd systemd-resolved
        systemd-timesyncd systemd-repart systemd-sysupdate systemd-cryptsetup systemd-sysext systemd-bless-boot
