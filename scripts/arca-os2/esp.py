@@ -99,7 +99,7 @@ class Fat:
                 continue
             attributes = entry[11]
             if attributes == 0x0F:
-                order = entry[0] & 0x3F
+                order = entry[0] & 0xBF
                 if entry[0] & 0x40 and 1 <= order <= 20:
                     parts, expect, checksum = [], order, entry[13]
                 if not order or order != expect or entry[13] != checksum or entry[26:28] != b"\0\0":

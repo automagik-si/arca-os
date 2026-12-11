@@ -560,7 +560,8 @@ expect_failure '.initrd lacks an uncompressed early' python3 "$here/microcode.py
 if command -v mkfs.fat >/dev/null && command -v fsck.fat >/dev/null; then
     truncate -s 64M "$tmp/esp.fat"
     mkfs.fat -F 32 -s 1 "$tmp/esp.fat" >/dev/null
-    python3 - "$tmp/esp.fat" "$tmp/disk.raw" "$tmp/esp-bad-lfn.fat" "$tmp/disk-bad-lfn.raw" <<'PY'
+    python3 - "$tmp/esp.fat" "$tmp/disk.raw" "$tmp/esp-bad-lfn.fat" "$tmp/disk-bad-lfn.raw" \
+        "$tmp/disk-reserved-lfn.raw" <<'PY'
 import struct, sys
 fat = bytearray(open(sys.argv[1], "rb").read())
 reserved, fats = struct.unpack_from("<H", fat, 14)[0], fat[16]
@@ -604,6 +605,9 @@ open(sys.argv[2], "wb").write(gpt(fat))
 fat[lfn_at + 13] ^= 0xFF
 open(sys.argv[3], "wb").write(fat)
 open(sys.argv[4], "wb").write(gpt(fat))
+fat[lfn_at + 13] ^= 0xFF
+fat[lfn_at] |= 0x80
+open(sys.argv[5], "wb").write(gpt(fat))
 PY
     # dosfstools accepts the positive fixture and reports the long-name checksum fault of the negative one.
     fsck.fat -n "$tmp/esp.fat" >"$tmp/fsck" 2>&1
@@ -619,6 +623,9 @@ PY
     # Like firmware, the reader then ignores the long name and finds the file only by its short name.
     expect_failure '/loader/loader.conf is not a single file on the ESP' python3 "$here/esp.py" "$tmp/disk-bad-lfn.raw" /loader/loader.conf
     [[ $(python3 "$here/esp.py" "$tmp/disk-bad-lfn.raw" /loader/LOADER~1.CON | tail -n 1) == 'secure-boot-enroll manual' ]]
+    # Firmware also drops a long name whose ordinal sets the reserved bit 0x80.
+    expect_failure '/loader/loader.conf is not a single file on the ESP' python3 "$here/esp.py" "$tmp/disk-reserved-lfn.raw" /loader/loader.conf
+    [[ $(python3 "$here/esp.py" "$tmp/disk-reserved-lfn.raw" /loader/LOADER~1.CON | tail -n 1) == 'secure-boot-enroll manual' ]]
     # The audit accepts the emitted loader.conf only when it equals the generated file and sets each policy once.
     python3 "$here/esp.py" "$tmp/disk.raw" /loader/loader.conf >"$tmp/loader.conf"
     printf 'default ArcaOS_*\ntimeout 3\neditor no\n\nsecure-boot-enroll manual\n' >"$tmp/loader.generated"
