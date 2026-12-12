@@ -43,16 +43,7 @@ modules_initrd=$build/$prefix.kernel-modules-initrd
 audit_tmp=$(mktemp -d)
 trap 'rm -r -- "$audit_tmp"' EXIT
 objcopy -O binary --only-section=.initrd "$build/$prefix.efi" "$audit_tmp/uki-initrd"
-python3 - "$audit_tmp/uki-initrd" "$build/$prefix.initrd" "$initrd" "$modules_initrd" <<'PYINITRD'
-import mmap
-from pathlib import Path
-import sys
-
-with open(sys.argv[1], "rb") as uki_initrd, mmap.mmap(uki_initrd.fileno(), 0, access=mmap.ACCESS_READ) as payload:
-    for path in map(Path, sys.argv[2:]):
-        if payload.find(path.read_bytes()) < 0:
-            raise SystemExit(f"UKI initrd lacks {path.name}")
-PYINITRD
+python3 "$here/audit-artifacts.py" initrd "$audit_tmp/uki-initrd" "$build/$prefix.initrd" "$initrd" "$modules_initrd"
 zstd -dc "$modules_initrd" | cpio --quiet -it |
     sed -nE 's|.*/([^/]+)\.ko(\..*)?$|\1|p' | tr '-' '_' | sort -u >"$build/initrd-modules.txt"
 mkdir "$audit_tmp/modules"
@@ -70,28 +61,10 @@ for driver in hpsa tg3 bnx2 bnx2x ixgbe mlx4_core mlx4_en mlx4_ib be2net i40e bn
         die "EROFS /usr and initrd modules differ for $driver"
     firmware=$(modinfo -F firmware "$audit_tmp/${module##*/}") || die "cannot inspect firmware for $driver"
     printf '%s usr/lib/modules/%s\n' "$driver" "$module" >>"$build/enterprise-drivers.txt"
-    while IFS= read -r blob; do
-        [[ -n $blob ]] || continue
-        found=
-        for path in "lib/firmware/$blob"{,.xz,.zst}; do
-            if [[ -s $audit_tmp/modules/usr/$path ]]; then
-                found=$path
-                break
-            fi
-        done
-        [[ -n $found ]] || die "missing initrd firmware $blob for $driver"
-        initrd_blob=$found
-        found=
-        for path in "lib/firmware/$blob"{,.xz,.zst}; do
-            if dump.erofs --cat --path="/$path" "$usr" >"$audit_tmp/firmware" 2>/dev/null &&
-               [[ -s $audit_tmp/firmware ]]; then
-                found=$path
-                break
-            fi
-        done
-        [[ -n $found ]] || die "missing EROFS /usr firmware $blob for $driver"
-        printf '  usr/%s initrd:usr/%s\n' "$found" "$initrd_blob" >>"$build/enterprise-drivers.txt"
-    done <<<"$firmware"
+    if [[ -n $firmware ]]; then
+        python3 "$here/audit-artifacts.py" firmware "$usr" "$audit_tmp/modules" "$driver" \
+            <<<"$firmware" >>"$build/enterprise-drivers.txt"
+    fi
 done
 zstd -dc "$initrd" | cpio --quiet -it >"$build/initrd-contents.txt"
 if grep -Eq '(^|/)(bin|sbin)/(apt[^/]*|dpkg[^/]*|python3[^/]*|sshd|incus[^/]*)$' "$build/initrd-contents.txt"; then
