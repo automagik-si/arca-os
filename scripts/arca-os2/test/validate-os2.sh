@@ -216,7 +216,8 @@ assert [mkosi[key] for key in ("Timezone", "Locale", "RootPassword", "RootShell"
 ]
 drivers = set(mkosi["KernelInitrdModules"].split())
 required = set("""
-ixgbe i40e ice be2net mlx5_core mlx5_ib bnxt_en igb igc e1000e r8169 tg3 sfc virtio_net
+ixgbe i40e ice be2net mlx4_core mlx4_en mlx4_ib mlx5_core mlx5_ib bnxt_en igb igc e1000e
+r8169 tg3 bnx2 bnx2x sfc virtio_net mgag200
 nvme nvme_core mpt3sas megaraid_sas smartpqi hpsa ahci sd_mod scsi_transport_sas vmd
 virtio_blk virtio_scsi dm_crypt dm_verity dm_thin_pool xfs ext4 erofs overlay
 kvm kvm_intel kvm_amd vhost_vsock vhost_net tun bridge nf_tables wireguard
@@ -235,6 +236,12 @@ settings = {
     "CONFIG_BE2NET_BE2=y", "CONFIG_BE2NET_BE3=y", "CONFIG_BE2NET_LANCER=y", "CONFIG_BE2NET_SKYHAWK=y",
     "CONFIG_BLK_DEV_DM=m", "CONFIG_DM_THIN_PROVISIONING=m", "CONFIG_WIREGUARD=m", "CONFIG_MICROCODE=y",
     "CONFIG_NFT_CT=m", "CONFIG_NFT_LIMIT=m",
+    "CONFIG_NET_VENDOR_BROADCOM=y", "CONFIG_NET_VENDOR_INTEL=y", "CONFIG_NET_VENDOR_MELLANOX=y",
+    "CONFIG_SCSI_HPSA=m", "CONFIG_TIGON3=m", "CONFIG_BNX2=m", "CONFIG_BNX2X=m",
+    "CONFIG_PCI_IOV=y", "CONFIG_BNX2X_SRIOV=y", "CONFIG_IXGBE=m", "CONFIG_MLX4_CORE=m", "CONFIG_MLX4_EN=m",
+    "CONFIG_MLX4_CORE_GEN2=y", "CONFIG_MLX4_INFINIBAND=m", "CONFIG_DRM_MGAG200=m",
+    "CONFIG_FW_LOADER=y", "CONFIG_FW_LOADER_COMPRESS=y", "CONFIG_FW_LOADER_COMPRESS_XZ=y",
+    "CONFIG_FW_LOADER_COMPRESS_ZSTD=y",
 }
 assert settings <= kernel, settings - kernel
 # The in-tree driver is DRBD 8.4; DRBD 9 is LINBIT's out-of-tree module.
