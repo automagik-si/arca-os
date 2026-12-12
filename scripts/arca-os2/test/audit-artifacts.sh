@@ -94,13 +94,20 @@ expect_failure 'does not resolve to a regular file' check_firmware
 rmdir "$initrd/driver.bin"
 rm "$erofs/driver.bin"
 
-xz -c blob >"$erofs/driver.bin.xz"
+xz -C crc32 -c blob >"$erofs/driver.bin.xz"
 zstd -qc blob >"$initrd/driver.bin.zst"
 check_firmware
 printf '%s\n' 'Accepted matching firmware with XZ and Zstandard compression'
+xz -C crc64 -c blob >"$erofs/driver.bin.xz"
+expect_failure 'unsupported XZ integrity check' check_firmware
+{ printf 'first' | xz -C crc32 -c; printf 'second' | xz -C crc32 -c; } >"$erofs/driver.bin.xz"
+printf 'firstsecond' >"$initrd/driver.bin"
+expect_failure 'expected a single XZ stream' check_firmware
+rm "$initrd/driver.bin"
+xz -C crc32 -c blob >"$erofs/driver.bin.xz"
 truncate -s 8 "$erofs/driver.bin.xz"
 expect_failure 'cannot decompress lib/firmware/driver.bin.xz' check_firmware
-xz -c blob >"$erofs/driver.bin.xz"
+xz -C crc32 -c blob >"$erofs/driver.bin.xz"
 truncate -s 8 "$initrd/driver.bin.zst"
 expect_failure 'cannot decompress usr/lib/firmware/driver.bin.zst' check_firmware
 : >empty
@@ -109,7 +116,7 @@ cp empty.zst "$initrd/driver.bin.zst"
 expect_failure 'empty firmware usr/lib/firmware/driver.bin.zst' check_firmware
 
 printf 'alternate firmware bytes' >alternate
-xz -c alternate >"$erofs/driver.bin.xz"
+xz -C crc32 -c alternate >"$erofs/driver.bin.xz"
 cp "$erofs/driver.bin.xz" "$initrd/driver.bin.xz"
 zstd -qc blob >"$erofs/driver.bin.zst"
 cp "$erofs/driver.bin.zst" "$initrd/driver.bin.zst"
