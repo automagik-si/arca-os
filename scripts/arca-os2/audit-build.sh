@@ -40,7 +40,10 @@ bytes=$(awk -F: '
 ' "$build/erofs.txt")
 [[ $bytes -lt $((3 * 1024**3)) ]] || die 'the EROFS filesystem needs headroom in the 3 GiB slot'
 modules_initrd=$build/$prefix.kernel-modules-initrd
-python3 - "$build/$prefix.initrd" "$initrd" "$modules_initrd" <<'PYINITRD'
+audit_tmp=$(mktemp -d)
+trap 'rm -r -- "$audit_tmp"' EXIT
+objcopy -O binary --only-section=.initrd "$build/$prefix.efi" "$audit_tmp/uki-initrd"
+python3 - "$audit_tmp/uki-initrd" "$build/$prefix.initrd" "$initrd" "$modules_initrd" <<'PYINITRD'
 import mmap
 from pathlib import Path
 import sys
@@ -52,6 +55,44 @@ with open(sys.argv[1], "rb") as uki_initrd, mmap.mmap(uki_initrd.fileno(), 0, ac
 PYINITRD
 zstd -dc "$modules_initrd" | cpio --quiet -it |
     sed -nE 's|.*/([^/]+)\.ko(\..*)?$|\1|p' | tr '-' '_' | sort -u >"$build/initrd-modules.txt"
+mkdir "$audit_tmp/modules"
+zstd -dc "$modules_initrd" | (cd "$audit_tmp/modules" && cpio --quiet -idm --no-absolute-filenames)
+: >"$build/enterprise-drivers.txt"
+for driver in hpsa tg3 bnx2 bnx2x ixgbe mlx4_core mlx4_en mlx4_ib be2net i40e bnxt_en mgag200; do
+    module=$(find "$audit_tmp/modules/usr/lib/modules" -type f -size +0c \
+        \( -name "$driver.ko" -o -name "$driver.ko.gz" -o -name "$driver.ko.xz" -o -name "$driver.ko.zst" \) \
+        -printf '%P\n')
+    [[ -n $module && $module != *$'\n'* ]] || die "missing or ambiguous initrd module $driver"
+    dump.erofs --cat --path="/lib/modules/$module" "$usr" >"$audit_tmp/${module##*/}" &&
+        [[ -s $audit_tmp/${module##*/} ]] ||
+        die "missing EROFS /usr module $driver"
+    cmp -s "$audit_tmp/${module##*/}" "$audit_tmp/modules/usr/lib/modules/$module" ||
+        die "EROFS /usr and initrd modules differ for $driver"
+    firmware=$(modinfo -F firmware "$audit_tmp/${module##*/}") || die "cannot inspect firmware for $driver"
+    printf '%s usr/lib/modules/%s\n' "$driver" "$module" >>"$build/enterprise-drivers.txt"
+    while IFS= read -r blob; do
+        [[ -n $blob ]] || continue
+        found=
+        for path in "lib/firmware/$blob"{,.xz,.zst}; do
+            if [[ -s $audit_tmp/modules/usr/$path ]]; then
+                found=$path
+                break
+            fi
+        done
+        [[ -n $found ]] || die "missing initrd firmware $blob for $driver"
+        initrd_blob=$found
+        found=
+        for path in "lib/firmware/$blob"{,.xz,.zst}; do
+            if dump.erofs --cat --path="/$path" "$usr" >"$audit_tmp/firmware" 2>/dev/null &&
+               [[ -s $audit_tmp/firmware ]]; then
+                found=$path
+                break
+            fi
+        done
+        [[ -n $found ]] || die "missing EROFS /usr firmware $blob for $driver"
+        printf '  usr/%s initrd:usr/%s\n' "$found" "$initrd_blob" >>"$build/enterprise-drivers.txt"
+    done <<<"$firmware"
+done
 zstd -dc "$initrd" | cpio --quiet -it >"$build/initrd-contents.txt"
 if grep -Eq '(^|/)(bin|sbin)/(apt[^/]*|dpkg[^/]*|python3[^/]*|sshd|incus[^/]*)$' "$build/initrd-contents.txt"; then
     die 'forbidden package tool or executable in the initrd'

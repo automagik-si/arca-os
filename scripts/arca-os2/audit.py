@@ -17,7 +17,7 @@ NEEDED = {
     "drbd-utils", "xfsprogs", "e2fsprogs", "dosfstools", "cryptsetup-bin", "kmod", "util-linux",
     "smartmontools", "nvme-cli", "ethtool", "erofs-utils", "ipmitool",
     "dmidecode", "pciutils", "thin-provisioning-tools", "intel-microcode",
-    "amd64-microcode", "firmware-linux", "firmware-bnx2x", "firmware-intel-misc",
+    "amd64-microcode", "firmware-linux", "firmware-bnx2", "firmware-bnx2x", "firmware-intel-misc",
     "firmware-qlogic", "firmware-realtek", "firmware-misc-nonfree",
 }
 
