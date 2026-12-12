@@ -103,7 +103,37 @@ expect_failure 'cannot decompress lib/firmware/driver.bin.xz' check_firmware
 xz -c blob >"$erofs/driver.bin.xz"
 truncate -s 8 "$initrd/driver.bin.zst"
 expect_failure 'cannot decompress usr/lib/firmware/driver.bin.zst' check_firmware
-zstd -qc </dev/null >"$initrd/driver.bin.zst"
+: >empty
+zstd -qc empty >empty.zst
+cp empty.zst "$initrd/driver.bin.zst"
 expect_failure 'empty firmware usr/lib/firmware/driver.bin.zst' check_firmware
-printf 'different firmware bytes' | zstd -q >"$initrd/driver.bin.zst"
+
+printf 'alternate firmware bytes' >alternate
+xz -c alternate >"$erofs/driver.bin.xz"
+cp "$erofs/driver.bin.xz" "$initrd/driver.bin.xz"
+zstd -qc blob >"$erofs/driver.bin.zst"
+cp "$erofs/driver.bin.zst" "$initrd/driver.bin.zst"
+selected=$(check_firmware)
+if [[ $selected != '  usr/lib/firmware/driver.bin.zst initrd:usr/lib/firmware/driver.bin.zst' ]]; then
+    printf 'Unexpected firmware selection: %s\n' "$selected" >&2
+    exit 1
+fi
+printf '%s\n' 'Selected known-size Zstandard firmware ahead of XZ in both images'
+zstd -qc alternate >"$initrd/driver.bin.zst"
 expect_failure 'EROFS /usr and initrd firmware differ' check_firmware
+truncate -s 8 "$initrd/driver.bin.zst"
+expect_failure 'cannot decompress usr/lib/firmware/driver.bin.zst' check_firmware
+
+gzip -c blob >"$initrd/driver.bin.zst"
+expect_failure 'invalid Zstandard magic' check_firmware
+printf 'firmware bytes\000\377' | zstd -q >"$initrd/driver.bin.zst"
+expect_failure 'unknown Zstandard frame content size' check_firmware
+cat "$erofs/driver.bin.zst" empty.zst >"$initrd/driver.bin.zst"
+expect_failure 'expected a single Zstandard frame' check_firmware
+cp "$erofs/driver.bin.zst" "$initrd/driver.bin.zst"
+printf 'garbage' >>"$initrd/driver.bin.zst"
+expect_failure 'expected a single Zstandard frame' check_firmware
+
+rm "$erofs/driver.bin.zst"
+xz --format=lzma -c blob >"$erofs/driver.bin.xz"
+expect_failure 'invalid XZ magic' check_firmware

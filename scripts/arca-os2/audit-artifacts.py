@@ -126,8 +126,38 @@ def resolve(tree, parts):
     return walk((), parts)
 
 
+def zstd_frame_size(data, candidate):
+    if len(data) < 5:
+        raise ValueError(f"cannot decompress {candidate}: truncated Zstandard header")
+    fhd = data[4]
+    fcs_flag = (fhd >> 6) & 3
+    single_segment = (fhd >> 5) & 1
+    if fcs_flag == 0 and single_segment == 0:
+        raise ValueError(f"cannot decompress {candidate}: unknown Zstandard frame content size")
+
+    # RFC 8878: the window descriptor and dictionary ID precede the content size.
+    start = 5 + (1 - single_segment) + (0, 1, 2, 4)[fhd & 3]
+    size_bytes = 1 << fcs_flag
+    offset = start + size_bytes
+    size = int.from_bytes(data[start:offset], "little") + (256 if size_bytes == 2 else 0)
+    # Require the last block and its optional checksum to end at EOF.
+    while offset + 3 <= len(data):
+        block = int.from_bytes(data[offset:offset + 3], "little")
+        block_type = (block >> 1) & 3
+        offset += 3 + (1 if block_type == 1 else block >> 3)
+        if block & 1:
+            if offset + (4 if fhd & 4 else 0) == len(data):
+                return size
+            break
+    raise ValueError(f"cannot decompress {candidate}: expected a single Zstandard frame")
+
+
 def read_firmware(tree, prefix, blob):
-    for suffix, decoder in (("", None), (".xz", "xz"), (".zst", "zstd")):
+    for suffix, decoder, magic in (
+        ("", None, b""),
+        (".zst", "zstd", b"\x28\xb5\x2f\xfd"),
+        (".xz", "xz", b"\xfd7zXZ\x00"),
+    ):
         candidate = prefix + blob + suffix
         resolved = resolve(tree, tuple(candidate.split("/")))
         if resolved is None:
@@ -137,10 +167,16 @@ def read_firmware(tree, prefix, blob):
             raise ValueError(f"{candidate} does not resolve to a regular file")
         data = tree.read(path)
         if decoder:
-            result = subprocess.run([decoder, "-dc"], input=data, capture_output=True)
+            if not data.startswith(magic):
+                format_name = "Zstandard" if decoder == "zstd" else "XZ"
+                raise ValueError(f"cannot decompress {candidate}: invalid {format_name} magic")
+            frame_size = zstd_frame_size(data, candidate) if decoder == "zstd" else None
+            result = subprocess.run([decoder, f"--format={decoder}", "-dc"], input=data, capture_output=True)
             if result.returncode:
                 raise ValueError(f"cannot decompress {candidate}: {os.fsdecode(result.stderr).strip()}")
             data = result.stdout
+            if frame_size is not None and frame_size != len(data):
+                raise ValueError(f"cannot decompress {candidate}: Zstandard frame content size differs from decoded size")
         if not data:
             raise ValueError(f"empty firmware {candidate}")
         return candidate, data
