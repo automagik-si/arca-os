@@ -1,38 +1,83 @@
-# Introduction
-[IncusOS](https://linuxcontainers.org/incus-os) is an immutable OS image dedicated to running [Incus](https://linuxcontainers.org/incus).
-It's based on [Debian](https://www.debian.org) 13 and built using [mkosi](https://github.com/systemd/mkosi).
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/arca-logo-night.svg">
+    <img src="assets/readme/arca-logo-day.svg" alt="Arca" width="240">
+  </picture>
+</p>
 
-IncusOS can be installed on modern amd64 (x86_64) and arm64 systems.
+<h1 align="center">Arca OS</h1>
 
-This aims at providing a very fast, safe and reliable way to run an Incus server.
-It's got a strong focus on security, actively relying on UEFI Secure Boot and TPM 2.0 for boot security and disk encryption.
+<p align="center">
+  <strong>Immutable bare-metal Linux OS for dedicated Arca compute hosts.</strong><br>
+  Built on Debian 13 (Trixie) and <code>mkosi</code> · UEFI Secure Boot + TPM 2.0 by default · A/B atomic updates.
+</p>
 
-You can read more about how to get started with IncusOS
-[here](https://linuxcontainers.org/incus-os/docs/main/getting-started/)
-including detailed instructions for physical installation or for running
-IncusOS on a variety of virtual machine platforms.
+<p align="center">
+  <a href="https://automagik.si/arca/">Website</a> ·
+  <a href="https://github.com/automagik-si/arca">Arca</a> ·
+  <a href="os2/README.md">Arca OS 2 Guide</a> ·
+  <a href="doc/index.md">IncusOS Docs</a> ·
+  <a href="COPYING">Apache-2.0</a>
+</p>
 
-The full documentation for IncusOS can be [found here](https://linuxcontainers.org/incus-os/docs/main).
+---
 
-# Development
-This repository includes all the sources used to build the production IncusOS images.
+Arca OS turns dedicated physical servers and VMs into locked-down compute nodes for [**Arca**](https://github.com/automagik-si/arca).
 
-Builds are triggered by pushing a new tag to this repository which kicks
-in a full image build, that then gets downloaded and validated by our
-publishing server. The image is then made available in the `testing`
-channel until it's manually validated and promoted to the `stable`
-channel.
+> **Warning:** Installing Arca OS **erases the target disk** and provisions its own signed A/B OS and data partitions on first boot.
 
-The most recent image build logs can be found here: https://github.com/lxc/incus-os/actions/workflows/build.yml  
-With the resulting images being published to: https://images.linuxcontainers.org/os/
+## What is in this repository
 
-A daily test is also run, exercising most of the API endpoints and
-running tests that would be impractical (too slow) to run for every pull
-request.
+This repository contains two image tracks built on **Debian 13 (Trixie)** with **`mkosi`**:
 
-[![Daily API tests](https://github.com/lxc/incus-os/actions/workflows/daily.yml/badge.svg)](https://github.com/lxc/incus-os/actions/workflows/daily.yml) [![Weekly Certificate E2E tests](https://github.com/lxc/incus-os/actions/workflows/certificate-e2e.yml/badge.svg)](https://github.com/lxc/incus-os/actions/workflows/certificate-e2e.yml)
+| Track | Path | Architecture | Runtime & Purpose |
+|---|---|---|---|
+| **Arca OS 2** (active) | [`os2/`](os2/README.md) · [`scripts/arca-os2/`](scripts/arca-os2/build.sh) | `x86_64` | **Zero-Incus, Firecracker-native** host OS for Arca: signed UKI + PCR 11 policy, signed EROFS `dm-verity` `/usr`, `systemd-boot` + `systemd-repart` + A/B `systemd-sysupdate`, Layer 1 `nftables` perimeter, locked root, no SSH, and no runtime package manager. |
+| **IncusOS-based image** (legacy) | [`mkosi.conf`](mkosi.conf) · [`mkosi.images/`](mkosi.images/) | `x86_64`, `arm64` | IncusOS-derived immutable OS bundling **Incus + Arca** ([`mkosi.images/arca/`](mkosi.images/arca/)), managed through [`incus-osd/`](incus-osd/). |
 
-# Contributing
-This repository is released under the terms of the Apache 2.0 license.
+## Security defaults & hardware profiles
 
-Detailed contribution guidelines can be found in [our documentation](https://linuxcontainers.org/incus-os/docs/main/contributing/).
+- **UEFI Secure Boot and TPM 2.0 LUKS2 disk encryption are enforced by default.** On first boot, provisioning refuses to partition or start unless Secure Boot is enforcing and a TPM 2.0 device (`/dev/tpmrm0` with SHA-256 PCR bank) is present.
+- **Explicit build-time opt-in profiles.** For hardware without TPM 2.0 or Secure Boot, Arca OS 2 (`scripts/arca-os2/build.sh`) provides explicit opt-in flags:
+  - `--encryption-profile no-tpm2-opt-in` — allows unencrypted data volumes only when no TPM 2.0 device is present.
+  - `--secure-boot-profile no-secure-boot-opt-in` — allows booting without Secure Boot enforcement while still signing the UKI and `dm-verity` `/usr`.
+- **Passkey-enrolled Arca console.** Arca OS 2 boots without a shell login or SSH server; the local console issues a first-passkey setup code and approval URL for node administration.
+
+## Building from source
+
+### Arca OS 2 (`os2/`)
+
+Run inside a Debian Trixie builder with `mkosi` 27.1 and the Arca artifact bundle (see [`os2/README.md`](os2/README.md) for full prerequisites and partition layout):
+
+```sh
+# Optional hardware preflight on the target host
+scripts/arca-os2/hardware-intake.sh --sanitized
+
+# Build a seed disk image (defaults: --encryption-profile tpm2 --secure-boot-profile required)
+scripts/arca-os2/build.sh --ca test --version "$version" \
+  --artifacts "$bundle" --update-ed25519-pub "$update_pub" --out "$output"
+```
+
+### IncusOS-based image (`Makefile`)
+
+```sh
+make build       # build disk image via mkosi
+make build-iso   # build bootable ISO
+```
+
+## Part of Automagik
+
+[Automagik](https://github.com/automagik-si/automagik) builds open building blocks for personal superintelligence. Arca OS is the bare-metal foundation beneath the rest of the family:
+
+| Project | What it gives you |
+|---|---|
+| [**Arca**](https://github.com/automagik-si/arca) | Distributed compute control plane, MCP door, P2P `arca link`, passkey approvals, and service templates that run on Arca OS |
+| [**Automagik**](https://github.com/automagik-si/automagik) | Desktop app & persistent AI agent team hosted on Arca |
+| [**Omni**](https://github.com/automagik-si/omni) | Omnichannel chat gateway (WhatsApp, Telegram, Slack, Discord) hosted on Arca |
+| [**Genie**](https://github.com/automagik-si/genie) | Structured `/wish` workflow for contributing or automating builds |
+
+Learn more at [automagik.si/arca](https://automagik.si/arca/).
+
+## License & contributing
+
+Released under the [Apache-2.0 License](COPYING). See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for DCO (`Signed-off-by`) and contribution requirements.
