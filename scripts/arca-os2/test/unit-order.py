@@ -38,7 +38,8 @@ else:
         link.symlink_to(f"../{unit}")
     goals = ["multi-user.target"]
     expect = ["arca-os2-seed.service", "boot.mount", "systemd-sysusers.service", "arca-perimeter.service",
-              "network-pre.target", "systemd-networkd.service", "systemd-tmpfiles-setup.service", "arca.service"]
+              "network-pre.target", "systemd-networkd.service", "systemd-tmpfiles-setup.service", "var-lib-arca.mount",
+              "arca.service", "arca-link.service", "arca-console.service"]
 if not goals:
     raise SystemExit("usage: unit-order.py [ROOT GOAL... [--expect UNIT...]]")
 unit_dir = Path(root) / "usr/lib/systemd/system"

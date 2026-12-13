@@ -1,8 +1,8 @@
 [Unit]
 Description=Arca enrollment console
-After=arca.service arca-security-profile.service
-Wants=arca.service
-ConditionPathExists=/dev/tty1
+After=arca.service arca-link.service arca-security-profile.service
+Wants=arca.service arca-link.service
+ConditionPathExists=/dev/tty0
 
 [Service]
 ExecStart=/usr/lib/arca-os2/enrollment-console
@@ -10,7 +10,7 @@ Restart=on-failure
 RestartSec=5s
 StandardInput=tty
 StandardOutput=tty
-TTYPath=/dev/tty1
+TTYPath=/dev/tty0
 
 [Install]
 WantedBy=multi-user.target

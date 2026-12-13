@@ -11,11 +11,18 @@ root=$tmp/root
 esp=$tmp/esp
 seed=$esp/arca-seed
 
-# Stubs answer for the groups in SEED_GROUPS and accept every nft -c check.
+# Stub the account database and nft validation.
 stub=$tmp/stub
 mkdir -p "$stub"
-printf '%s\n' '#!/bin/sh' 'case " ${SEED_GROUPS-arca systemd-network} " in *" $2 "*) echo "$2:x:100:" ;; *) exit 2 ;; esac' \
-    >"$stub/getent"
+cat >"$stub/getent" <<'SH'
+#!/bin/sh
+case "$1" in
+    passwd) entries=${SEED_USERS-arca} ;;
+    group) entries=${SEED_GROUPS-arca systemd-network} ;;
+    *) exit 2 ;;
+esac
+case " $entries " in *" $2 "*) echo "$2:x:100:" ;; *) exit 2 ;; esac
+SH
 printf '%s\n' '#!/bin/sh' 'cat >/dev/null' >"$stub/nft"
 chmod +x "$stub/getent" "$stub/nft"
 sed "s|/usr/lib/arca-os2/nftables/|$lib/nftables/|" "$lib/perimeter" >"$tmp/perimeter"
@@ -63,9 +70,32 @@ expect_rejected() {
     [[ -e $seed || -L $seed ]]
 }
 
+digest=$(printf 'ab%.0s' {1..32})
+token_record() { printf 'scope=operator\nsha256=%s\n' "$digest"; }
+token_logs_clean() {
+    if grep -Fq -e "$digest" -e 'sha256=' -e 'scope=' -e 'tools=' \
+        "$tmp/log" "$tmp/err" "$tmp/tty0" "$tmp/console"; then
+        printf '%s\n' 'Seed helper disclosed a token record' >&2
+        exit 1
+    fi
+}
+
 # A valid seed installs every file with its mode, replaces the node.json link and scrubs the ESP.
 fresh
+mkdir "$seed/tokens"
+long_id=$(printf 'a%.0s' {1..64})
+token_record >"$tmp/minimal"
+cp "$tmp/minimal" "$seed/tokens/0.hash"
+{ token_record; printf 'tools=%0*d\n' "$((4096 - $(wc -c <"$tmp/minimal") - 7))" 1; } >"$tmp/extended"
+cp "$tmp/extended" "$seed/tokens/$long_id.hash"
+install -d -m 0755 "$root/var/lib/arca" "$root/var/lib/arca/tokens"
 apply >"$tmp/log" 2>"$tmp/err"
+[[ $(mode var/lib/arca) == 700 && $(mode var/lib/arca/tokens) == 700 ]]
+[[ $(mode var/lib/arca/tokens/0.hash) == 400 && $(mode "var/lib/arca/tokens/$long_id.hash") == 400 ]]
+cmp -s "$tmp/minimal" "$root/var/lib/arca/tokens/0.hash"
+cmp -s "$tmp/extended" "$root/var/lib/arca/tokens/$long_id.hash"
+[[ $(wc -c <"$tmp/extended") == 4096 ]]
+token_logs_clean
 [[ $(mode etc/systemd/network/10-uplink.network) == 644 ]]
 [[ $(mode etc/systemd/network/20-wg0.netdev) == 640 ]]
 [[ $(mode etc/arca-os/ingress-ports.nft) == 644 ]]
@@ -208,4 +238,72 @@ expect_rejected 'commissioning seed entry exceeds size limit'
 fresh
 head -c 257 /dev/zero | tr '\0' 'a' >"$seed/hostname"
 expect_rejected 'commissioning seed entry exceeds size limit'
+fresh
+printf 'node-a\0' >"$seed/hostname"
+expect_rejected 'hostname is not a single RFC 1123 host label'
+
+# Reuse a complete seed to prove a bad token also blocks otherwise valid entries.
+fresh
+mkdir "$seed/tokens"
+token_record >"$seed/tokens/valid.hash"
+tokens=$seed/tokens
+reject_token() {
+    cp -a "$tokens" "$tmp/saved-tokens"
+    expect_rejected "$1"
+    diff -qr --no-dereference "$tmp/saved-tokens" "$tokens"
+    rm -rf "$tmp/saved-tokens"
+    token_logs_clean
+}
+for name in owner-approval.hash approved-action.hash; do
+    cp "$tmp/minimal" "$tokens/$name"
+    reject_token 'reserved token filename'
+    rm "$tokens/$name"
+done
+for name in Z.hash a_b.hash a.b.hash -a.hash .a.hash .hash "${long_id}a.hash" a.txt $'a\nb.hash'; do
+    cp "$tmp/minimal" "$tokens/$name"
+    reject_token 'invalid token filename'
+    rm "$tokens/$name"
+done
+for kind in directory symlink; do
+    if [[ $kind == directory ]]; then mkdir "$tokens/bad.hash"; else ln -s "$tmp/minimal" "$tokens/bad.hash"; fi
+    reject_token 'commissioning seed entry is not a regular file'
+    rm -r "$tokens/bad.hash"
+done
+bad=$tokens/bad.hash
+for body in '' "scope=other\nsha256=$digest\n" "scope=operator\n" "sha256=$digest\nscope=operator\n" \
+    "scope=operator\nsha256=${digest}0\n" "scope=operator\nsha256=${digest:1}\n" "scope=operator\nsha256=${digest^^}\n" \
+    "scope=operator\nsha256=$digest" "scope=operator\r\nsha256=$digest\r\n" "scope=operator\0\nsha256=$digest\n"; do
+    printf '%b' "$body" >"$bad"
+    reject_token 'invalid token hash record'
+done
+for extra in '\n' 'tools=\n' 'tools\n' 'Tools=x\n' 'by=x\r\n' 'tools=x\0y\n' 'tools=\xff\n'; do
+    { token_record; printf '%b' "$extra"; } >"$bad"
+    reject_token 'invalid token hash record'
+done
+cp "$tmp/extended" "$bad"
+printf '\n' >>"$bad"
+reject_token 'commissioning seed entry exceeds size limit'
+rm "$bad"
+
+rm "$seed/node.json"
+SEED_USERS='' reject_token 'the arca user does not exist'
+SEED_GROUPS=systemd-network reject_token 'the arca group does not exist'
+mkdir -p "$root/var/lib"
+for dir in "$root/var/lib/arca" "$root/var/lib/arca/tokens"; do
+    ln -s "$tmp/elsewhere" "$dir"
+    reject_token 'invalid token store directory'
+    [[ -z $(ls -A "$tmp/elsewhere") ]]
+    rm "$dir"
+    touch "$dir"
+    reject_token 'invalid token store directory'
+    rm "$dir"
+    mkdir "$dir"
+done
+mkdir "$root/var/lib/arca/tokens/valid.hash"
+reject_token 'commissioning seed destination is a directory'
+mv "$tokens" "$tmp/original-tokens"
+ln -s "$tmp/original-tokens" "$tokens"
+expect_rejected 'tokens is not a directory'
+[[ -s $tmp/original-tokens/valid.hash ]]
+token_logs_clean
 printf '%s\n' 'Commissioning seed tests passed'

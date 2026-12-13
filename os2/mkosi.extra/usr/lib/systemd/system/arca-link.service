@@ -1,0 +1,17 @@
+[Unit]
+Description=Arca node link
+RequiresMountsFor=/var/lib/arca
+After=arca.service systemd-networkd.service
+Wants=arca.service
+
+[Service]
+User=arca
+Group=arca
+UMask=0077
+ExecCondition=/usr/lib/arca-os2/link-standalone
+ExecStart=/usr/local/bin/arca link serve --config /etc/arca/node.json
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

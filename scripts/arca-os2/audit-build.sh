@@ -111,7 +111,7 @@ check_no_awk() {
         die "$1 requires an awk alternative on a fresh root"
     fi
 }
-for name in security-profile emergency-diag apply-update apply-seed boot-ok; do
+for name in security-profile emergency-diag apply-update apply-seed boot-ok enrollment-console link-standalone; do
     script=$(dump.erofs --cat --path="/lib/arca-os2/$name" "$usr") || die "cannot read $name from the EROFS /usr"
     check_no_awk "$name (EROFS)" "$script"
 done

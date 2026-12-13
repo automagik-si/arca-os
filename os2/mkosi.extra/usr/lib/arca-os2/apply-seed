@@ -17,6 +17,8 @@ first_boot=$root/run/arca-os2/first-boot
 state=$root/var/lib/arca-os2
 applied=$state/.seed-applied
 host_name='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+arca_dir=$root/var/lib/arca
+token_dir=$arca_dir/tokens
 
 fail() {
     boot_message "arca-os2-seed: rejected the commissioning seed: $*; nothing was installed."
@@ -60,6 +62,29 @@ check_file() {
     [ "$size" -le "$2" ] || fail 'commissioning seed entry exceeds size limit'
 }
 
+# A rename replaces a symlink but cannot replace a directory.
+vacant() {
+    [ -L "$1" ] || [ ! -d "$1" ] || fail 'commissioning seed destination is a directory'
+}
+
+check_token() {
+    base=${1##*/}
+    stem=${base%.hash}
+    case "$base" in
+        owner-approval.hash | approved-action.hash) fail 'reserved token filename' ;;
+        [a-z0-9]*.hash) ;;
+        *) fail 'invalid token filename' ;;
+    esac
+    case "$stem" in *[!a-z0-9-]*) fail 'invalid token filename' ;; esac
+    [ "${#stem}" -le 64 ] || fail 'invalid token filename'
+    check_file "$1" 4096
+    [ "$size" -gt 0 ] && [ "$(tr -d '\000\r' <"$1" | wc -c)" -eq "$size" ] &&
+        iconv -f UTF-8 -t UTF-8 "$1" >/dev/null 2>&1 &&
+        jq -Rse 'test("\\Ascope=(viewer|doctor|operator|admin)\nsha256=[0-9a-f]{64}\n([a-z]+=[^\n]+\n)*\\z")' \
+            "$1" >/dev/null 2>&1 || fail 'invalid token hash record'
+    vacant "$token_dir/$base"
+}
+
 # Validate every entry before writing anything.
 netdev=false
 for entry in "$seed"/* "$seed"/.*; do
@@ -69,6 +94,19 @@ for entry in "$seed"/* "$seed"/.*; do
     esac
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     case "$name" in
+        tokens)
+            [ ! -L "$entry" ] && [ -d "$entry" ] || fail 'tokens is not a directory'
+            getent passwd arca >/dev/null || fail 'the arca user does not exist'
+            getent group arca >/dev/null || fail 'the arca group does not exist'
+            for dir in "$arca_dir" "$token_dir"; do
+                [ ! -L "$dir" ] && { [ ! -e "$dir" ] || [ -d "$dir" ]; } || fail 'invalid token store directory'
+            done
+            for file in "$entry"/* "$entry"/.*; do
+                case "${file##*/}" in . | ..) continue ;; esac
+                [ -e "$file" ] || [ -L "$file" ] || continue
+                check_token "$file"
+            done
+            ;;
         network)
             [ ! -L "$entry" ] && [ -d "$entry" ] || fail 'network is not a directory'
             for file in "$entry"/* "$entry"/.*; do
@@ -96,7 +134,8 @@ for entry in "$seed"/* "$seed"/.*; do
             ;;
         hostname)
             check_file "$entry" 256
-            [ "$(grep -c '' "$entry")" = 1 ] && grep -Eqx "$host_name" "$entry" ||
+            [ "$(tr -d '\000' <"$entry" | wc -c)" -eq "$size" ] &&
+                [ "$(grep -c '' "$entry")" = 1 ] && grep -Eqx "$host_name" "$entry" ||
                 fail 'hostname is not a single RFC 1123 host label'
             ;;
         *) fail 'unexpected entry in commissioning seed' ;;
@@ -109,10 +148,6 @@ fi
 
 network_dir=$root/etc/systemd/network
 
-# A rename cannot replace a directory, so refuse one at any destination before staging anything.
-vacant() {
-    [ -L "$1" ] || [ ! -d "$1" ] || fail 'commissioning seed destination is a directory'
-}
 for file in "$seed/network"/*; do
     [ -e "$file" ] || continue
     vacant "$network_dir/${file##*/}"
@@ -133,7 +168,9 @@ trap cleanup EXIT
 
 # Copy a file to a short temporary name next to its target, with its final mode and owner.
 stage() {
-    install -d -m 0755 "${2%/*}" || fail 'commissioning seed staging failed'
+    if [ "${2%/*}" != "$token_dir" ]; then
+        install -d -m 0755 "${2%/*}" || fail 'commissioning seed staging failed'
+    fi
     staged=$(mktemp "${2%/*}/.arca-seed.XXXXXX") || fail 'commissioning seed staging failed'
     pending="$pending ${staged#"$root"}"
     if ! { cat -- "$1" >"$staged" && chmod "$3" "$staged" && { ! live || chown "$4" "$staged"; }; }; then
@@ -164,6 +201,19 @@ fi
 if [ -e "$seed/hostname" ]; then
     stage "$seed/hostname" "$root/etc/hostname" 0644 root:root
     set -- "$@" "$staged" "$root/etc/hostname"
+fi
+if [ -d "$seed/tokens" ]; then
+    if live; then
+        install -d -m 0700 -o arca -g arca "$arca_dir" "$token_dir"
+    else
+        install -d -m 0700 "$arca_dir" "$token_dir"
+    fi
+    for file in "$seed/tokens"/*; do
+        [ -e "$file" ] || continue
+        target=$token_dir/${file##*/}
+        stage "$file" "$target" 0400 arca:arca
+        set -- "$@" "$staged" "$target"
+    done
 fi
 
 # Each rename replaces its target, even the tmpfiles node.json symlink, in one step.

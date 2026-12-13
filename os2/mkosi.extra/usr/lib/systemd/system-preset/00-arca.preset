@@ -1,4 +1,5 @@
 enable arca.service
+enable arca-link.service
 enable arca-boot-ok.service
 enable arca-console.service
 enable arca-perimeter.service

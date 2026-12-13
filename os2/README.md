@@ -93,8 +93,10 @@ media and the corresponding key if TPM unlock becomes unavailable. The
 engine uses XFS with reflink and metadata CRCs and mounts with
 `exec,dev,nosuid`. Root and Arca state mount with `noexec,nodev,nosuid`.
 
-Arca runs as the `arca` user. The console requests a first-passkey setup code
-and shows the approval URL. For access from another device, commission
+Arca runs as the `arca` user. If `node.json` configures a link or enables
+fleet mode, the local console displays a pairing link and QR code at boot.
+Press **p** for a fresh pairing link. Press **s** or **Enter** to request a
+first-passkey setup code and its approval URL. For access from another device, commission
 `/etc/arca/node.json` with the site's HTTPS approval origin and proxy or
 tailnet settings. The seed's default listener is loopback. The host uses
 passkey enrollment and has no console login.
@@ -202,6 +204,7 @@ root of the seed disk's ESP, which the image mounts at `/boot`:
 | `ingress-ports.nft` | 16 KiB | `/etc/arca-os/ingress-ports.nft`, `0644 root:root` |
 | `node.json` | 64 KiB | `/etc/arca/node.json`, `0640 root:arca`, replacing the image link |
 | `hostname` | 256 bytes | `/etc/hostname`, `0644 root:root` |
+| `tokens/<id>.hash` | 4 KiB per file | `/var/lib/arca/tokens/<id>.hash`, `0400 arca:arca` |
 
 Every entry is optional. Each whole network file name matches
 `^[0-7][0-9]-[A-Za-z0-9._-]+\.(network|netdev)$`, so names with spaces or
@@ -211,7 +214,14 @@ check (`perimeter validate FILE`). `node.json` must hold exactly one JSON
 object and `hostname` a single RFC 1123 host label. A `.netdev` requires the
 `systemd-network` group and `node.json` the `arca` group.
 
-`arca-os2-seed.service` runs after `/boot` is mounted and system users exist,
+Seed only token hashes. Each ID matches `^[a-z0-9][a-z0-9-]{0,63}$`.
+The names `owner-approval` and `approved-action` are reserved. Line one is
+`scope=viewer`, `scope=doctor`, `scope=operator` or `scope=admin`. Line two
+is `sha256=` followed by 64 lowercase hexadecimal digits. Optional token
+fields follow, one per line. Use LF endings, including on the last line.
+The state and token directories both use mode `0700` and owner `arca:arca`.
+
+`arca-os2-seed.service` runs after `/boot` and `/var/lib/arca` are mounted and system users exist,
 and before the perimeter, `network-pre.target`, `systemd-networkd`,
 `systemd-tmpfiles-setup` and Arca. It validates every entry before writing
 anything, then copies each file to a short temporary name beside its target

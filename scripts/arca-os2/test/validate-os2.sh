@@ -124,15 +124,16 @@ assert '"$here/loader-policy.sh" "$build/loader.conf" "$media/mkosi.extra/boot/l
 assert "secure_boot_profile=" in (os2 / "mkosi.finalize.d/90-audit").read_text()
 units = os2 / "mkosi.extra/usr/lib/systemd/system"
 preset = (units.parent / "system-preset/00-arca.preset").read_text().splitlines()
-assert {"enable arca-perimeter.service", "enable arca-security-profile.service", "enable arca-os2-seed.service",
-        "disable nftables.service", "disable drbd.service"} <= set(preset)
+assert {"enable arca-link.service", "enable arca-perimeter.service", "enable arca-security-profile.service",
+        "enable arca-os2-seed.service", "disable nftables.service", "disable drbd.service"} <= set(preset)
 assert config(units / "systemd-networkd.service.d/arca-perimeter.conf", "Unit")["Requires"] == "arca-perimeter.service"
 perimeter = config(units / "arca-perimeter.service", "Unit")
 assert "network-pre.target" in perimeter["Before"].split() and perimeter["DefaultDependencies"] == "no"
 assert "nft list table inet arca_perimeter" in (units.parents[1] / "arca-os2/boot-ok").read_text()
 seed = config(units / "arca-os2-seed.service", "Unit")
 assert seed["DefaultDependencies"] == "no" and seed["ConditionPathExists"] == "/run/arca-os2/first-boot"
-assert seed["RequiresMountsFor"] == "/boot" and {"boot.mount", "systemd-sysusers.service"} <= set(seed["After"].split())
+assert set(seed["RequiresMountsFor"].split()) == {"/boot", "/var/lib/arca"}
+assert {"boot.mount", "systemd-sysusers.service"} <= set(seed["After"].split())
 assert {"arca-perimeter.service", "network-pre.target", "systemd-networkd.service", "systemd-tmpfiles-setup.service",
         "arca.service"} <= set(seed["Before"].split())
 assert config(units / "arca-os2-seed.service", "Service")["Type"] == "oneshot"
@@ -303,13 +304,13 @@ unit_root=$tmp/unit-root
 mkdir -p "$unit_root/usr/lib/systemd" "$unit_root/etc" "$unit_root/usr/local/bin" "$unit_root/usr/lib/arca-os2"
 cp -a /usr/lib/systemd/system "$unit_root/usr/lib/systemd/"
 cp -a "$repo/os2/"{mkosi.extra,rehearsal-tree}/usr/lib/systemd/system/. "$unit_root/usr/lib/systemd/system/"
-for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,emergency-diag,enrollment-console,rehearsal,perimeter,security-profile,apply-seed} \
+for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,emergency-diag,enrollment-console,link-standalone,rehearsal,perimeter,security-profile,apply-seed} \
     usr/local/bin/arca usr/bin/test; do
     install -D -m0755 /usr/bin/true "$unit_root/$executable"
 done
 printf 'ID=debian\n' >"$unit_root/etc/os-release"
 systemd-analyze --root="$unit_root" verify --man=no --generators=no --recursive-errors=no \
-    arca.service arca-boot-ok.service arca-boot-fail-reboot.service arca-console.service arca-os2-emergency-diag.service \
+    arca.service arca-link.service arca-boot-ok.service arca-boot-fail-reboot.service arca-console.service arca-os2-emergency-diag.service \
     arca-os2-rehearsal.service arca-perimeter.service arca-security-profile.service arca-os2-seed.service \
     boot.mount var-lib-arca.mount 'var-lib-arca\x2dengine.mount'
 # The seed runs between the ESP mount and the perimeter and network without an ordering cycle.
@@ -317,7 +318,7 @@ mkdir -p "$unit_root/usr/lib/systemd/system/sysinit.target.wants"
 ln -sf ../arca-os2-seed.service ../arca-perimeter.service "$unit_root/usr/lib/systemd/system/sysinit.target.wants/"
 python3 "$here/test/unit-order.py" "$unit_root" multi-user.target --expect arca-os2-seed.service boot.mount \
     systemd-sysusers.service arca-perimeter.service network-pre.target systemd-networkd.service \
-    systemd-tmpfiles-setup.service arca.service
+    systemd-tmpfiles-setup.service var-lib-arca.mount arca.service arca-link.service arca-console.service
 python3 "$here/test/unit-order.py" "$unit_root" emergency.target --expect arca-os2-emergency-diag.service
 
 # Check the initrd transaction with the mount and verity units produced by systemd's generators.
@@ -1007,6 +1008,7 @@ expect_failure 'Rejected' validate "$tmp/bad-declaration"
 [[ ! -s $tmp/nft-calls ]]
 expect_failure 'usage' "$lib/perimeter" validate
 "$here/test/apply-seed.sh"
+"$here/test/enrollment-console.sh"
 "$here/test/provision.sh"
 
 # Prod CA material must stay untouched by OS 2 changes when a base revision is given.
