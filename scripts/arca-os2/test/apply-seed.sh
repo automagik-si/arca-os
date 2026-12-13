@@ -103,6 +103,7 @@ token_logs_clean
 jq -e '.approvalOrigin == "https://node-a.example.test"' "$root/etc/arca/node.json" >/dev/null
 [[ $(mode etc/hostname) == 644 && $(cat "$root/etc/hostname") == node-a ]]
 [[ ! -e $seed && $(mode var/lib/arca-os2/.seed-applied) == 600 && $(mode var/lib/arca-os2) == 700 ]]
+[[ $(mode var/lib/arca-os2/.esp-seed-installed) == 600 ]]
 grep -Fq '/etc/systemd/network/20-wg0.netdev' "$tmp/log"
 if grep -Fq SYNTHETIC "$tmp/log" "$tmp/err"; then
     printf '%s\n' 'The seed helper logged a seed secret' >&2
@@ -125,6 +126,7 @@ apply
 fresh
 rm -rf "$seed"
 apply
+[[ ! -e $root/var/lib/arca-os2/.esp-seed-installed ]]
 [[ -L $root/etc/arca/node.json && ! -e $root/etc/systemd && -e $root/var/lib/arca-os2/.seed-applied ]]
 
 # A 255-byte unit name stages under a short name; a link to a directory is replaced, not followed.
