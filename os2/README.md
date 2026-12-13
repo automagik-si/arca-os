@@ -265,6 +265,47 @@ printf 'node-a\n' >/mnt/arca-seed/hostname
 umount /mnt
 ```
 
+## GCE and EC2
+
+The host and initrd include Google gVNIC (`gve`) and Amazon ENA (`ena`).
+Package an unbooted GPT seed disk offline with GNU tar, zstd, gdisk, sfdisk,
+Python 3 and coreutils. Use a fresh output directory.
+
+```sh
+scripts/arca-os2/export-cloud.sh --input ArcaOS.raw.zst --target both --out images --profile tpm2
+(cd images && sha256sum -c SHA256SUMS)
+```
+
+The exporter accepts `.raw` and `.raw.zst`. It pads a copy to a whole GiB,
+moves and verifies the backup GPT, then emits a sparse GNU archive containing
+only `disk.raw` for `gce`, a UEFI raw disk for `aws`, or both. Each manifest
+records the disk hash, import settings and Firecracker requirements.
+`--version VERSION` sets the filename stem to `ArcaOS_VERSION`. Otherwise the
+input stem is used. Match `--profile` to the signed image (`tpm2` by default,
+`notpm2` for `no-tpm2-opt-in`). It only labels the export. Provision enough
+disk space for the layout above and match the image's Secure Boot policy.
+
+On the provisioning boot, an installed ESP seed takes precedence
+(`.esp-seed-installed`). Otherwise the cloud service checks DMI before
+any request. Other machines skip metadata without waiting for DHCP.
+On GCE set the instance attribute `arca-seed`. On EC2 supply the same
+JSON as user data. The service requests Google metadata with
+`Metadata-Flavor: Google` or uses EC2 IMDSv2 exclusively.
+
+The `arca-cloud-seed/v1` payload is one UTF-8 JSON object up to 64 KiB
+with numeric `"version": 1`. The only optional fields are `hostname`
+(a single host label), `node` (the node configuration object), `tokens`
+(an object mapping `<id>.hash` to a complete LF-terminated hash record)
+and `ingressPortsNft` (a string of perimeter declarations). Use only
+non-secret configuration and token hashes. Never include plaintext
+credentials or scripts. The ESP limits, checks, modes and staging rules
+above apply. The live hostname and perimeter update before Arca starts.
+
+A successful install, a non-cloud machine, a missing attribute or user
+data (HTTP 404), or empty EC2 user data records `.cloud-seed-applied` in
+`/var/lib/arca-os2/`. A rejected payload installs nothing. The first-boot
+window closes at reboot even on failure.
+
 ## Hardware support
 
 `be2net` covers Emulex OneConnect BE2, BE3, Lancer and Skyhawk adapters and

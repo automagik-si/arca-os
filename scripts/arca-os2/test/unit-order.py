@@ -37,7 +37,7 @@ else:
         link.unlink(missing_ok=True)
         link.symlink_to(f"../{unit}")
     goals = ["multi-user.target"]
-    expect = ["arca-os2-seed.service", "boot.mount", "systemd-sysusers.service", "arca-perimeter.service",
+    expect = ["arca-os2-seed.service", "arca-os2-cloud-seed.service", "boot.mount", "systemd-sysusers.service", "arca-perimeter.service",
               "network-pre.target", "systemd-networkd.service", "systemd-tmpfiles-setup.service", "var-lib-arca.mount",
               "arca.service", "arca-link.service", "arca-console.service"]
 if not goals:

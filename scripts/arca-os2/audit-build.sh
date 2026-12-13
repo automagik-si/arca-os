@@ -49,7 +49,7 @@ zstd -dc "$modules_initrd" | cpio --quiet -it |
 mkdir "$audit_tmp/modules"
 zstd -dc "$modules_initrd" | (cd "$audit_tmp/modules" && cpio --quiet -idm --no-absolute-filenames)
 : >"$build/enterprise-drivers.txt"
-for driver in hpsa tg3 bnx2 bnx2x ixgbe mlx4_core mlx4_en mlx4_ib be2net i40e bnxt_en mgag200; do
+for driver in hpsa tg3 bnx2 bnx2x ixgbe mlx4_core mlx4_en mlx4_ib be2net i40e bnxt_en mgag200 gve ena; do
     module=$(find "$audit_tmp/modules/usr/lib/modules" -type f -size +0c \
         \( -name "$driver.ko" -o -name "$driver.ko.gz" -o -name "$driver.ko.xz" -o -name "$driver.ko.zst" \) \
         -printf '%P\n')
@@ -94,7 +94,7 @@ link_info=$(dump.erofs --path="/${emergency_link#usr/}" "$usr")
 [[ $link_info == *'symlink file'* ]] || die 'EROFS /usr lacks the emergency diagnostics symlink'
 [[ $(dump.erofs --cat --path="/${emergency_link#usr/}" "$usr") == "../${diagnostics##*/}" ]] ||
     die 'EROFS /usr emergency diagnostics symlink has the wrong target'
-for file in usr/lib/arca-os2/{boot-message,emergency-diag,security-profile,apply-update,apply-seed,boot-ok} "$diagnostics"; do
+for file in usr/lib/arca-os2/{boot-message,emergency-diag,security-profile,apply-update,apply-seed,apply-cloud-seed,boot-ok} "$diagnostics"; do
     expected=$(cat "$media/mkosi.extra/$file")
     [[ -n $expected && $(dump.erofs --cat --path="/${file#usr/}" "$usr") == "$expected" ]] ||
         die "EROFS /usr lacks the expected $file"
@@ -111,7 +111,7 @@ check_no_awk() {
         die "$1 requires an awk alternative on a fresh root"
     fi
 }
-for name in security-profile emergency-diag apply-update apply-seed boot-ok enrollment-console link-standalone; do
+for name in security-profile emergency-diag apply-update apply-seed apply-cloud-seed boot-ok enrollment-console link-standalone; do
     script=$(dump.erofs --cat --path="/lib/arca-os2/$name" "$usr") || die "cannot read $name from the EROFS /usr"
     check_no_awk "$name (EROFS)" "$script"
 done

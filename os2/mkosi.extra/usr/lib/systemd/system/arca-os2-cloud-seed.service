@@ -1,0 +1,17 @@
+[Unit]
+Description=Apply Arca OS cloud commissioning data on first boot
+DefaultDependencies=no
+ConditionPathExists=/run/arca-os2/first-boot
+RequiresMountsFor=/var/lib/arca
+Requires=arca-os2-seed.service
+After=arca-os2-seed.service systemd-networkd.service arca-perimeter.service
+Before=arca.service arca-link.service arca-console.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/arca-os2/apply-cloud-seed
+
+[Install]
+WantedBy=multi-user.target

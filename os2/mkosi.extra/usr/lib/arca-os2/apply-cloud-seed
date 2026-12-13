@@ -1,0 +1,128 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Translate arca-cloud-seed/v1 into private files for the ESP seed validator and installer.
+set -eu
+umask 077
+export LC_ALL=C
+lib=${0%/*}
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=boot-message
+. "$lib/boot-message"
+
+root=${ARCA_SEED_ROOT:-}
+state=$root/var/lib/arca-os2
+applied=$state/.cloud-seed-applied
+[ -e "$root/run/arca-os2/first-boot" ] || exit 0
+for marker in "$applied" "$state/.esp-seed-installed"; do
+    if [ -e "$marker" ] || [ -L "$marker" ]; then exit 0; fi
+done
+
+no_seed() {
+    install -d -m 0700 "$state"
+    install -m 0600 /dev/null "$applied"
+    exit 0
+}
+
+dmi=${ARCA_CLOUD_SEED_DMI_DIR:-/sys/class/dmi/id}
+provider=
+for field in sys_vendor product_name bios_vendor board_vendor; do
+    [ -r "$dmi/$field" ] || continue
+    IFS= read -r value <"$dmi/$field" || [ -n "$value" ] || continue
+    case "$value" in
+        Google|'Google Compute Engine') provider=gcp; break ;;
+        'Amazon EC2'|'Amazon Web Services'|EC2) provider=aws; break ;;
+    esac
+done
+[ -n "$provider" ] || no_seed
+
+work=$(mktemp -d "$root/run/arca-os2/cloud-seed.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+base=${ARCA_CLOUD_SEED_IMDS_URL:-http://169.254.169.254}
+payload=$work/payload
+seed=$work/arca-seed
+fail() {
+    boot_message "arca-os2-cloud-seed: $1"
+    exit 1
+}
+
+# Retry connection failures only while networkd is still bringing up the default route.
+request() {
+    attempt=1
+    while :; do
+        rc=0
+        status=$(curl -q --silent --noproxy '*' --proto '=http' --connect-timeout 2 --max-time 5 \
+            --max-redirs 0 --max-filesize 65536 --output "$payload" --write-out '%{http_code}' \
+            --request "$1" --header "$2" "${base%/}$3") || rc=$?
+        case "$rc" in
+            0) return ;;
+            7|28)
+                [ "$attempt" -lt 5 ] && [ -z "$(ip -4 route show default)" ] || break
+                sleep 1
+                attempt=$((attempt + 1))
+                ;;
+            *) break ;;
+        esac
+    done
+    fail 'metadata request failed'
+}
+
+if [ "$provider" = gcp ]; then
+    request GET 'Metadata-Flavor: Google' /computeMetadata/v1/instance/attributes/arca-seed
+else
+    request PUT 'X-aws-ec2-metadata-token-ttl-seconds: 60' /latest/api/token
+    [ "$status" = 200 ] && [ -s "$payload" ] && [ "$(tr -cd '[:graph:]' <"$payload" | wc -c)" -eq "$(wc -c <"$payload")" ] ||
+        fail 'IMDSv2 token request failed'
+    # Keep the session token out of process arguments and logs.
+    { printf 'X-aws-ec2-metadata-token: '; cat "$payload"; printf '\n'; } >"$work/header"
+    request GET "@$work/header" /latest/user-data
+fi
+case "$status" in
+    404) no_seed ;;
+    200) if [ "$provider" = aws ] && [ ! -s "$payload" ]; then no_seed; fi ;;
+    *) fail 'unexpected metadata response' ;;
+esac
+
+# A normal object parse keeps only the last value of a repeated field or token name.
+unique_fields() {
+    jq --stream -ne '
+        [inputs | if length == 1 then .[0][:-1] else .[0] end |
+            select(length == 1 or (length == 2 and .[0] == "tokens"))] |
+        length == (unique | length)' "$payload" >/dev/null 2>&1
+}
+
+# Check key names before using any of them as paths. The shared installer enforces the file grammars.
+size=$(wc -c <"$payload")
+[ "$size" -le 65536 ] && [ "$(tr -d '\000' <"$payload" | wc -c)" -eq "$size" ] || fail 'invalid cloud seed'
+iconv -f UTF-8 -t UTF-8 "$payload" >/dev/null 2>&1 || fail 'invalid cloud seed'
+jq -se '
+    length == 1 and (.[0] |
+        type == "object" and .version == 1 and
+        (keys - ["version","hostname","node","tokens","ingressPortsNft"] == []) and
+        all(.. | strings, (objects | keys[]); index("\u0000") == null) and
+        all(.. | numbers; isfinite and (isnan | not)) and
+        (if has("hostname") then (.hostname | type == "string" and test("\\A[a-z0-9-]+\\z")) else true end) and
+        (if has("node") then (.node | type == "object") else true end) and
+        (if has("ingressPortsNft") then (.ingressPortsNft | type == "string") else true end) and
+        (if has("tokens") then (.tokens | type == "object" and
+            all(to_entries[]; (.key | test("\\A[a-z0-9][a-z0-9-]{0,63}\\.hash\\z")) and (.value | type == "string")))
+         else true end)
+    )' "$payload" >/dev/null 2>&1 || fail 'invalid cloud seed'
+unique_fields || fail 'ambiguous cloud seed'
+
+mkdir "$seed"
+jq -r 'keys[]' "$payload" >"$work/keys"
+while IFS= read -r key; do
+    case "$key" in
+        hostname) jq -r '.hostname' "$payload" >"$seed/hostname" ;;
+        node) jq -c '.node' "$payload" >"$seed/node.json" ;;
+        ingressPortsNft) jq -j '.ingressPortsNft' "$payload" >"$seed/ingress-ports.nft" ;;
+        tokens)
+            mkdir "$seed/tokens"
+            jq -r '.tokens | keys[]' "$payload" >"$work/names"
+            while IFS= read -r name; do
+                jq -j --arg name "$name" '.tokens[$name]' "$payload" >"$seed/tokens/$name"
+            done <"$work/names"
+            ;;
+    esac
+done <"$work/keys"
+"$lib/apply-seed" --cloud "$seed" >/dev/null 2>&1 || fail 'cloud commissioning failed'
