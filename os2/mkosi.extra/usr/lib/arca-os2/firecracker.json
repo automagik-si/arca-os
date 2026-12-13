@@ -4,6 +4,7 @@
   "jails": "/var/lib/arca-engine/jails",
   "store": "/var/lib/arca-engine/store",
   "images": "/usr/share/arca/firecracker",
+  "workspaceStorage": "local",
   "uidBase": 100000,
   "gid": 874
 }
