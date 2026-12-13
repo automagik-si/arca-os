@@ -1,18 +1,60 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 set -eu
+export LC_ALL=C
 
-jq -r '"Security profile: \(.profile), encryption \(.encryption)",
-    "Secure Boot: \(.secure_boot) (\(.secure_boot_profile // "required"))", "Verity: \(.verity)", ("Warning: " + .warnings[])' \
-    /run/arca-os/security-profile.json 2>/dev/null || printf '%s\n' 'Security profile: unavailable'
-printf '\nArca OS 2 enrollment\nPress Enter to request the first-passkey setup code.\n'
-while IFS= read -r _; do
-    if result=$(runuser -u arca -- /usr/local/bin/arca setup-code --config /etc/arca/node.json 2>/dev/null); then
+security_profile=${ARCA_CONSOLE_SECURITY_PROFILE:-/run/arca-os/security-profile.json}
+node_config=${ARCA_CONSOLE_NODE_CONFIG:-/etc/arca/node.json}
+arca_cmd=${ARCA_CONSOLE_ARCA:-/usr/local/bin/arca}
+runuser_cmd=${ARCA_CONSOLE_RUNUSER:-runuser}
+qrencode_cmd=${ARCA_CONSOLE_QRENCODE:-qrencode}
+pair_tries=${ARCA_CONSOLE_PAIR_TRIES:-15}
+pair_delay=${ARCA_CONSOLE_PAIR_DELAY:-1}
+
+print_link_pair() {
+    result=$("$runuser_cmd" -u arca -- "$arca_cmd" link pair --config "$node_config" 2>/dev/null) || return 1
+    link=$(printf '%s\n' "$result" | jq -er '
+        select((.name | type == "string") and (.endpointId | type == "string")) |
+        .link | select(type == "string" and startswith("arca://pair?"))') || return 1
+    printf '%s\n' "$result" | jq -er '"Node: " + .name, "Endpoint ID: " + .endpointId' || return 1
+    printf 'Pairing link: %s\n' "$link"
+    "$qrencode_cmd" -t ANSIUTF8 "$link" || printf '%s\n' 'QR unavailable. Use the pairing link above.'
+}
+
+print_setup_code() {
+    if result=$("$runuser_cmd" -u arca -- "$arca_cmd" setup-code --config "$node_config" 2>/dev/null); then
         printf '%s\n' "$result" | jq -r '"Setup code: " + .code + "\nApproval page: " + .page'
         page=$(printf '%s\n' "$result" | jq -er .page)
-        qrencode -t ANSIUTF8 "$page"
+        "$qrencode_cmd" -t ANSIUTF8 "$page"
     else
         printf '%s\n' 'Setup code unavailable. Check that Arca is up and awaiting its first passkey.'
     fi
-    printf '\nPress Enter to request a new code.\n'
+}
+
+jq -r '"Security profile: \(.profile), encryption \(.encryption)",
+    "Secure Boot: \(.secure_boot) (\(.secure_boot_profile // "required"))", "Verity: \(.verity)", ("Warning: " + .warnings[])' \
+    "$security_profile" 2>/dev/null || printf '%s\n' 'Security profile: unavailable'
+printf '\nArca OS 2 enrollment\n'
+menu="Press 'p' for a node link pairing code, or 's' / Enter for a passkey setup code."
+unavailable="Node link pairing unavailable. Press 'p' to try again."
+prompt='Press Enter to request the first-passkey setup code.'
+if jq -e '(.link != null) or (.fleet.enabled == true)' "$node_config" >/dev/null 2>&1; then
+    prompt=$menu
+    while [ "$pair_tries" -gt 0 ]; do
+        if print_link_pair; then break; fi
+        pair_tries=$((pair_tries - 1))
+        if [ "$pair_tries" -gt 0 ]; then sleep "$pair_delay"; fi
+    done
+    if [ "$pair_tries" -eq 0 ]; then printf '%s\n' "$unavailable"; fi
+fi
+
+printf '%s\n' "$prompt"
+while IFS= read -r choice; do
+    choice=$(printf '%s\n' "$choice" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    case "$choice" in
+        p | P) print_link_pair || printf '%s\n' "$unavailable" ;;
+        '' | s | S) print_setup_code ;;
+        *) printf '%s\n' "$menu"; continue ;;
+    esac
+    printf '\n%s\n' "$prompt"
 done

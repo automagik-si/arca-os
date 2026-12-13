@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+
+jq -e '(.link != null) and ((.fleet.enabled // false) | not)' \
+    "${ARCA_NODE_CONFIG:-/etc/arca/node.json}" >/dev/null 2>&1 || exit 1
