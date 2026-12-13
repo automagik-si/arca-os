@@ -102,6 +102,11 @@ assert "runuser -u arca -- curl -q --silent --max-time 1 --unix-socket /run/arca
 assert "/root" not in config(os2 / "repart.d/30-root.conf", "Partition")["MakeDirectories"].split()
 tmpfiles = (os2 / "mkosi.extra/usr/lib/tmpfiles.d/arca.conf").read_text().splitlines()
 assert {"d /root 0700 root root -", "z /root 0700 root root -"} <= set(tmpfiles)
+jail_rules = [line for line in tmpfiles if line.split()[1:2] == ["/var/lib/arca-engine/jails"]]
+assert sorted(jail_rules) == [
+    "d /var/lib/arca-engine/jails 0750 root arca -",
+    "z /var/lib/arca-engine/jails 0750 root arca -",
+], jail_rules
 assert provision.index("/usr/lib/arca-os2/security-mode") < provision.index("systemd-repart --dry-run=no")
 assert 'SYSTEMD_REPART_MKFS_OPTIONS_XFS="-K -m reflink=1,crc=1"' in provision
 assert "efivars/SecureBoot" not in provision
@@ -987,13 +992,16 @@ rm "$tmp/ingress-ports.nft"
 perimeter reload | grep -Fq 'perimeter is closed'
 grep -Fxq 'flush set inet arca_perimeter fabric_udp' "$tmp/nft-calls"
 sed "s|/usr/lib/arca-os2/nftables/|$lib/nftables/|" "$lib/perimeter" >"$tmp/perimeter-validate"
-# tmpfiles tightens a /root that provisioning left at 0755 and keeps /etc at 0755.
+# Simulate an upgrade that preserves the old root-only jails directory.
 if [[ $(id -u) == 0 ]]; then
     tf=$tmp/tmpfiles-root
+    jails=$tf/var/lib/arca-engine/jails
     install -d -m 0755 "$tf/etc" "$tf/root"
-    printf '%s\n' 'root:x:0:0::/root:/bin/sh' 'arca:x:900:900::/var/lib/arca:/usr/sbin/nologin' >"$tf/etc/passwd"
-    printf '%s\n' 'root:x:0:' 'arca:x:900:' >"$tf/etc/group"
+    install -d -m 0700 -o 0 -g 0 "$jails"
+    printf '%s\n' 'root:x:0:0::/root:/bin/sh' 'arca:x:900:874::/var/lib/arca:/usr/sbin/nologin' >"$tf/etc/passwd"
+    printf '%s\n' 'root:x:0:' 'arca:x:874:' >"$tf/etc/group"
     systemd-tmpfiles --root="$tf" --create "$repo/os2/mkosi.extra/usr/lib/tmpfiles.d/arca.conf"
+    [[ $(stat -c '%a %u:%g' "$jails") == '750 0:874' ]]
     [[ $(stat -c '%a %u:%g' "$tf/root") == '700 0:0' && $(stat -c '%a %u:%g' "$tf/etc") == '755 0:0' ]]
 fi
 
