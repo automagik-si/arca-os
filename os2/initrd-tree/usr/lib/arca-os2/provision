@@ -7,6 +7,8 @@ export LC_ALL=C
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=boot-message
 . "${0%/*}/boot-message"
+# shellcheck source-path=SCRIPTDIR source=drives
+. "${0%/*}/drives"
 
 die() { boot_message "arca-os2-provision: $*"; exit 1; }
 valid_uuid() { printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'; }
@@ -128,9 +130,10 @@ part() {
 repart() {
     # MakeDirectories= honours the umask; /etc and /var must stay world-readable.
     if (umask 022
+        # In an initrd, repart looks for CopyBlocks= sources under /sysroot unless the root is given.
         # Repart has already discarded the new partitions before formatting them.
         PATH="/usr/lib/arca-os2/mkfs:$PATH" SYSTEMD_REPART_MKFS_OPTIONS_XFS="-K -m reflink=1,crc=1" \
-            systemd-repart --dry-run=no --empty=refuse "$@" "$disk"); then
+            systemd-repart --dry-run=no --empty=refuse --root=/ --seed=random "$@" "$disk"); then
         return
     else
         die "systemd-repart failed (exit $?); check boot journal"
@@ -171,21 +174,28 @@ install_from_usb() {
     marker=$(tr -d '\r' <"$esp_probe/arca-installer") || die 'cannot read the installer marker'
     umount "$esp_probe" || die 'cannot release the ESP'
 
-    # A mistyped target must never turn into automatic selection.
+    # A mistyped target must never turn into automatic selection; a serial or several settings follow the strict file rules.
     marker=$(printf '%s\n' "$marker" | grep -Ev '^[[:space:]]*(#.*)?$') ||
         [ $? -eq 1 ] || die 'cannot read the installer marker'
+    erase=
     case "$marker" in
         '') target= ;;
-        *..* | *"
-"*) die 'invalid installer marker' ;;
+        *..*) die 'invalid installer marker' ;;
+        *"
+"* | target=[!/]*)
+            printf '%s\n' "$marker" >/run/arca-os2/installer || die 'cannot read the installer marker'
+            check_drive_config /run/arca-os2/installer target || die "invalid installer marker: $problem"
+            target=$(config_value /run/arca-os2/installer target)
+            erase=$(config_value /run/arca-os2/installer erase)
+            ;;
         target=/dev/disk/by-id/?* | target=/dev/disk/by-path/?*) target=${marker#target=} ;;
-        *) die 'installer marker needs target=/dev/disk/by-id/NAME or target=/dev/disk/by-path/NAME' ;;
+        *) die 'installer marker needs target=SERIAL, target=/dev/disk/by-id/NAME or target=/dev/disk/by-path/NAME' ;;
     esac
     transport=$(lsblk -dnro TRAN "$disk") || die 'cannot read the installer disk transport'
     [ "$transport" = usb ] || die 'installer marker found on a disk that is not USB'
-    if [ -n "$target" ]; then
-        udevadm wait --timeout=30 "$target" || die "installer target $target not found"
-    fi
+    case "$target" in
+        /*) udevadm wait --timeout=30 "$target" || die "installer target $target not found" ;;
+    esac
     # Count only once the target is there: waiting for it can bring up an installed disk.
     udevadm settle --timeout=30 || die 'could not settle installer disk discovery'
     # All images share one ESP identity, so only the USB disk may carry it.
@@ -193,26 +203,37 @@ install_from_usb() {
     holders=$(printf '%s\n' "$inventory" | sed -nE "s/^([^[:space:]]+)[[:blank:]]+${uuid}[[:blank:]]*$/\\1/Ip")
     [ "$holders" = "$usb_esp" ] || die 'another disk already holds Arca OS 2; erase or unplug it before installing'
 
-    named=$target
-    if [ -n "$named" ]; then
-        target=$(readlink -f "$target") || die 'cannot resolve the installer target'
-    else
-        # TRAN comes last because it is empty for some controllers.
-        inventory=$(lsblk -dnpo NAME,TYPE,RM,TRAN) || die 'cannot enumerate installer disks'
-        target=$(printf '%s\n' "$inventory" | while read -r dev type removable transport; do
-            if [ "$type" = disk ] && [ "$removable" = 0 ] && [ "$transport" != usb ] && [ "$dev" != "$disk" ]; then
-                printf '%s\n' "$dev"
-            fi
-        done)
-        case "$target" in
-            '') die 'installer found no internal target disk' ;;
-            *"
+    # A path is consent to overwrite the disk it names; a serial needs erase= for that.
+    named=$target serial='' consent=$erase
+    case "$named:$erase" in
+        :)
+            # TRAN comes last because it is empty for some controllers.
+            inventory=$(lsblk -dnpo NAME,TYPE,RM,TRAN) || die 'cannot enumerate installer disks'
+            target=$(printf '%s\n' "$inventory" | while read -r dev type removable transport; do
+                if [ "$type" = disk ] && [ "$removable" = 0 ] && [ "$transport" != usb ] && [ "$dev" != "$disk" ]; then
+                    printf '%s\n' "$dev"
+                fi
+            done)
+            case "$target" in
+                '') die 'installer found no internal target disk' ;;
+                *"
 "*) die 'installer found several internal disks; set target= in arca-installer' ;;
-        esac
-    fi
+            esac
+            ;;
+        /*:)
+            consent=$named
+            target=$(readlink -f "$target") || die 'cannot resolve the installer target'
+            ;;
+        *)
+            resolve_drive "$named" || die "installer target: $problem"
+            target=$drive
+            [ -z "$erase" ] || [ "$erase" = "$serial" ] || die "erase= names $erase but the installer target is $serial"
+            ;;
+    esac
     [ -b "$target" ] && [ "$target" != "$(readlink -f "$disk")" ] || die "invalid installer target $target"
     type=$(lsblk -dnro TYPE "$target") || die "cannot inspect installer target $target"
     [ "$type" = disk ] || die "installer target $target is not a whole disk"
+    drive_idle "$target" || die "installer target ${serial:-$target}: $problem"
     # A GPT is only valid at the sector size it was written for.
     sector=$(lsblk -dnro LOG-SEC "$disk") || die 'cannot read the installer sector size'
     target_sector=$(lsblk -dnro LOG-SEC "$target") || die 'cannot read the target sector size'
@@ -255,7 +276,7 @@ GEOMETRY
                 reusable=true
             fi
             ;;
-        # A disk that was erased by name needs its name again.
+        # A disk that was erased by consent needs that consent again.
         "$progress, named target") ;;
         *)
             # Ask the disk too: its table may be there before udev reports it.
@@ -264,14 +285,18 @@ GEOMETRY
             fi
             ;;
     esac
-    [ -n "$named" ] || $reusable || both_ends "$target" "$capacity" tr -dc '\0' ||
-        die "internal disk $target is not blank; set target= in arca-installer to overwrite it"
+    if [ -z "$consent" ] && ! $reusable; then
+        [ -z "$serial" ] || drive_empty "$target" ||
+            die "installer target $serial: $problem; add erase=$serial to arca-installer to erase it"
+        both_ends "$target" "$capacity" tr -dc '\0' ||
+            die "internal disk $target is not blank; set target= in arca-installer to overwrite it"
+    fi
     boot_message "Arca OS 2 installer: erasing $target ($(lsblk -dno SIZE,MODEL "$target")) in 5 seconds; unplug the USB disk to stop."
     sleep 5
     [ -b "$disk" ] || die 'installation cancelled; nothing was written'
     extend_start || die 'could not extend the installer time limit; nothing was written'
     failed="failed to write Arca OS 2 to $target; boot the USB disk again to retry"
-    printf '%s' "$progress${named:+, named target}" | write_target "$sector" bs="$sector" conv=sync || die "$failed"
+    printf '%s' "$progress${consent:+, named target}" | write_target "$sector" bs="$sector" conv=sync || die "$failed"
     write_target $((end - 1048576)) if="$disk" bs=4M iflag=fullblock,count_bytes,skip_bytes oflag=seek_bytes \
         skip=1048576 seek=1048576 count=$((end - 1048576)) || die "$failed"
     # The copy has no partition table yet, so map its ESP to remove the marker.
@@ -299,6 +324,8 @@ GEOMETRY
 case "$numbers" in
     '1 2 3 4')
         install_from_usb
+        # Both layouts copy this marker into the storage pool partition.
+        dd if=/dev/zero of=/run/arca-os2/blank bs=1M count=1 status=none || die 'cannot create the blank pool marker'
         if $tpm2; then
             pcr_key=/run/systemd/tpm2-pcr-public-key.pem
             [ -s "$pcr_key" ] || pcr_key=/.extra/tpm2-pcr-public-key.pem
@@ -311,11 +338,12 @@ case "$numbers" in
         fi
         udevadm settle --timeout=30 || die 'could not settle provisioned device discovery'
         layout
-        [ "$numbers" = '1 2 3 4 5 6 7 8 9 10' ] && [ -b "$(part 10)" ] || die 'provisioning did not create the data volumes'
+        [ "$numbers" = '1 2 3 4 5 6 7 8 9 10 11' ] && [ -b "$(part 10)" ] && [ -b "$(part 11)" ] ||
+            die 'provisioning did not create the data volumes'
         # Only the boot that created the data volumes may apply the ESP commissioning seed.
         : >/run/arca-os2/first-boot
         ;;
-    # A provisioned disk; partitions beyond 10 belong to the operator.
+    # A provisioned disk; storage-pools checks partition 11, and older disks or operator partitions stay as they are.
     '1 2 3 4 5 6 7 8 9 10' | '1 2 3 4 5 6 7 8 9 10 '*) ;;
     *) die "unexpected boot disk layout: partitions ${numbers:-none}" ;;
 esac

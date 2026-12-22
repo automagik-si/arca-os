@@ -40,6 +40,7 @@ sed -e "s|/sys/firmware|$tmp/sys/firmware|g; s|/run/|$tmp/run/|g; s|/usr/lib/arc
     -e "s|/dev/disk/by-|$tmp/dev/disk/by-|g; s|/dev/mapper/arca-install|$tmp/dev/mapper/arca-install|g; s|/proc/cmdline|$tmp/cmdline|" \
     -e 's/\[ -b /[ -e /g' "$lib/provision" >"$tmp/provision"
 sed -e "s|/dev/|$tmp/dev/|g" -e 's/\[ -c /[ -f /g; s/>"\$terminal"/>>"$terminal"/' "$lib/boot-message" >"$tmp/boot-message"
+sed "s|/dev/disk/by-|$tmp/dev/disk/by-|g" "$lib/drives" >"$tmp/drives"
 touch "$tmp/cmdline" "$tmp/dev/tty0" "$tmp/dev/console"
 ln -s "$tmp/part1" "$tmp/dev/disk/by-partuuid/$uuid"
 ln -s "$tmp/part2" "$tmp/dev/disk/by-partuuid/$usr_uuid"
@@ -72,18 +73,23 @@ case "\$*" in
     '-bdnro SIZE $tmp/target') cat "$tmp/target-size" ;;
     '-dno SIZE,MODEL $tmp/target') echo '1T Fixture' ;;
     '-bdnro START,SIZE $tmp/part1') echo '2048 1048576' ;;
+    '-dnrpo NAME,TYPE,SERIAL') cat "$tmp/serials" ;;
+    '-nrpo NAME,TYPE,MOUNTPOINTS $tmp/target') cat "$tmp/target-users" ;;
+    '-nrpo NAME $tmp/target') echo "$tmp/target" ;;
     -nrpo*) [ ! -e "$tmp/lsblk-fails" ] || exit 32; cat "$tmp/layout" ;;
     *) exit 1 ;;
 esac
 EOF
-# systemd-repart creates partitions 5 to 10 unless told to fail.
+# systemd-repart creates partitions 5 to 11 unless told to fail.
 cat >"$stub/systemd-repart" <<EOF
 #!/bin/sh
 echo repart >>"$tmp/calls"
 umask >"$tmp/repart-umask"
 [ "\$SYSTEMD_REPART_MKFS_OPTIONS_XFS" = '-K -m reflink=1,crc=1' ] || exit 1
+[ "\$(stat -c %s "$tmp/run/arca-os2/blank")" = 1048576 ] || exit 1
+case " \$* " in *' --root=/ --seed=random '*) ;; *) exit 1 ;; esac
 if [ -e "$tmp/repart-fails" ]; then echo 'SENSITIVE_MARKER_9999' >&2; exit 13; fi
-for n in 5 6 7 8 9 10; do echo "$tmp/part\$n \$n" >>"$tmp/layout"; : >"$tmp/part\$n"; done
+for n in 5 6 7 8 9 10 11; do echo "$tmp/part\$n \$n" >>"$tmp/layout"; : >"$tmp/part\$n"; done
 EOF
 # Model a failed read even when the fixture runs with privileged filesystem access.
 cat >"$stub/od" <<EOF
@@ -141,7 +147,11 @@ echo "\$*" >>"$tmp/notify"
 [ ! -e "$tmp/notify-limit" ] || [ "\$(wc -l <"$tmp/notify")" -le "\$(cat "$tmp/notify-limit")" ]
 EOF
 printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>\"$tmp/systemctl\"" >"$stub/systemctl"
-printf '%s\n' '#!/bin/sh' 'exit 0' >"$stub/blockdev"
+cat >"$stub/blockdev" <<EOF
+#!/bin/sh
+case "\$1 \$2" in "--getsize64 $tmp/target") cat "$tmp/target-size" ;; esac
+EOF
+printf '%s\n' '#!/bin/sh' "cat \"$tmp/target-signature\"" >"$stub/wipefs"
 printf '%s\n' '#!/bin/sh' "echo \"modprobe \$*\" >>\"$tmp/mounts\"" >"$stub/modprobe"
 printf '%s\n' '#!/bin/sh' 'exit 1' >"$stub/cryptsetup"
 cat >"$stub/dmsetup" <<EOF
@@ -386,6 +396,9 @@ installer() {
     echo 2048 >"$tmp/first-start"
     printf '%s\n' "$tmp/disk " "$tmp/part1 $uuid" "$tmp/target " >"$tmp/uuids"
     printf '%s\n' "$tmp/disk disk 0 usb" "$tmp/target disk 0 nvme" "$tmp/stick disk 0 usb" "$tmp/card disk 1 " "$tmp/loop loop 0 " >"$tmp/disks"
+    printf '%s\n' "$tmp/disk disk SEED0001" "$tmp/target disk TARGET.01" "$tmp/other disk OTHER0001" >"$tmp/serials"
+    printf '%s disk \n' "$tmp/target" >"$tmp/target-users"
+    : >"$tmp/target-signature"
 }
 put() { printf 'data' | dd of="$tmp/target" bs=1 seek="$1" conv=notrunc status=none; }
 mark() { printf 'arca-os2 copy in progress' | dd of="$tmp/target" conv=notrunc status=none; }
@@ -580,5 +593,110 @@ rm "$tmp/umounts"
 run 1 2 3 4
 echo "target=$by_id" >"$tmp/marker"
 installs
+
+# A serial names the target too. It never overwrites anything without erase=, and every check above still applies.
+set_marker() { tr ' ' '\n' <<<"$1" >"$tmp/marker"; }
+installer
+printf '# spare drive\ntarget=TARGET.01\n' >"$tmp/marker"
+installs
+for consent in 'target=TARGET.01 erase=TARGET.01' "target=$by_id erase=TARGET.01"; do
+    installer
+    target_holds_data
+    set_marker "$consent"
+    installs
+done
+while IFS='|' read -r body reason; do
+    installer
+    set_marker "$body"
+    leaves_target "$reason"
+done <<CASES
+erase=TARGET.01|installer marker needs target=
+target=/dev/nvme0n1|installer marker needs target=
+target=nvme0n1|invalid installer marker: target= must name a drive
+target=$by_id-part1 erase=TARGET.01|invalid installer marker: target= must name a drive
+target=TARGET.01 target=OTHER0001|invalid installer marker: repeated key
+target=TARGET.01 force=yes|invalid installer marker: unknown key
+target=TARGET.01 erase=TARGET.01 run=2|invalid installer marker: unknown key
+target=TARGET.01 erase=OTHER0001|invalid installer marker: erase= must repeat
+target=$by_id erase=OTHER0001|erase= names OTHER0001 but the installer target is TARGET.01
+target=TARGETX01|installer target: no drive matches TARGETX01
+target=MISSING01|installer target: no drive matches MISSING01
+target=SEED0001|invalid installer target $tmp/disk
+CASES
+installer
+echo part >"$tmp/target-type"
+echo "target=$by_id" >"$tmp/marker"
+leaves_target "installer target $tmp/target is not a whole disk"
+installer
+set_marker 'target=TARGET.01'
+printf '%s disk TARGET.01\n' "$tmp/clone" >>"$tmp/serials"
+leaves_target 'installer target: several drives report the serial TARGET.01'
+# Consent never covers a disk in use, of another sector size or too small.
+for body in 'target=TARGET.01 erase=TARGET.01' "target=$by_id"; do
+    installer
+    set_marker "$body"
+    printf '%s disk \n%s part /mnt\n' "$tmp/target" "$tmp/target1" >"$tmp/target-users"
+    leaves_target 'installer target '
+    grep -Fq "$tmp/target is in use" "$tmp/log"
+    installer
+    set_marker "$body"
+    echo 4096 >"$tmp/target-sector"
+    leaves_target "installer target $tmp/target has a different sector size"
+    installer
+    set_marker "$body"
+    echo 7340031 >"$tmp/target-size"
+    leaves_target "installer target $tmp/target is smaller than"
+done
+installer
+set_marker 'target=TARGET.01'
+printf 'LVM2_member\n' >"$tmp/target-signature"
+leaves_target "installer target TARGET.01: $tmp/target already carries LVM2_member; add erase=TARGET.01"
+# DRBD keeps its metadata at the end of the drive, where wipefs reports nothing.
+installer
+set_marker 'target=TARGET.01'
+put $((size - 4096))
+leaves_target "installer target TARGET.01: $tmp/target is not blank; add erase=TARGET.01"
+# A medium left in place never installs over its own finished work, even with a consent.
+for body in 'target=TARGET.01' 'target=TARGET.01 erase=TARGET.01'; do
+    installer
+    set_marker "$body"
+    installs
+    run 1 2 3 4
+    cp "$tmp/pristine/disk" "$tmp/disk"
+    printf '%s\n' "$tmp/target1 $uuid" >>"$tmp/uuids"
+    leaves_target 'another disk already holds Arca OS 2'
+    installer
+    set_marker "$body"
+    printf 'label: gpt\nstart=2048, size=2048, uuid=%s\n' "$uuid" | sfdisk -q "$tmp/target"
+    leaves_target "installer target $tmp/target already holds Arca OS 2"
+done
+# An interrupted copy starts over with the same marker; without the consent it was given, it does not.
+for body in 'target=TARGET.01' 'target=TARGET.01 erase=TARGET.01'; do
+    installer
+    set_marker "$body"
+    echo '2 error' >"$tmp/stop-at"
+    provision
+    if blkid -p -s PTTYPE "$tmp/target"; then exit 1; fi
+    rm "$tmp"/{stop-at,umounts}
+    if [[ $body == *erase=* ]]; then
+        run 1 2 3 4
+        set_marker 'target=TARGET.01'
+        leaves_target "installer target TARGET.01: $tmp/target is not blank; add erase=TARGET.01"
+        rm "$tmp/umounts"
+        set_marker "$body"
+    fi
+    run 1 2 3 4
+    installs
+done
+# The installed drive carries no marker, so it provisions itself; one that does carry it is refused.
+installer
+echo nvme >"$tmp/transport"
+rm "$tmp/marker"
+provision
+[[ $(cat "$tmp/calls") == repart && -e $tmp/run/arca-os2/first-boot ]]
+installer
+echo nvme >"$tmp/transport"
+set_marker 'target=SEED0001'
+leaves_target 'installer marker found on a disk that is not USB'
 
 printf '%s\n' 'Provisioning gate tests passed'

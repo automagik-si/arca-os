@@ -84,12 +84,27 @@ resolves the ESP's parent using the UEFI boot-loader device UUID. If firmware
 does not expose that variable, the initrd uses the signed UKI's `usrhash=` to
 identify a unique A or B slot and find the ESP on that same disk. It appends
 the 3 GiB B slot and its verity partitions and creates the encrypted root,
-state and engine partitions exclusively on that parent. Provision
-using a target large enough for the 8 GiB root, 64 GiB state, 200 GiB minimum
-engine, and the ESP and two `/usr` slots. Equal repart weight and padding
-weight give the engine half of the remaining space when the disk is large
-enough. Padding remains unallocated. Rehearsal reduces state and the engine
-minimum to 4 GiB each.
+state, engine and storage pool partitions exclusively on that parent:
+
+| Partition | Size |
+| --- | --- |
+| 1 ESP, 2-4 `/usr` A, 5-7 `/usr` B | about 7.5 GiB |
+| 8 `root` | 8 GiB |
+| 9 `arca-state` | 64 GiB |
+| 10 `arca-engine`, XFS for images, jails and snapshots | 200 to 1536 GiB |
+| 11 `arca-pool0`, see Storage pools | all remaining space, at least 8 GiB |
+
+The system drive needs at least 288 GiB. The engine gets about three quarters of the space
+beyond the fixed partitions, within its bounds: 610 GiB on a 960 GB drive,
+1281 GiB on 1.92 TB, 1536 GiB from about 2.3 TB. **The engine cannot grow after
+installation**, because the pool follows it. Decide its size before building
+with `SizeMinBytes`, `SizeMaxBytes` and `Weight` in
+`repart.d/50-arca-engine.conf`. Disks installed by earlier images keep their
+ten partitions and boot unchanged, without a storage pool. Rehearsal reduces
+state and the engine to 4 GiB each and the pool minimum to 1 GiB.
+
+Write the seed disk straight to the drive from rescue Linux, or let it copy
+itself from a USB or virtual USB disk, see [USB installer](#usb-installer).
 
 Both production and rehearsal use 1 MiB verity signature slots. This leaves
 room for the 16 KiB signature partition mkosi produces and meets the 4 MiB
@@ -122,34 +137,40 @@ copied too and also stays on the USB disk, so erase that disk afterwards if
 the seed holds secrets.
 
 An empty marker selects the only internal disk, and only if that disk is
-blank: its first and last 16 MiB must read back as zeros. To overwrite a disk
-that holds data, or to choose between several, name it by a stable path. This
-is the only setting the marker accepts:
+blank: its first and last 16 MiB must read back as zeros, where DRBD and RAID
+metadata hide too. To choose between several disks, name one by the serial
+`lsblk -dno SERIAL` prints. To overwrite a disk that holds data, repeat its
+serial as consent:
+
+```text
+target=SERIAL
+erase=SERIAL
+```
+
+A stable path also names the disk, and is consent by itself to overwrite it:
 
 ```text
 target=/dev/disk/by-id/nvme-EXAMPLE
 ```
 
-`/dev/disk/by-path/` also works. Kernel names such as `/dev/sda` are refused
-because they can change between boots. The installer stops before its first
-write if
+`/dev/disk/by-path/` works the same way. With `erase=` next to a `by-id` path,
+the serial must match too. Kernel names such as `/dev/sda` are refused because
+they can change between boots. The installer stops before its first write if
 
 - the marker holds anything else, or sits on a disk that is not USB
 - another disk already holds Arca OS 2, since all images share one ESP
   identity. The machine then either stops or boots that disk. Erase or unplug
-  it first
-- the target is a partition or the USB disk itself, uses a different logical
-  sector size, or is smaller than the provisioned layout
+  it first. `erase=` does not override this, so a USB disk left in place never
+  installs twice
+- two disks report the serial, or the target is in use, is a partition or the
+  USB disk itself, uses a different logical sector size, or is smaller than the
+  provisioned layout
 - the USB disk is unplugged during the five-second countdown
 
 If the copy fails or loses power part way, boot the USB disk again to start
-over. A target that was named must still be named in the marker. Until the
-last write, the target's first sector holds a copy in progress mark instead of
+over. A target that was named by path or with `erase=` must still be named that
+way in the marker. Until the last write, the target's first sector holds a copy in progress mark instead of
 a partition table, so the machine cannot boot from it.
-
-After six minutes the console also shows an emergency mode notice, because the
-root disk does not exist yet. The installer keeps running: wait for the message
-that asks for the USB disk to be unplugged.
 
 ## Encryption profiles
 
@@ -162,12 +183,13 @@ cannot be chosen at boot. Nothing selects the opt-in profile automatically.
 - `no-tpm2-opt-in` still seals every volume with TPM 2.0 when the host has
   a TPM 2.0 device. A TPM without the SHA-256 bank stops provisioning, as in
   the default profile. Only a host without a TPM 2.0 device gets unencrypted
-  root, state and XFS reflink engine volumes, created from
+  root, state, engine and pool volumes, created from
   `repart-no-tpm2.d`, which adds `Encrypt=off` drop-ins to the same layout.
   The initrd maps them with dm-linear under the usual `/dev/mapper` names. A
   disk that mixes encrypted and unencrypted volumes is refused. If a TPM 2.0
   device appears later, unencrypted volumes are refused until the disk is
-  reprovisioned and sealed.
+  reprovisioned and sealed, so leave the TPM off in the firmware of a host
+  installed without one.
 
 The opt-in profile keeps the signed UKI, the signed dm-verity `/usr`, A/B
 rollback, the locked root account and the absence of SSH, shells and package
@@ -229,6 +251,19 @@ recovery key and re-enroll, or reprovision. `publish-build.sh` records the
 profile in `.secure-boot-profile`, treats older trees as `required`, and
 refuses to publish the other profile to the same tree.
 
+A `required` image needs no TPM and combines with `no-tpm2-opt-in`. Before its
+first boot the firmware must be in Setup Mode, so that systemd-boot can enroll
+the PK, KEK, DB and DBX of the build CA from `loader/keys/auto` on the ESP, or
+must already enforce Secure Boot with those keys. The UKI is signed with that
+CA's DB key. Option ROMs of network and storage cards must be covered by DB as
+well. See `doc/reference/arca-secure-boot.md`.
+
+A host installed with `no-secure-boot-opt-in` can turn Secure Boot on later
+without reinstalling: its UKI is already signed and its ESP carries the keys.
+Put the firmware in Setup Mode and choose the enrollment entry in the
+systemd-boot menu. Unencrypted volumes are not bound to PCR 7 and open as
+before. Volumes sealed to a TPM need their recovery keys once.
+
 ### Unlock hooks
 
 The initrd runs executables in `/usr/lib/arca-os/unlock-hook.d/` in lexical
@@ -254,6 +289,7 @@ root of the seed disk's ESP, which the image mounts at `/boot`:
 | `ingress-ports.nft` | 16 KiB | `/etc/arca-os/ingress-ports.nft`, `0644 root:root` |
 | `node.json` | 64 KiB | `/etc/arca/node.json`, `0640 root:arca`, replacing the image link |
 | `hostname` | 256 bytes | `/etc/hostname`, `0644 root:root` |
+| `storage.conf` | 1 KiB | `/etc/arca-os/storage.conf`, `0644 root:root` |
 | `tokens/<id>.hash` | 4 KiB per file | `/var/lib/arca/tokens/<id>.hash`, `0400 arca:arca` |
 
 Every entry is optional. Each whole network file name matches
@@ -287,7 +323,7 @@ hold a WireGuard private key.
 The ESP is outside the verified image, so the seed is read on one boot only.
 The initrd writes `/run/arca-os2/first-boot` only on the boot that creates
 the data volumes: the partition listing must succeed, the disk must hold
-exactly the four seed partitions, and partitions 5 to 10 must exist after
+exactly the four seed partitions, and partitions 5 to 11 must exist after
 `systemd-repart`. A failed listing or any other layout stops the boot without
 opening the window. The helper also exits without reading the ESP once
 `/var/lib/arca-os2/.seed-applied` exists. A first boot with no seed writes
@@ -295,7 +331,8 @@ that marker too. A rejected seed writes no marker, but the window still
 closes at the next reboot, so fix the seed and reflash. A seed placed on the
 ESP after the first boot is never applied.
 
-Example, from rescue Linux with the ESP mounted at `/mnt`:
+Example, from rescue Linux with the ESP mounted at `/mnt`. Match interfaces by
+the permanent MAC address of the network function, never by name:
 
 ```sh
 mkdir -p /mnt/arca-seed/network
@@ -312,6 +349,7 @@ DNS=192.0.2.53
 EOF
 printf 'add element inet arca_perimeter ingress_tcp { 443 }\n' >/mnt/arca-seed/ingress-ports.nft
 printf 'node-a\n' >/mnt/arca-seed/hostname
+printf 'data=SERIAL_OF_THE_SECOND_NVME\n' >/mnt/arca-seed/storage.conf
 umount /mnt
 ```
 
@@ -436,6 +474,59 @@ does not reboot a confirmed version.
 The three files belong to root and are checked against the running version at
 every boot. This does not yet guarantee which kernel runs.
 
+## Storage pools
+
+Every NVMe drive carries one independent LVM thin pool, so losing a drive
+loses only its pool. A volume group never spans drives.
+
+| Drive | Partition | Volume group and thin pool |
+| --- | --- | --- |
+| System drive | 11 `arca-pool0` | `vg_nvme0/thin0` |
+| Data drive, optional | 1 `arca-pool1` | `vg_nvme1/thin1` |
+
+The data drive is used only when `/etc/arca-os/storage.conf` names it, normally
+through the commissioning seed:
+
+```text
+data=SERIAL
+erase=SERIAL
+```
+
+`data` names the drive by its serial or by a whole-drive `/dev/disk/by-id/`
+link, never by a kernel name. The drive must be NVMe and blank: no partitions,
+no signature `wipefs` knows and zeros at both ends. `erase` is the consent to destroy what is on it,
+must repeat its serial, and is removed from the file once used. A drive nobody
+named is never written. Without the file the node runs with `vg_nvme0/thin0`
+alone. To add the drive later, write the file and reboot. The host has no
+shell, so edit the file from rescue Linux.
+
+`arca-os2-storage-pools.service` prepares and activates the pools on every boot
+before Arca starts, one after the other with a time limit each. It records its
+progress in `/var/lib/arca-os2/storage`: a creation cut short by a power loss
+starts over, and a finished pool is only ever activated. It never repairs or
+reformats one. The pools follow the encryption of the system volumes. Sealed
+pools print their recovery keys on the console once, like the other volumes.
+
+The service writes `/run/arca-os/storage-pools.json`, `0644 root:root`:
+
+```json
+{"schema":1,"pools":[{"vg":"vg_nvme0","thinPool":"thin0","serial":"S1","sizeBytes":1375731712000,"encrypted":false}]}
+```
+
+`sizeBytes` is the size of the thin pool. A pool that is not usable carries an
+`error` with the reason, and the node still boots and starts Arca. `serial` is
+empty when the drive is unknown. Disks without partition 11 report an empty
+list. The same reasons appear on the console.
+
+To replace a failed data drive, power off, swap it, name the new serial in
+`storage.conf` and reboot. The new drive starts empty. While the old drive is
+still attached the change is refused, as are two drives with the same serial or
+the same pool partition.
+
+LVM ignores DRBD, RBD, NBD and loop devices through `/etc/lvm/lvm.conf`, so a
+volume group created inside a guest is never activated by the host. Volume
+groups named `vg_nvme0` or `vg_nvme1` belong to the image.
+
 ## Storage and the Layer 1 perimeter
 
 The image includes `lvm2`, `thin-provisioning-tools`, `wireguard-tools` and
@@ -512,10 +603,20 @@ the boot rehearsal, build versions A and B with `--rehearsal` and a greater
 version C with `--rehearsal-fail`, all using the test CA. Run
 `scripts/arca-os2/vm-test.sh A B C OVMF_CODE.secboot.fd OVMF_VARS.fd` with
 matching OVMF images, QEMU, swtpm, usable KVM and nested virtualization. The
-script uses a sparse disposable 40 GiB disk by default. It requires the
-first boot and B to unlock the TPM volumes, a Firecracker jailer guest to reach
+script uses a sparse disposable 40 GiB disk by default and a second NVMe disk.
+It requires both storage pools and, on the first boot and B, the TPM volumes to
+unlock. Images built with `no-tpm2-opt-in` run without a TPM and must report
+unencrypted volumes instead. It also requires a Firecracker jailer guest to reach
 init on the engine volume, B to be blessed, and C to fail three times before
 B boots again. The harness reports only test checkpoints from the serial log.
+
+Run `python3 scripts/arca-os2/vm-install.py IMAGE_DIR OVMF_CODE_4M.fd OVMF_VARS_4M.fd NEW_VM_DIR`
+with a bare-metal build that uses both opt-in profiles. It writes the image onto a used
+drive of a VM without a TPM, seeds a static address and a used data drive, and checks
+the node from inside and over the wire: first boot, a hard power-off, a boot without
+the data drive and its return. Two SATA disks and a USB stick must come out
+unchanged. `--installer` installs from a USB medium with `arca-installer`
+instead and unplugs it when asked. The image itself is not modified.
 
 For authorized production work later, supply `--ca prod --prod-fingerprints
 FILE` with an independently trusted pin file. The injector runs from a

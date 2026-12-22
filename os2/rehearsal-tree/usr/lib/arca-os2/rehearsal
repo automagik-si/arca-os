@@ -17,13 +17,21 @@ mount -o ro,noload,nodev,nosuid,noexec "$dev" "$fixture"
 a=$(cat "$fixture/A")
 b=$(cat "$fixture/B")
 c=$(cat "$fixture/C")
-for volume in root arca-state arca-engine; do
-    backing=$(cryptsetup status "$volume" | awk '/device:/ {print $2}')
-    [ -b "$backing" ]
-    cryptsetup luksDump --dump-json-metadata "$backing" |
-        grep -Eq '"type"[[:space:]]*:[[:space:]]*"systemd-tpm2"'
-done
-say "TPM_UNLOCK $IMAGE_VERSION"
+jq -e '[.pools[] | select(has("error") | not) | .vg] == ["vg_nvme0", "vg_nvme1"]' /run/arca-os/storage-pools.json >/dev/null
+say "POOLS $IMAGE_VERSION"
+if [ ! -e /dev/tpmrm0 ]; then
+    grep -qx no-tpm2-opt-in /usr/lib/arca-os2/encryption-profile
+    [ "$(grep -c '^volume_.*=none-opt-in$' /run/arca-os2/posture)" = 5 ]
+    say "PLAIN_VOLUMES $IMAGE_VERSION"
+else
+    for volume in root arca-state arca-engine arca-pool0 arca-pool1; do
+        backing=$(cryptsetup status "$volume" | awk '/device:/ {print $2}')
+        [ -b "$backing" ]
+        cryptsetup luksDump --dump-json-metadata "$backing" |
+            grep -Eq '"type"[[:space:]]*:[[:space:]]*"systemd-tpm2"'
+    done
+    say "TPM_UNLOCK $IMAGE_VERSION"
+fi
 
 update() {
     from=$fixture/$1

@@ -1,0 +1,306 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# One LVM thin pool per NVMe drive: pool0 on the system drive, pool1 on the drive storage.conf names.
+# Called without arguments it handles both and writes the report; a failed pool never fails the boot.
+set -eu
+umask 077
+export LC_ALL=C
+
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=boot-message
+. "${0%/*}/boot-message"
+# shellcheck source-path=SCRIPTDIR source=drives
+. "${0%/*}/drives"
+
+lib=/usr/lib/arca-os2
+run=/run/arca-os2
+state=/var/lib/arca-os2/storage
+config=/etc/arca-os/storage.conf
+posture=$run/posture
+results=$run/pools
+report=/run/arca-os/storage-pools.json
+blank=1048576
+
+encrypted_host() { grep -Eqx 'volume_root=luks2-.+' "$posture" 2>/dev/null; }
+
+write_report() {
+    install -d -m 0755 "${report%/*}"
+    encrypted=false
+    if encrypted_host; then encrypted=true; fi
+    for pool in pool0 pool1; do
+        [ -d "$results/$pool" ] || continue
+        jq -n --arg n "${pool#pool}" --argjson encrypted "$encrypted" \
+            --arg serial "$(cat "$results/$pool/serial" 2>/dev/null)" \
+            --arg size "$(cat "$results/$pool/size" 2>/dev/null)" \
+            --arg error "$(cat "$results/$pool/error" 2>/dev/null)" '
+            {vg: "vg_nvme\($n)", thinPool: "thin\($n)", serial: $serial, sizeBytes: ($size | tonumber? // 0), encrypted: $encrypted}
+            + if $error == "" then {} else {error: $error} end'
+    done | jq -s '{schema: 1, pools: .}' >"$report.tmp"
+    chmod 0644 "$report.tmp"
+    mv -fT "$report.tmp" "$report"
+}
+
+if [ $# -eq 0 ]; then
+    rm -rf "${results:?}"
+    install -d -m 0700 "$results" "$state"
+    system=$(cat "$run/disk") || system=
+    if [ -n "$system" ] && lsblk -nrpo PARTN,PARTLABEL "$system" | grep -qx '11 arca-pool0'; then
+        mkdir "$results/pool0"
+    fi
+    if [ -e "$config" ] || [ -L "$config" ] || [ -e "$state/pool1" ]; then
+        mkdir "$results/pool1"
+    fi
+    # Every pool is reported as unfinished first, so a drive that hangs still leaves a truthful report.
+    for pool in pool0 pool1; do
+        [ ! -d "$results/$pool" ] || printf 'preparation did not finish\n' >"$results/$pool/error"
+    done
+    write_report
+    for pool in pool0 pool1; do
+        [ -d "$results/$pool" ] || continue
+        status=0
+        timeout --kill-after=10 180 "$0" "$pool" || status=$?
+        [ "$status" -ne 0 ] || rm -f "${results:?}/${pool:?}/error"
+        write_report
+    done
+    exit 0
+fi
+
+pool=$1
+case "$pool" in pool0 | pool1) ;; *) exit 2 ;; esac
+number=${pool#pool}
+vg=vg_nvme$number
+thin=thin$number
+label=arca-$pool
+record=$state/$pool
+result=$results/$pool
+
+die() {
+    printf '%s\n' "$*" >"$result/error"
+    boot_message "arca-os2-storage-pools: $label: $*"
+    exit 1
+}
+note() { printf '%s\n' "$2" >"$result/$1"; }
+recorded() { sed -n "s/^$1=//p" "$record"; }
+uuid_pattern='[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+
+# The record outlives a power loss in one piece: it is the only proof that a pool may be created or erased.
+save_record() {
+    { printf '%s\n' "$@" >"$record.tmp" && sync "$record.tmp" && mv -fT "$record.tmp" "$record" && sync "$state"; } ||
+        die 'cannot record the pool state'
+}
+
+load_record() {
+    phase='' partuuid='' known=''
+    [ -e "$record" ] || return 0
+    phase=$(recorded phase)
+    partuuid=$(recorded partuuid)
+    known=$(recorded serial)
+    case "$phase" in creating | ready) ;; *) die 'unreadable pool record; nothing was changed' ;; esac
+    whole_match "$partuuid" "$uuid_pattern" || die 'unreadable pool record; nothing was changed'
+    note serial "$known"
+    note size "$(recorded size)"
+}
+
+# The one partition with the recorded UUID; a cloned drive makes the choice ambiguous.
+find_partition() {
+    listing=$(lsblk -nrpo NAME,PARTUUID) || die 'cannot list the partitions'
+    partition=$(printf '%s\n' "$listing" | sed -n "s/^\([^ ]*\) $partuuid\$/\1/p")
+    [ -n "$partition" ] || return 1
+    [ "$(printf '%s\n' "$partition" | wc -l)" = 1 ] || die 'several drives carry this pool partition'
+    [ "$(lsblk -dnro PARTLABEL "$partition")" = "$label" ] || die 'the pool partition has another label'
+}
+
+zeroed() { cmp -s -n "$blank" "$1" /dev/zero; }
+
+locate_system_pool() {
+    system=$(cat "$run/disk")
+    listing=$(lsblk -nrpo NAME,PARTN,PARTLABEL,PARTUUID "$system") || die 'cannot list the system drive'
+    found=$(printf '%s\n' "$listing" | sed -nE "s/^([^ ]+) 11 $label ($uuid_pattern)\$/\1 \2/p")
+    [ -n "$found" ] || die 'the pool partition is missing'
+    partition=${found% *}
+    [ -z "$partuuid" ] || [ "$partuuid" = "${found#* }" ] || die 'the recorded pool belongs to another partition'
+    partuuid=${found#* }
+    known=$(lsblk -dnro SERIAL "$system")
+    note serial "$known"
+}
+
+# Old volume groups on a drive the operator gave up are switched off, never the drives next to it.
+release_old_volumes() {
+    for member in $(lsblk -nrpo NAME,FSTYPE "$drive" | sed -n 's/ LVM2_member$//p'); do
+        old=$(lvm pvs --devices "$member" --noheadings -o vg_name "$member" | tr -d ' ') || die "cannot read $member"
+        [ -z "$old" ] || lvm vgchange --devices "$member" -an "$old" >&2 || die "volume group $old is in use"
+    done
+}
+
+# systemd-repart writes the partition table last, so the partition exists only with its content in place.
+partition_drive() {
+    definitions=$run/$pool.d
+    rm -rf "${definitions:?}"
+    cp -r "$lib/data-drive.d" "$definitions"
+    mkdir "$definitions/10-$label.conf.d"
+    printf '[Partition]\nUUID=%s\n' "$partuuid" >"$definitions/10-$label.conf.d/50-uuid.conf"
+    dd if=/dev/zero of="$run/blank" bs="$blank" count=1 status=none
+    empty=require
+    [ -z "$consent" ] || empty=force
+    if encrypted_host; then
+        set -- --tpm2-device=auto --tpm2-pcrs=7 --tpm2-public-key=/run/systemd/tpm2-pcr-public-key.pem \
+            --tpm2-public-key-pcrs=11
+    else
+        printf '[Partition]\nEncrypt=off\n' >"$definitions/10-$label.conf.d/60-no-tpm2.conf"
+        set --
+    fi
+    systemd-repart --dry-run=no --empty="$empty" --definitions="$definitions" "$@" "$drive" >&2 ||
+        die "systemd-repart failed on drive $serial"
+    udevadm settle --timeout=30 || true
+    find_partition || die "drive $serial has no pool partition after partitioning"
+}
+
+locate_data_pool() {
+    [ -e "$config" ] || [ -L "$config" ] || die 'storage.conf no longer names the data drive; the pool stays off'
+    [ ! -L "$config" ] && [ -f "$config" ] || die 'storage.conf is not a regular file'
+    check_drive_config "$config" data || die "invalid storage.conf: $problem"
+    named=$(config_value "$config" data)
+    case "$known:$named" in :/*) ;; :*) note serial "$named" ;; esac
+    udevadm settle --timeout=30 || true
+    if [ -n "$partuuid" ] && ! find_partition && [ "$named" = "$(recorded name)" ]; then
+        udevadm wait --timeout=30 "/dev/disk/by-partuuid/$partuuid" || true
+        find_partition || partition=
+    fi
+    resolve_drive "$named" || die "$problem"
+    [ "$drive" != "$(readlink -f "$(cat "$run/disk")")" ] || die 'data= names the system drive'
+    if [ "$phase" = ready ] && [ "$known" != "$serial" ]; then
+        # A replacement drive starts clean; the old drive must be gone, so the two are never confused.
+        [ -z "$partition" ] || die "data= names drive $serial but the pool on drive $known is still attached"
+        mv -fT "$record" "$record.$known" || die 'cannot retire the old pool record'
+        note size ''
+        load_record
+    fi
+    [ -z "$known" ] || [ "$known" = "$serial" ] || die "the pool was started on drive $known, not on $serial"
+    note serial "$serial"
+    if [ -n "$partition" ]; then
+        [ "$(lsblk -dnpo PKNAME "$partition")" = "$drive" ] || die "the pool partition is not on drive $serial"
+        return 0
+    fi
+    [ "$phase" != ready ] || die "the pool partition is missing from drive $serial"
+
+    [ "$(lsblk -dnro TRAN "$drive")" = nvme ] || die "drive $serial is not an NVMe drive"
+    consent=$(config_value "$config" erase)
+    [ -z "$consent" ] || [ "$consent" = "$serial" ] || die "erase= names $consent but the data drive is $serial"
+    if [ "$phase" = creating ]; then
+        # A consent given before the interruption still stands; without one the drive must not have gained a table.
+        [ -n "$consent" ] || consent=$(recorded erase)
+        [ -n "$consent" ] || [ -z "$(wipefs --noheadings -O TYPE "$drive")" ] ||
+            die "drive $serial changed since its preparation was interrupted; add erase=$serial to erase it"
+    elif [ -z "$consent" ]; then
+        drive_empty "$drive" || die "$problem; add erase=$serial to storage.conf to erase it"
+    fi
+    [ -z "$consent" ] || release_old_volumes
+    drive_idle "$drive" || die "$problem"
+    if [ -z "$phase" ]; then
+        partuuid=$(cat /proc/sys/kernel/random/uuid)
+        save_record phase=creating "partuuid=$partuuid" "serial=$serial" "name=$named" "erase=$consent"
+        phase=creating known=$serial
+    fi
+    partition_drive
+}
+
+# The pool device is the LUKS mapping, or the partition itself: a second mapping of a plain one would duplicate the PV.
+open_partition() {
+    device=$partition
+    method=none-opt-in
+    if encrypted_host; then
+        cryptsetup isLuks "$partition" || die 'the pool is not encrypted but the system volumes are'
+        device=/dev/mapper/$label
+        method=luks2-tpm2
+        [ -b "$device" ] || /usr/lib/systemd/systemd-cryptsetup attach "$label" "$partition" - \
+            'tpm2-device=auto,headless' || die 'could not unlock the pool'
+        lsblk -nrpo NAME "$partition" | grep -qxF "$device" || die "$device belongs to another device"
+    elif cryptsetup isLuks "$partition"; then
+        die 'the pool is encrypted but the system volumes are not'
+    fi
+}
+
+enroll_recovery_key() {
+    encrypted_host || return 0
+    metadata=$(cryptsetup luksDump --dump-json-metadata "$partition") || die 'cannot read the LUKS header'
+    ! printf '%s\n' "$metadata" | grep -Eq '"type"[[:space:]]*:[[:space:]]*"systemd-recovery"' || return 0
+    key=$(systemd-cryptenroll --unlock-tpm2-device=auto --recovery-key "$partition" 2>/dev/null) ||
+        die 'could not enroll the recovery key'
+    # The journal must never hold the key, so it bypasses boot_message.
+    for terminal in /dev/console /dev/tty0; do
+        [ ! -c "$terminal" ] || printf '\nRecord the recovery key for %s: %s\n' "$label" "$key" >"$terminal" || true
+    done
+    unset key
+}
+
+on_pool() {
+    verb=$1
+    shift
+    lvm "$verb" --devices "$device" "$@"
+}
+field() { on_pool "$1" --noheadings --nosuffix --units b --separator '|' -o "$2" "$3" | tr -d ' '; }
+
+create_pool() {
+    # Nothing uses a pool before its record says ready, so an interrupted creation simply starts over.
+    on_pool vgchange -an "$vg" >/dev/null 2>&1 || true
+    [ "$(lsblk -nrpo NAME "$device" | wc -l)" = 1 ] || die 'an unfinished pool is still active'
+    dd if=/dev/zero of="$device" bs="$blank" count=1 conv=notrunc,fsync status=none || die 'cannot clear the pool'
+    others=$(timeout 60 lvm vgs --noheadings -o vg_name) || die 'cannot list the volume groups'
+    ! printf '%s\n' "$others" | tr -d ' ' | grep -qx "$vg" || die "another drive already carries a volume group $vg"
+    on_pool vgcreate --yes --setautoactivation n --physicalextentsize 4m "$vg" "$device" >&2 || die "could not create $vg"
+    free=$(field vgs vg_free_count "$vg")
+    [ "${free:-0}" -gt 32 ] || die 'the drive is too small for a pool'
+    # 64 bytes per 64 KiB chunk, doubled for snapshots, within 64 MiB and the 15.8 GiB LVM limit; LVM keeps a spare copy.
+    metadata=$((free / 512))
+    [ "$metadata" -ge 16 ] || metadata=16
+    [ "$metadata" -le 3968 ] || metadata=3968
+    on_pool lvcreate --yes --type thin-pool --name "$thin" --extents $((free - 2 * metadata)) \
+        --poolmetadatasize $((metadata * 4))m --poolmetadataspare y --chunksize 64k --zero y "$vg" >&2 ||
+        die "could not create $vg/$thin"
+    # A full pool fails writes at once; DRBD then drops this replica instead of stalling its peers.
+    on_pool lvchange --errorwhenfull y "$vg/$thin" >&2 || die "could not configure $vg/$thin"
+    vg_uuid=$(field vgs vg_uuid "$vg")
+    size=$(field lvs lv_size "$vg/$thin")
+    [ -n "$vg_uuid" ] && [ "${size:-0}" -gt 0 ] || die "could not read back $vg/$thin"
+    save_record phase=ready "partuuid=$partuuid" "serial=$known" "name=$named" "vg_uuid=$vg_uuid" "size=$size"
+}
+
+activate_pool() {
+    found=$(field vgs vg_uuid "$vg")
+    [ -n "$found" ] && [ "$found" = "$(recorded vg_uuid)" ] || die "the partition does not hold the recorded $vg"
+    on_pool lvchange -ay "$vg/$thin" >&2 || die "could not activate $vg/$thin"
+    summary=$(field lvs segtype,lv_active,lv_health_status "$vg/$thin")
+    case "$summary" in
+        'thin-pool|active|' | 'thin-pool|active|out_of_data') ;;
+        *) die "$vg/$thin is unhealthy: ${summary:-no answer}" ;;
+    esac
+    note size "$(field lvs lv_size "$vg/$thin")"
+    # Arca addresses pools by name; a second group of that name, on any drive, would make the name ambiguous.
+    if groups=$(timeout 60 lvm vgs --noheadings -o vg_name); then
+        [ "$(printf '%s\n' "$groups" | tr -d ' ' | grep -cx "$vg")" = 1 ] || die "several volume groups are named $vg"
+    fi
+}
+
+partition='' named='' consent=''
+grep -Eqx 'volume_root=(none-opt-in|luks2-.+)' "$posture" || die 'the encryption of the system volumes is unknown'
+load_record
+if [ "$pool" = pool0 ]; then
+    locate_system_pool
+else
+    locate_data_pool
+fi
+open_partition
+if [ "$pool" = pool0 ] && [ -z "$phase" ]; then
+    zeroed "$device" || die 'the partition holds data this node did not write; nothing was changed'
+    save_record phase=creating "partuuid=$partuuid" "serial=$known"
+    phase=creating
+fi
+# A used consent leaves the configuration, so it can never erase a finished pool.
+if [ "$pool" = pool1 ] && grep -q '^erase=' "$config"; then
+    sed '/^erase=/d' "$config" >"$config.tmp" && chmod 0644 "$config.tmp" && sync "$config.tmp" &&
+        mv -fT "$config.tmp" "$config" || die 'cannot withdraw the erase consent'
+fi
+[ "$phase" = ready ] || { enroll_recovery_key; create_pool; }
+activate_pool
+grep -q "^volume_$label=" "$posture" || printf 'volume_%s=%s\n' "$label" "$method" >>"$posture"
+boot_message "arca-os2-storage-pools: $vg/$thin is active on drive ${known:-without a serial}"

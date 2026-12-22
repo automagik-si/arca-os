@@ -8,6 +8,7 @@ enable arca-perimeter.service
 enable arca-os2-seed.service
 enable arca-os2-cloud-seed.service
 enable arca-security-profile.service
+enable arca-os2-storage-pools.service
 enable var-lib-arca.mount
 enable var-lib-arca\x2dengine.mount
 enable systemd-networkd.service

@@ -1,0 +1,88 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Strict drive selection for the installer, the commissioning seed and the storage pools; failures explain $problem.
+
+# shellcheck disable=SC2034
+serial_pattern='[A-Za-z0-9][A-Za-z0-9._-]{3,63}'
+
+config_value() { sed -n "s/^$2=//p" "$1"; }
+
+# Whole-value match: a newline or any other byte outside the pattern is refused.
+whole_match() {
+    [ "$(printf '%s\n' "$1" | wc -l)" = 1 ] && printf '%s\n' "$1" | grep -Eqx "$2"
+}
+
+# A drive is named by serial or by a whole-drive by-id link, never by a kernel name such as nvme0n1.
+valid_drive_name() {
+    ! printf '%s\n' "$1" | grep -Eqx '.*-part[0-9]+|nvme[0-9]+n[0-9]+|[shv]d[a-z]+' &&
+        whole_match "$1" "($serial_pattern|/dev/disk/by-id/[A-Za-z0-9][A-Za-z0-9._:+-]{3,200})"
+}
+
+# check_drive_config FILE DRIVE_KEY: KEY=VALUE lines and # comments; DRIVE_KEY is required.
+check_drive_config() {
+    problem='not a KEY=VALUE file of at most 1024 bytes'
+    size=$(wc -c <"$1") && [ "$size" -le 1024 ] && [ "$(tr -d '\000' <"$1" | wc -c)" -eq "$size" ] || return 1
+    problem='unknown key or malformed line'
+    ! grep -Eqvx "(#.*|($2|erase)=[^[:space:]]+|)" "$1" || return 1
+    problem='repeated key'
+    [ -z "$(sed -n 's/^\([a-z]*\)=.*/\1/p' "$1" | sort | uniq -d)" ] || return 1
+    problem="$2= must name a drive by serial or /dev/disk/by-id link"
+    named=$(config_value "$1" "$2")
+    valid_drive_name "$named" || return 1
+    problem="erase= must repeat the serial of the drive in $2="
+    consent=$(config_value "$1" erase)
+    if [ -n "$consent" ]; then
+        whole_match "$consent" "$serial_pattern" || return 1
+        case "$named" in
+            /dev/disk/by-id/*) ;;
+            "$consent") ;;
+            *) return 1 ;;
+        esac
+    fi
+}
+
+# Sets $drive and $serial to the one drive NAME stands for; a serial shared by two drives is refused.
+resolve_drive() {
+    problem='cannot list the drives'
+    drives=$(lsblk -dnrpo NAME,TYPE,SERIAL) || return 1
+    problem="no drive matches $1"
+    serial=$1
+    link=
+    case "$1" in
+        /dev/disk/by-id/*)
+            link=$(readlink -e "$1") || return 1
+            serial=$(printf '%s\n' "$drives" | sed -n "s|^$link disk ||p")
+            problem="$1 is not a whole drive with a usable serial"
+            whole_match "$serial" "$serial_pattern" || return 1
+            ;;
+    esac
+    escaped=$(printf '%s\n' "$serial" | sed 's/[.]/[.]/g')
+    drive=$(printf '%s\n' "$drives" | sed -n "s|^\([^ ]*\) disk $escaped\$|\1|p")
+    [ -n "$drive" ] || return 1
+    problem="several drives report the serial $serial"
+    [ "$(printf '%s\n' "$drive" | wc -l)" = 1 ] || return 1
+    [ -z "$link" ] || [ "$link" = "$drive" ]
+}
+
+# Mounted, swapped-on or mapped content means something else is using the drive.
+drive_idle() {
+    problem="$1 is in use"
+    users=$(lsblk -nrpo NAME,TYPE,MOUNTPOINTS "$1") || return 1
+    # A DRBD device on top also reports TYPE disk, so only the drive itself may.
+    [ "$(printf '%s\n' "$users" | grep -Ecx '[^ ]+ disk ?')" = 1 ] &&
+        ! printf '%s\n' "$users" | grep -Eqvx '[^ ]+ (disk|part) ?'
+}
+
+# No partition, no known signature, and zeros at both ends, where DRBD and others keep unlisted metadata.
+drive_empty() {
+    problem="cannot read $1"
+    found=$(wipefs --noheadings -O TYPE "$1") && bytes=$(blockdev --getsize64 "$1") || return 1
+    problem="$1 already carries $(printf '%s\n' "$found" | sort -u | xargs)"
+    [ -z "$found" ] || return 1
+    problem="$1 already has partitions"
+    [ "$(lsblk -nrpo NAME "$1" | wc -l)" = 1 ] || return 1
+    problem="$1 is not blank"
+    edge=16777216
+    [ "$bytes" -ge $((edge * 2)) ] && cmp -s -n $edge "$1" /dev/zero &&
+        cmp -s -n $edge -i $((bytes - edge)):0 "$1" /dev/zero
+}

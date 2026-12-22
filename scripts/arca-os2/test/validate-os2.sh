@@ -66,27 +66,35 @@ slots = [
     ("root", "root", "8G"),
     ("arca-state", "linux-generic", "64G"),
     ("arca-engine", "linux-generic", "200G"),
+    ("arca-pool0", "linux-generic", "8G"),
 ]
 layout = [config(p, "Partition") for p in sorted((os2 / "repart.d").glob("*.conf"))]
 assert [(p["Label"], p["Type"], p["SizeMinBytes"]) for p in layout] == slots
-assert all(p["SizeMinBytes"] == p["SizeMaxBytes"] for p in layout[:-1])
-assert all(p["Weight"] == ("1000" if p["Type"] == "usr-verity-sig" else "0") for p in layout[:-1])
+assert all(p["SizeMinBytes"] == p["SizeMaxBytes"] for p in layout[:-2])
+assert all(p["Weight"] == ("1000" if p["Type"] == "usr-verity-sig" else "0") for p in layout[:-2])
 assert "SizeMinBytes" not in config(os2 / "mkosi.repart/12-usr-verity-sig.conf", "Partition")
 assert all(p["NoAuto"] == "yes" and "Format" not in p for p in layout[4:7])
-assert all(p["Encrypt"] == "tpm2" for p in layout[-3:])
-assert [p["MountPoint"] for p in layout[-3:]] == [
+assert all(p["Encrypt"] == "tpm2" for p in layout[-4:])
+assert [p["MountPoint"] for p in layout[-4:-1]] == [
     "/:noexec,nodev,nosuid", "/var/lib/arca:noexec,nodev,nosuid",
     "/var/lib/arca-engine:exec,dev,nosuid",
 ]
-engine = layout[-1]
-assert engine["Format"] == "xfs" and engine["Weight"] == engine["PaddingWeight"] == "1000"
+engine, pool0 = layout[-2:]
+pool1 = config(os2 / "mkosi.extra/usr/lib/arca-os2/data-drive.d/10-arca-pool1.conf", "Partition")
+assert engine["Format"] == "xfs" and engine["SizeMaxBytes"] == "1536G" and "PaddingWeight" not in engine
+# Without CopyBlocks, repart would put a file system into an encrypted pool partition.
+for pool in (pool0, pool1):
+    assert pool["CopyBlocks"] == "/run/arca-os2/blank" and pool["Encrypt"] == "tpm2"
+    assert not any(key in pool for key in ("Format", "MountPoint", "SizeMaxBytes"))
+assert (pool1["Label"], pool1["Type"]) == ("arca-pool1", "linux-generic")
 assert config(os2 / "rehearsal.d/40-arca-state.conf.d/10-size.conf", "Partition")["SizeMaxBytes"] == "4G"
-assert config(os2 / "rehearsal.d/50-arca-engine.conf.d/10-size.conf", "Partition")["SizeMinBytes"] == "4G"
+assert config(os2 / "rehearsal.d/50-arca-engine.conf.d/10-size.conf", "Partition")["SizeMaxBytes"] == "4G"
+assert config(os2 / "rehearsal.d/60-arca-pool0.conf.d/10-size.conf", "Partition")["SizeMinBytes"] == "1G"
 provision = (os2 / "initrd-tree/usr/lib/arca-os2/provision").read_text()
 assert "--tpm2-pcrs=7" in provision and "--tpm2-public-key-pcrs=11" in provision
 opt_in = sorted((os2 / "no-tpm2.d").glob("*/*.conf"))
 assert [(p.parent.name, dict(config(p, "Partition"))) for p in opt_in] == [
-    (f"{name}.conf.d", {"encrypt": "off"}) for name in ("30-root", "40-arca-state", "50-arca-engine")
+    (f"{name}.conf.d", {"encrypt": "off"}) for name in ("30-root", "40-arca-state", "50-arca-engine", "60-arca-pool0")
 ]
 assert all((os2 / "repart.d" / p.parent.name.removesuffix(".d")).exists() for p in opt_in)
 assert "--definitions=/usr/lib/arca-os2/repart-no-tpm2.d" in provision
@@ -114,6 +122,8 @@ assert provision.index("/usr/lib/arca-os2/secure-boot-mode") < provision.index("
 assert "secure_boot_profile=%s\\nsecure_boot_at_initrd=%s" in provision
 assert provision.index("'1 2 3 4')") < provision.index("if $tpm2") < provision.index('[ -b "$(part 10)" ]') \
     < provision.index(": >/run/arca-os2/first-boot")
+assert provision.index("'1 2 3 4')") < provision.index("        install_from_usb\n") < provision.index("if $tpm2")
+assert "arca-pool" not in provision[provision.index("systemd-cryptsetup attach"):], "pools are opened by the host, not the initrd"
 build = (scripts / "build.sh").read_text()
 assert "enroll=manual\nif [[ $secure == required ]]; then\n    enroll=force\nfi" in build
 assert build.index('cp -a "$repo/os2/." "$work/media/"') < build.index('chmod -R go-w "$work/media"')
@@ -131,6 +141,7 @@ units = os2 / "mkosi.extra/usr/lib/systemd/system"
 preset = (units.parent / "system-preset/00-arca.preset").read_text().splitlines()
 assert {"enable arca-link.service", "enable arca-perimeter.service", "enable arca-security-profile.service",
         "enable arca-os2-seed.service", "enable arca-os2-cloud-seed.service",
+        "enable arca-os2-storage-pools.service",
         "disable nftables.service", "disable drbd.service"} <= set(preset)
 assert config(units / "systemd-networkd.service.d/arca-perimeter.conf", "Unit")["Requires"] == "arca-perimeter.service"
 perimeter = config(units / "arca-perimeter.service", "Unit")
@@ -155,6 +166,19 @@ assert {"arca.service", "arca-link.service", "arca-console.service", "shutdown.t
 assert config(units / cloud_name, "Service")["ExecStart"] == "/usr/lib/arca-os2/apply-cloud-seed"
 assert config(units / cloud_name, "Install")["WantedBy"] == "multi-user.target"
 assert (units / "multi-user.target.wants" / cloud_name).readlink() == Path("..") / cloud_name
+
+# A failed pool must delay Arca at most, never keep it from starting.
+pools_name = "arca-os2-storage-pools.service"
+pools = config(units / pools_name, "Unit")
+arca_unit = config(units / "arca.service", "Unit")
+assert pools_name in arca_unit["Wants"].split() and pools_name in arca_unit["After"].split()
+assert pools_name not in arca_unit.get("Requires", "").split()
+assert "arca.service" in pools["Before"].split() and "OnFailure" not in pools
+assert {"arca-os2-seed.service", "systemd-tmpfiles-setup.service"} <= set(pools["After"].split())
+assert config(units / pools_name, "Service")["TimeoutStartSec"] == "8min"
+assert (units / "multi-user.target.wants" / pools_name).readlink() == Path("..") / pools_name
+assert "L /etc/lvm/lvm.conf - - - - /usr/lib/arca-os2/lvm.conf" in tmpfiles
+assert {"dm_thin_pool", "kvm"} <= set((units.parents[1] / "modules-load.d/arca.conf").read_text().split())
 
 rules = (units.parents[1] / "arca-os2/nftables/perimeter.nft").read_text()
 chain = [line.strip() for line in rules[rules.index("chain input {"):rules.index("chain fabric {")].splitlines()]
@@ -356,7 +380,7 @@ unit_root=$tmp/unit-root
 mkdir -p "$unit_root/usr/lib/systemd" "$unit_root/etc" "$unit_root/usr/local/bin" "$unit_root/usr/lib/arca-os2"
 cp -a /usr/lib/systemd/system "$unit_root/usr/lib/systemd/"
 cp -a "$repo/os2/"{mkosi.extra,rehearsal-tree}/usr/lib/systemd/system/. "$unit_root/usr/lib/systemd/system/"
-for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,emergency-diag,enrollment-console,link-standalone,rehearsal,perimeter,security-profile,apply-seed,apply-cloud-seed,nvidia-init,fc-images} \
+for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,emergency-diag,enrollment-console,link-standalone,rehearsal,perimeter,security-profile,apply-seed,apply-cloud-seed,nvidia-init,fc-images,storage-pools} \
     usr/local/bin/arca usr/bin/test; do
     install -D -m0755 /usr/bin/true "$unit_root/$executable"
 done
@@ -365,13 +389,13 @@ systemd-analyze --root="$unit_root" verify --man=no --generators=no --recursive-
     arca.service arca-link.service arca-boot-ok.service arca-boot-fail-reboot.service arca-console.service arca-os2-emergency-diag.service \
     arca-nvidia-init.service arca-fc-images.service \
     arca-os2-rehearsal.service arca-perimeter.service arca-security-profile.service arca-os2-seed.service \
-    arca-os2-cloud-seed.service boot.mount var-lib-arca.mount 'var-lib-arca\x2dengine.mount'
+    arca-os2-cloud-seed.service arca-os2-storage-pools.service boot.mount var-lib-arca.mount 'var-lib-arca\x2dengine.mount'
 # The seed runs between the ESP mount and the perimeter and network without an ordering cycle.
 mkdir -p "$unit_root/usr/lib/systemd/system/sysinit.target.wants"
 ln -sf ../arca-os2-seed.service ../arca-perimeter.service "$unit_root/usr/lib/systemd/system/sysinit.target.wants/"
 python3 "$here/test/unit-order.py" "$unit_root" multi-user.target --expect arca-os2-seed.service arca-os2-cloud-seed.service boot.mount \
     systemd-sysusers.service arca-perimeter.service network-pre.target systemd-networkd.service \
-    systemd-tmpfiles-setup.service var-lib-arca.mount arca-nvidia-init.service arca-fc-images.service arca.service arca-link.service arca-console.service
+    systemd-tmpfiles-setup.service var-lib-arca.mount arca-nvidia-init.service arca-fc-images.service arca.service arca-link.service arca-console.service arca-os2-storage-pools.service
 python3 "$here/test/unit-order.py" "$unit_root" emergency.target --expect arca-os2-emergency-diag.service
 
 # Check the initrd transaction with the mount and verity units produced by systemd's generators.
@@ -398,12 +422,13 @@ done
 cp -a "$generated/." "$units/"
 for volume in root usr; do
     grep -Fxq 'JobRunningTimeoutSec=6min' "$units/dev-mapper-$volume.device.d/50-device-timeout.conf"
+    grep -Fxq 'After=arca-os2-provision.service' "$units/dev-mapper-$volume.device.d/arca-os2.conf"
 done
 python3 "$here/test/unit-order.py" "$initrd_root" initrd.target veritysetup.target \
     --expect arca-os2-provision.service systemd-modules-load.service systemd-veritysetup@usr.service sysusr-usr.mount sysroot.mount
 python3 "$here/test/unit-order.py" "$initrd_root" emergency.target --expect arca-os2-emergency-diag.service
 
-for file in lib/arca-os2/boot-message lib/arca-os2/emergency-diag lib/systemd/system/arca-os2-emergency-diag.service; do
+for file in lib/arca-os2/boot-message lib/arca-os2/drives lib/arca-os2/emergency-diag lib/systemd/system/arca-os2-emergency-diag.service; do
     cmp "$repo/os2/initrd-tree/usr/$file" "$repo/os2/mkosi.extra/usr/$file"
 done
 diag=$tmp/emergency-diag
@@ -418,6 +443,7 @@ done
 printf '%s\n' '#!/bin/sh' \
     "echo 'arca-os2-provision: unexpected ESP partition'" \
     "echo 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal'" \
+    "echo 'arca-os2-provision: installer target SERIAL01: /dev/nvme0n1 already carries LVM2_member; add erase=SERIAL01 to arca-installer to erase it'" \
     "echo 'PrivateKey=synthetic-fixture'" >"$diag/bin/journalctl"
 chmod +x "$diag/bin/"*
 touch "$diag/tty0" "$diag/ttyS0"
@@ -430,6 +456,7 @@ for tree in initrd-tree mkosi.extra; do
         grep -Fxq 'Arca OS 2 emergency diagnostics' "$output"
         grep -Fxq 'arca-os2-provision: unexpected ESP partition' "$output"
         grep -Fxq 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal' "$output"
+        grep -Fxq 'arca-os2-provision: installer target SERIAL01: /dev/nvme0n1 already carries LVM2_member; add erase=SERIAL01 to arca-installer to erase it' "$output"
         grep -Fq 'LoaderFixture' "$output"
         if grep -Eq 'synthetic-(fixture|efi-content)|awk: not found' "$output"; then
             printf '%s\n' 'emergency diagnostics replayed sensitive input or used awk' >&2
@@ -1201,6 +1228,7 @@ expect_failure 'usage' "$lib/perimeter" validate
 "$here/test/enrollment-console.sh"
 "$here/test/provision.sh"
 "$here/test/fc-images.sh"
+"$here/test/storage-pools.sh"
 
 # nvidia-init does nothing without an NVIDIA display controller and stops at the first failing step.
 nv=$tmp/nvidia-init

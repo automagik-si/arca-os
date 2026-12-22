@@ -16,7 +16,7 @@ size=${6:-40}
 [[ $size =~ ^[1-9][0-9]$ && $size -ge 30 && $size -le 50 ]] || die 'VM disk must be 30–50 GiB'
 require_vm_budget
 [[ -r /dev/kvm && -w /dev/kvm ]] || die 'the QEMU host needs /dev/kvm and nested virtualization for Firecracker'
-for tool in qemu-img qemu-system-x86_64 mke2fs swtpm timeout; do
+for tool in qemu-img qemu-system-x86_64 mke2fs mcopy mmd sfdisk swtpm timeout; do
     command -v "$tool" >/dev/null || die "missing QEMU host tool $tool"
 done
 [[ -s $4 && -s $5 ]] || die 'supply matching OVMF Secure Boot code and blank VARS images'
@@ -30,6 +30,7 @@ trap cleanup EXIT
 mkdir "$work/fixture" "$work/tpm"
 versions=()
 fingerprints=''
+encryption=''
 for slot in A B C; do
     src=$(realpath -e "$1")
     shift
@@ -43,12 +44,21 @@ for slot in A B C; do
     [[ $pins == *update_ed25519_sha256=* ]] || die "$slot has no update key pins"
     [[ -z $fingerprints || $pins == "$fingerprints" ]] || die 'the three builds must have the same signing keys'
     fingerprints=$pins
+    current=$(sed -n 's/^encryption_profile=//p' "$src/ca.info")
+    [[ -n $current && ${encryption:-$current} == "$current" ]] || die 'the three builds must have the same encryption profile'
+    encryption=$current
     versions+=("$version")
     printf '%s\n' "$version" >"$work/fixture/$slot"
     (cd "$src" && sha256sum -c --quiet SHA256SUMS)
     if [[ $slot == A ]]; then
         [[ -s $src/ArcaOS_$version.raw ]] || die 'A is missing the seed disk'
-        qemu-img convert -f raw -O qcow2 "$src/ArcaOS_$version.raw" "$work/system.qcow2"
+        cp --reflink=auto --sparse=always "$src/ArcaOS_$version.raw" "$work/seed.raw"
+        printf 'data=ARCADATA01\n' >"$work/storage.conf"
+        esp=$work/seed.raw@@$(($(esp_start "$work/seed.raw") * 512))
+        mmd -i "$esp" ::/arca-seed
+        mcopy -i "$esp" "$work/storage.conf" ::/arca-seed/
+        qemu-img convert -f raw -O qcow2 "$work/seed.raw" "$work/system.qcow2"
+        rm -- "$work/seed.raw"
         qemu-img resize "$work/system.qcow2" "${size}G"
         continue
     fi
@@ -65,15 +75,23 @@ done
 read -r a b c <<<"${versions[*]}"
 [[ $a < $b && $b < $c ]] || die 'versions must increase in A, B, C order'
 mke2fs -q -t ext4 -d "$work/fixture" "$work/fixture.ext4" 8G
+qemu-img create -q -f qcow2 "$work/data.qcow2" 16G
 cp -- "$2" "$work/vars.fd"
-swtpm socket --tpm2 --tpmstate "dir=$work/tpm" --ctrl "type=unixio,path=$work/tpm.sock" \
-    --flags not-need-init >"$work/swtpm.log" 2>&1 &
-tpm_pid=$!
-for _ in {1..40}; do
-    [[ ! -S $work/tpm.sock ]] || break
-    sleep 0.25
-done
-[[ -S $work/tpm.sock ]] || die 'swtpm did not start'
+# An opt-in image runs without a TPM, the hardware its unencrypted volumes are meant for.
+tpm=()
+unlock=PLAIN_VOLUMES
+if [[ $encryption == tpm2 ]]; then
+    unlock=TPM_UNLOCK
+    swtpm socket --tpm2 --tpmstate "dir=$work/tpm" --ctrl "type=unixio,path=$work/tpm.sock" \
+        --flags not-need-init >"$work/swtpm.log" 2>&1 &
+    tpm_pid=$!
+    for _ in {1..40}; do
+        [[ ! -S $work/tpm.sock ]] || break
+        sleep 0.25
+    done
+    [[ -S $work/tpm.sock ]] || die 'swtpm did not start'
+    tpm=(-chardev "socket,id=chrtpm,path=$work/tpm.sock" -tpmdev "emulator,id=tpm0,chardev=chrtpm" -device "tpm-tis,tpmdev=tpm0")
+fi
 require_vm_budget
 if ! timeout 45m qemu-system-x86_64 -machine q35,smm=on,accel=kvm -cpu host -smp 4 -m 8G \
     -display none -monitor none -serial "file:$work/serial.log" -nic none \
@@ -83,16 +101,18 @@ if ! timeout 45m qemu-system-x86_64 -machine q35,smm=on,accel=kvm -cpu host -smp
     -drive "if=virtio,format=qcow2,file=$work/system.qcow2" \
     -drive "if=none,id=test,format=raw,readonly=on,file=$work/fixture.ext4" \
     -device virtio-blk-pci,drive=test,serial=arca-os2-fixtures \
-    -chardev "socket,id=chrtpm,path=$work/tpm.sock" -tpmdev emulator,id=tpm0,chardev=chrtpm \
-    -device tpm-tis,tpmdev=tpm0; then
+    -drive "if=none,id=data,format=qcow2,file=$work/data.qcow2" -device nvme,drive=data,serial=ARCADATA01 \
+    "${tpm[@]}"; then
     die 'QEMU rehearsal timed out or failed'
 fi
 tr -d '\r' <"$work/serial.log" | sed -n \
     -e 's/^ARCA_OS2_TEST //p' \
     -e 's/^.*Arca boot health check failed for \([0-9]\{12\}\); rebooting unblessed boot$/FAILED_BOOT \1/p' >"$work/proof"
 cat "$work/proof"
-grep -qxF "TPM_UNLOCK $a" "$work/proof"
-grep -qxF "TPM_UNLOCK $b" "$work/proof"
+for version in "$a" "$b"; do
+    grep -qxF "$unlock $version" "$work/proof"
+    grep -qxF "POOLS $version" "$work/proof"
+done
 grep -qxF "JAILER_BOOT $a" "$work/proof"
 grep -qxF "BLESS $b" "$work/proof"
 [[ $(grep -xcF "FAILED_BOOT $c" "$work/proof") == 3 ]] || die 'unhealthy UKI did not consume exactly three tries'

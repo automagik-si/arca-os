@@ -31,7 +31,8 @@ printf 'encryption_profile=%s\nsecure_boot_profile=%s\n' "$(cat "$root/usr/lib/a
 tools=(systemd-cryptenroll systemd-cryptsetup systemd-boot.efi systemd-udevd systemd-networkd systemd-resolved
        systemd-timesyncd systemd-repart systemd-sysupdate systemd-cryptsetup systemd-sysext systemd-bless-boot
        nft ip wg mkfs.xfs xfs_info mkfs.ext4 mkfs.vfat cryptsetup modprobe findmnt
-       smartctl nvme ethtool mkfs.erofs ipmitool dmidecode lspci thin_check sfdisk lvm dmsetup drbdadm drbdsetup)
+       smartctl nvme ethtool mkfs.erofs ipmitool dmidecode lspci thin_check sfdisk lvm dmsetup drbdadm drbdsetup
+       wipefs cmp cp timeout blockdev)
 for tool in "${tools[@]}"; do
     case "$tool" in
         systemd-boot.efi) candidate=$(find "$root/usr/lib/systemd/boot/efi" -name 'systemd-bootx64.efi' -print -quit) ;;
