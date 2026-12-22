@@ -121,6 +121,7 @@ assert '! -type l -perm /022' in (os2 / "mkosi.finalize.d/90-audit").read_text()
 assert "printf '\\nsecure-boot-enroll %s\\n' \"$enroll\"" in build
 esp = (os2 / "mkosi.repart/00-esp.conf").read_text()
 assert esp.index("CopyFiles=/efi:/") < esp.index("CopyFiles=/boot:/")
+assert not re.search(r"^\s*default\b", (os2 / "mkosi.extra/boot/loader/loader.conf").read_text(), re.M)
 assert 'rm -f -- "$BUILDROOT/efi/loader/loader.conf"' in (os2 / "mkosi.finalize.d/10-loader").read_text()
 assert "secure_boot_profile=" in (scripts / "audit-build.sh").read_text()
 assert 'python3 "$here/esp.py" "$build/$prefix.raw" loader/loader.conf' in (scripts / "audit-build.sh").read_text()

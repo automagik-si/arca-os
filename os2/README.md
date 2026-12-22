@@ -204,6 +204,10 @@ automatically.
   console. When firmware does enforce Secure Boot, the image runs exactly as
   a `required` image.
 
+`loader.conf` sets no `default`. systemd-boot 257 never matches a `default`
+pattern against an entry that has tries left, so with one the old version would
+start again after every update.
+
 The build removes the stock `loader.conf` that `bootctl` installs, so the
 image's is the only one on the ESP. `audit-build.sh` reads `loader.conf` from
 the ESP in the emitted disk image, following firmware's long-name rules, and
