@@ -66,6 +66,10 @@ jobs:
         run: |
           make static-analysis
 
+      - name: Install test tools
+        run: |
+          sudo apt-get install --yes dosfstools mtools
+
       - name: Run unit tests
         run: |
           cd incus-osd

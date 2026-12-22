@@ -52,6 +52,11 @@ type media struct {
 	// node is the boot partition of the disk, once it was recognized. told is what the screen has shown.
 	node string
 	told bytes.Buffer
+	// damage is what a check of the boot partition found, and kept the digest of the installed version's boot image.
+	damage string
+	kept   string
+	// again is set when the disk already had this version, so a restart could lead back here for ever.
+	again bool
 }
 
 func installedMedia() *media {
@@ -95,11 +100,12 @@ func quiet() {
 
 // report leaves what the screen shows on the boot partition too, for an owner who was not there to see it.
 func (m *media) report() {
-	if m.node == "" {
+	// Nothing is written to a partition with a damaged file, unless an upgrade has repaired it.
+	if m.node == "" || len(m.broken()) > 0 {
 		return
 	}
 
-	err := m.reopen()
+	err := m.reopen(true)
 	if err == nil {
 		err = m.replace(filepath.Join(m.boot, "arca-upgrade.txt"), m.told.Bytes())
 	}
@@ -141,6 +147,12 @@ func (m *media) start() int {
 		wait = 2 * time.Minute
 	}
 
+	if m.again {
+		action = "poweroff"
+
+		m.sayf("The machine would start from this medium again and again, so it switches off. Remove the medium and switch it on.")
+	}
+
 	m.report()
 	m.eject()
 	m.sayf("Remove the medium. The machine does a %s in %s.", action, wait)
@@ -173,6 +185,7 @@ type mediaRequest struct {
 	disk     string
 	network  bool
 	powerOff bool
+	testKeys bool
 	release  string
 	address  string
 	gateway  string
@@ -226,6 +239,8 @@ func (m *media) readSettings() (mediaRequest, error) {
 			want.network, ok = value == "yes", ok && choice(value, "yes", "no")
 		case "finish":
 			want.powerOff, ok = value == "poweroff", ok && choice(value, "reboot", "poweroff")
+		case "testkeys":
+			want.testKeys, ok = value == "yes", ok && choice(value, "yes", "no")
 		case "release":
 			want.release, ok = value, ok && addressPattern.MatchString(value)
 		case "address":
@@ -263,6 +278,14 @@ func (m *media) upgrade() (err error) {
 		return err
 	}
 
+	if m.imageFile("ca-mode") != "prod" {
+		if !want.testKeys {
+			return fail(kindInput, "this release is signed with test keys, which anybody may have: for a test machine make the media with testkeys=yes")
+		}
+
+		m.sayf("THIS RELEASE IS SIGNED WITH TEST KEYS. It does not belong on a machine that matters.")
+	}
+
 	defer func() {
 		closed := m.close()
 		if err == nil {
@@ -296,15 +319,10 @@ func (m *media) upgrade() (err error) {
 		return err
 	}
 
-	if s.version == want.version {
-		m.sayf("%s already runs version %s. Nothing was changed.", disk, want.version)
-
-		return nil
-	}
-
 	spare := s.spare()
-	if spare != nil && spare.version == want.version && spare.left > 0 {
-		m.sayf("Version %s is already installed on %s and starts next, or is on trial. Nothing was changed.", want.version, disk)
+	if s.version == want.version || spare != nil && spare.version == want.version && spare.left > 0 {
+		m.sayf("Version %s is already installed on %s. Nothing was changed.", want.version, disk)
+		m.again = want.start != "check"
 
 		return nil
 	}
@@ -426,9 +444,18 @@ func (m *media) fits(before *state, want mediaRequest, sealed []partition, image
 		}
 	}
 
-	err = m.reopen()
+	err = m.repair()
 	if err != nil {
 		return err
+	}
+
+	err = m.reopen(true)
+	if err != nil {
+		return err
+	}
+
+	if !m.unchanged(before) {
+		return fail(kindState, "the boot image of the installed version %s is not what it was during the checks", before.version)
 	}
 
 	now, err := m.read()
@@ -478,6 +505,16 @@ func (m *media) arm(before *state, want mediaRequest) error {
 	err = m.settle(after, want.version, fmt.Sprintf("ArcaOS_%s+%d-0.efi", want.version, tries))
 	if err != nil {
 		return err
+	}
+
+	// Read from the disk, not from memory.
+	err = m.reopen(false)
+	if err != nil {
+		return err
+	}
+
+	if !m.unchanged(before) {
+		return fail(kindInternal, "version %s is written and starts next, but the boot image of version %s was damaged on the way: there is no way back", want.version, before.version)
 	}
 
 	m.sayf("\nDONE. Version %s starts next. If it does not work after %d starts, version %s starts again.", want.version, tries, before.version)
