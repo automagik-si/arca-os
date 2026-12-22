@@ -1,0 +1,16 @@
+[Unit]
+Description=Match the microVM boot files on the engine volume to this image
+RequiresMountsFor=/var/lib/arca-engine
+After=systemd-tmpfiles-setup.service
+Before=arca.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/arca-os2/fc-images
+# A disk that hangs must not keep Arca and the health check from starting.
+TimeoutStartSec=2min
+TimeoutStopSec=10s
+
+[Install]
+WantedBy=multi-user.target

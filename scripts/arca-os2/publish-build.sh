@@ -42,6 +42,10 @@ signer=$(openssl pkey -in "$edkey" -pubout -outform DER | sha256sum | cut -d' ' 
 grep -qxE "update_(offline_)?ed25519_sha256=$signer" "$build/ca.info" ||
     die 'Ed25519 signer does not match the image update trust'
 (cd "$build" && sha256sum -c --quiet SHA256SUMS)
+# crun in the image is GPL, so its source is published with every version.
+crun_source=ArcaOS_$version.crun-source.tar
+[[ -s $build/$crun_source ]] && grep -Eq "^[0-9a-f]{64}  ${crun_source//./\\.}$" "$build/SHA256SUMS" ||
+    die "the build has no $crun_source"
 mkdir -p "$tree"
 exec 9>"$tree/.publish.lock"
 flock -n 9 || die 'another publisher owns this tree'
@@ -133,6 +137,7 @@ else
     import_release
     check_published
 fi
+install -m0644 "$build/$crun_source" "$tree/$version/$crun_source"
 jq -e --arg version "$version" --arg channel "$channel" \
     '.updates | any(.version == $version and (.channels | index($channel)) != null)' "$tree/index.json" >/dev/null
 openssl pkey -in "$edkey" -pubout -out "$work/update.pub"

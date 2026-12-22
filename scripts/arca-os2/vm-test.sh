@@ -105,7 +105,7 @@ if ! timeout 90m qemu-system-x86_64 -machine q35,smm=on,accel=kvm -cpu host -smp
     -global driver=cfi.pflash01,property=secure,value=on \
     -drive "if=pflash,unit=0,format=raw,readonly=on,file=$1" \
     -drive "if=pflash,unit=1,format=raw,file=$work/vars.fd" \
-    -drive "if=virtio,format=qcow2,file=$work/system.qcow2" \
+    -drive "if=virtio,format=qcow2,file=$work/system.qcow2,discard=unmap,detect-zeroes=unmap" \
     -drive "if=none,id=test,format=raw,readonly=on,file=$work/fixture.ext4" \
     -device virtio-blk-pci,drive=test,serial=arca-os2-fixtures \
     -chardev "socket,id=chrtpm,path=$work/tpm.sock" -tpmdev emulator,id=tpm0,chardev=chrtpm \

@@ -11,6 +11,7 @@ dmesg --console-level emerg
 
 fixture=/run/arca-os2-fixture
 state=/var/lib/arca-os2/rehearsal
+app=/var/lib/arca-engine/images/$(printf %064d 0).v1.erofs
 mkdir -p "$fixture" "$state"
 dev=/dev/disk/by-id/virtio-arca-os2-fixtures
 udevadm wait --timeout=45 "$dev"
@@ -88,6 +89,9 @@ reachable() {
 step=$(($(cat "$state/step" 2>/dev/null || echo 0) + 1))
 echo "$step" >"$state/step"
 if [ "$step" = 1 ]; then
+    # Arca stores an app image through the helper, and it must outlive every update and rollback.
+    printf app | runuser -u arca -- sudo -n /usr/local/sbin/arca-fc-helper publish-workload-image "${app##*/}"
+    sha256sum "$app" >"$state/owner-data.sha256"
     data_partitions >"$state/partitions"
     for folder in "$state" /var/lib/arca /var/lib/arca-engine; do
         head -c 8M /dev/urandom >"$folder/owner-data"

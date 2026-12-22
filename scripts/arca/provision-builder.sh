@@ -44,13 +44,15 @@ trap 'rm -rf "$tmp"' EXIT
 pkgs_upstream="binutils debian-archive-keyring devscripts libnbd-dev make mtools parted pigz pkgconf pipx qemu-utils zip"
 pkgs_kernel="bc bison cpio debhelper dpkg-dev flex git kmod libdw-dev libelf-dev libssl-dev rsync zstd pahole"
 pkgs_arca="equivs reprepro gnupg efitools openssl jq curl musl-tools shellcheck sudo python3-requests ca-certificates file"
+# Arca OS 2 builds crun against these libraries.
+pkgs_crun="libcap-dev libjson-c-dev libseccomp-dev libsystemd-dev"
 pkgs_extra="build-essential fakeroot patch gdisk xz-utils"
 
 log "apt: updating package lists"
 apt-get update -q
 # Debian names the pahole package dwarves in some releases.
 # shellcheck disable=SC2086
-set -- $pkgs_upstream $pkgs_kernel $pkgs_arca $pkgs_extra
+set -- $pkgs_upstream $pkgs_kernel $pkgs_arca $pkgs_crun $pkgs_extra
 want=()
 for p in "$@"; do
 	if [ "$p" = pahole ] && ! apt-cache show pahole >/dev/null 2>&1; then

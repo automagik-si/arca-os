@@ -25,6 +25,8 @@ if grep -Eq '^(flags|Features)[[:space:]]*:.*[[:space:]](vmx|svm)([[:space:]]|$)
         die 'KVM is advertised but /dev/kvm is unavailable to arca'
 fi
 
+systemctl is-active --quiet arca-fc-images.service || die 'the microVM boot files do not match this image'
+
 # The helper's read-only list verb checks its root-owned settings and jail store.
 answer=$(runuser -u arca -- sudo -n /usr/local/sbin/arca-fc-helper list os2-health) ||
     die 'Firecracker helper self-test failed'
