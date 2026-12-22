@@ -197,6 +197,12 @@ if [[ $profile == rehearsal-fail ]]; then
     touch "$media/mkosi.extra/usr/lib/arca-os2/force-unhealthy"
 fi
 
+# Every boot image can be the rescue media of its release, so its initrd holds what checks and writes one.
+for file in os-update update-keys; do
+    cp -a "$media/mkosi.extra/usr/lib/arca-os2/$file" "$media/initrd-tree/usr/lib/arca-os2/$file"
+done
+cp -a "$media/mkosi.extra/usr/lib/sysupdate.d" "$media/initrd-tree/usr/lib/sysupdate.d"
+
 epoch=$(date -u -d "${version:0:4}-${version:4:2}-${version:6:2} ${version:8:2}:${version:10:2}" +%s)
 mkdir -p "$work/initrd-artifacts"
 mkosi -C "$media/initrd" --output-dir "$work/initrd-artifacts" --workspace-dir "$work" \

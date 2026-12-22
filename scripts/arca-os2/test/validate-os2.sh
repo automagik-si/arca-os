@@ -1326,6 +1326,7 @@ expect_failure 'usage' "$lib/perimeter" validate
 "$here/test/enrollment-console.sh"
 "$here/test/provision.sh"
 "$here/test/fc-images.sh"
+"$here/test/upgrade-media.sh"
 
 # nvidia-init does nothing without an NVIDIA display controller and stops at the first failing step.
 nv=$tmp/nvidia-init

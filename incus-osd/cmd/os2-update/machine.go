@@ -30,15 +30,19 @@ type machine struct {
 	held      *os.File
 	sfdisk    string
 	sysupdate string
-	systemctl string
-	ip        string
-	nft       string
-	link      []string
-	free      func(path string) (int64, error)
-	flush     func(path string) error
-	started   func() time.Time
-	knock     func(address string)
-	place     func(path string) int
+	// definitions tells the writer about a disk that is not the one the system runs from.
+	definitions string
+	systemctl   string
+	ip          string
+	nft         string
+	link        []string
+	free        func(path string) (int64, error)
+	flush       func(path string) error
+	started     func() time.Time
+	knock       func(address string)
+	place       func(path string) int
+	// ready runs between the last check of a release and the first write.
+	ready func(image string) error
 	// How long a gateway may take to answer before a restart, how long a version on trial may take, and between two looks.
 	patience time.Duration
 	limit    time.Duration
@@ -347,7 +351,11 @@ func (m *machine) imageVersion() string {
 		return ""
 	}
 
-	for line := range strings.Lines(string(release)) {
+	return versionIn(string(release))
+}
+
+func versionIn(release string) string {
+	for line := range strings.Lines(release) {
 		value, ok := strings.CutPrefix(strings.TrimSpace(line), "IMAGE_VERSION=")
 		value = strings.Trim(value, `"'`)
 

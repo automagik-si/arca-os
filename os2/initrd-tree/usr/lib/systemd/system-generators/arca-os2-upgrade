@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Rescue media bring their settings as a credential. The initrd then only upgrades the installed disk: it never
+# provisions a disk, and it never starts a system from one.
+set -eu
+
+[ -e "${ARCA_OS2_SETTINGS:-/.extra/credentials/arca-upgrade.cred}" ] || exit 0
+
+early=$2
+printf '%s\n' '[Unit]' 'Description=Arca OS 2 rescue media' 'Requires=basic.target arca-os2-upgrade.service' \
+    'After=basic.target' 'AllowIsolate=yes' >"$early/initrd.target"
+for unit in arca-os2-provision.service systemd-repart.service systemd-veritysetup@usr.service; do
+    ln -s /dev/null "$early/$unit"
+done

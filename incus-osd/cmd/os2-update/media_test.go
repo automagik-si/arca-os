@@ -1,0 +1,580 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	apiupdate "github.com/lxc/incus-os/incus-osd/api/images"
+)
+
+// uki makes a boot image with the sections the media reads.
+func uki(version string, policyKey string) []byte {
+	data, verity, _ := hashes(version)
+	sections := []struct{ name, content string }{
+		{".osrel", "ID=debian\nIMAGE_VERSION=\"" + version + "\"\n"},
+		{".cmdline", "usrhash=" + data + verity + " rw root=/dev/mapper/root\x00"},
+		{".pcrpkey", policyKey},
+	}
+
+	const headers = 1024
+
+	out := make([]byte, headers+1024*len(sections))
+	copy(out, "MZ")
+	binary.LittleEndian.PutUint32(out[0x3c:], 64)
+	copy(out[64:], "PE\x00\x00\x64\x86")
+	binary.LittleEndian.PutUint16(out[70:], uint16(len(sections))) //nolint:gosec
+
+	for i, s := range sections {
+		header := out[88+40*i:]
+		copy(header, s.name)
+		binary.LittleEndian.PutUint32(header[8:], uint32(len(s.content))) //nolint:gosec
+		binary.LittleEndian.PutUint32(header[16:], 1024)
+		binary.LittleEndian.PutUint32(header[20:], uint32(headers+1024*i)) //nolint:gosec
+	}
+
+	for i, s := range sections {
+		copy(out[headers+1024*i:], s.content)
+	}
+
+	return out
+}
+
+func policyKey(t *testing.T) string {
+	t.Helper()
+
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	der, err := x509.MarshalPKIXPublicKey(public)
+	require.NoError(t, err)
+
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+}
+
+// mediaFixture is a machine that version A provisioned, started from the media of version B.
+type mediaFixture struct {
+	*fixture
+
+	media    *media
+	screen   *bytes.Buffer
+	settings map[string]string
+	release  *release
+	medium   string
+	policy   string
+}
+
+func newMediaFixture(t *testing.T) *mediaFixture {
+	t.Helper()
+
+	f := &mediaFixture{fixture: newFixture(t), screen: &bytes.Buffer{}, policy: policyKey(t)}
+	path := func(name string) string { return filepath.Join(f.dir, name) }
+
+	for _, dir := range []string{"dev", "sys/block/vda", "volume/EFI/Linux", "volume/loader", "usr-a/lib/arca-os2", "medium/arca-upgrade", "run"} {
+		require.NoError(t, os.MkdirAll(path(dir), 0o700))
+	}
+
+	// The media finds the disk under its device name.
+	disk := path("dev/vda")
+	require.NoError(t, os.Rename(path("disk.img"), disk))
+	f.put(f.disk, disk+"\n")
+	f.put(path("sys/block/vda/size"), "81920\n")
+
+	f.boot(versionA)
+	f.machine.boot, f.esp, f.loader = path("volume"), path("volume/EFI/Linux"), path("volume/loader/loader.conf")
+	f.staging = path("run/staging")
+	f.records = path("records")
+	f.put(f.loader, "default ArcaOS_*\ntimeout 3\neditor no\n")
+	f.putBytes(f.file(versionA+".efi"), uki(versionA, f.policy))
+	f.put(path("usr-a/lib/os-release"), "IMAGE_VERSION=\""+versionA+"\"\n")
+	f.put(path("usr-a/lib/arca-os2/encryption-profile"), "tpm2\n")
+	f.put(path("usr-a/lib/arca-os2/secure-boot-profile"), "required\n")
+	f.script(path("image/security-mode"), "echo tpm2 true")
+	f.script(path("image/secure-boot-mode"), "echo required true")
+	f.script(path("veritysetup"), `echo "$*" >>`+path("verified"))
+	f.script(path("fsck"), "exit 0")
+	f.script(path("udevadm"), "exit 0")
+	f.writer("")
+
+	for _, number := range []int{8, 9, 10} {
+		f.seal(number, f.policy)
+	}
+
+	f.medium = path("medium/arca-upgrade/ArcaOS_" + versionB + ".release")
+	f.release = f.newRelease(versionB, f.policy)
+	f.putBytes(f.medium, f.release.stream(f.key))
+
+	f.settings = map[string]string{"version": versionB, "channel": "stable", "digest": f.release.digest(), "start": "auto"}
+
+	base := *testMachine(f.dir)
+	base.sysupdate = f.sysupdate
+	f.media = &media{
+		machine: base, settingsFile: path("arca-upgrade.cred"), run: path("run"), sys: path("sys"), dev: path("dev"), transfers: path("transfers"), networks: path("run/network"),
+		veritysetup: path("veritysetup"), fsck: path("fsck"), udevadm: path("udevadm"), screen: f.screen,
+		answers: make(chan string), volumes: func(string) []string { return []string{"stick"} },
+		mount: f.mount, unmount: os.Remove,
+		settleFor: time.Millisecond, giveUp: 50 * time.Millisecond, countdown: time.Millisecond,
+	}
+
+	require.NoError(t, os.MkdirAll(path("transfers"), 0o700))
+	f.put(path("transfers/10-usr.transfer"), "[Transfer]\nProtectVersion=%A\n[Source]\nPath=/var/lib/arca-os2/update\n[Target]\nPath=auto\n")
+	f.put(path("transfers/90-uki.transfer"), "[Source]\nPath=/var/lib/arca-os2/update\n[Target]\nPath=/EFI/Linux\nPathRelativeTo=boot\n")
+
+	return f
+}
+
+func (f *mediaFixture) putBytes(path string, content []byte) {
+	f.t.Helper()
+	require.NoError(f.t, os.WriteFile(path, content, 0o600))
+}
+
+// mount shows the folder that stands for a volume.
+func (f *mediaFixture) mount(kind string, source string, target string, _ bool) error {
+	folder := map[string]string{"stick": "medium", f.image() + "1": "volume", f.image() + "2": "usr-a", "tmpfs": "tmp"}[source]
+	if folder == "" || (kind == "erofs") != (folder == "usr-a") {
+		return os.ErrInvalid
+	}
+
+	err := os.MkdirAll(filepath.Join(f.dir, folder), 0o700)
+	if err != nil {
+		return err
+	}
+
+	_ = os.Remove(target)
+
+	return os.Symlink(filepath.Join(f.dir, folder), target)
+}
+
+// seal writes the LUKS2 header of a data partition as systemd-repart leaves it.
+func (f *mediaFixture) seal(number int, key string) {
+	f.t.Helper()
+
+	header, err := json.Marshal(map[string]any{"tokens": map[string]any{
+		"0": map[string]any{"type": "systemd-tpm2", "tpm2-pcrs": []int{7}, "tpm2_pubkey_pcrs": []int{11}, "tpm2_pubkey": base64.StdEncoding.EncodeToString([]byte(key))},
+		"1": map[string]any{"type": "systemd-recovery"},
+	}})
+	require.NoError(f.t, err)
+
+	block := make([]byte, 16384)
+	copy(block, "LUKS\xba\xbe\x00\x02")
+	binary.BigEndian.PutUint64(block[8:], 16384)
+	copy(block[4096:], header)
+	f.overwrite(number, block)
+}
+
+func (f *mediaFixture) overwrite(number int, content []byte) {
+	f.t.Helper()
+
+	table, err := f.table(f.image())
+	require.NoError(f.t, err)
+
+	disk, err := os.OpenFile(f.image(), os.O_WRONLY, 0)
+	require.NoError(f.t, err)
+
+	_, err = disk.WriteAt(content, table[number-1].Start*512)
+	require.NoError(f.t, err)
+	require.NoError(f.t, disk.Close())
+}
+
+// newRelease is a release whose boot image can be read.
+func (*mediaFixture) newRelease(version string, policyKey string) *release {
+	r := newRelease(version)
+
+	for i := range r.update.Files {
+		if r.update.Files[i].Type != apiupdate.UpdateFileTypeUpdateEFI {
+			continue
+		}
+
+		r.files[i] = compressed(uki(version, policyKey))
+		sum := sha256.Sum256(r.files[i])
+		r.update.Files[i].Sha256, r.update.Files[i].Size = hex.EncodeToString(sum[:]), int64(len(r.files[i]))
+	}
+
+	return r
+}
+
+// upgrade starts the media once.
+func (f *mediaFixture) upgrade() error {
+	f.t.Helper()
+
+	lines := make([]string, 0, len(f.settings)+1)
+	lines = append(lines, "# written by upgrade-media.sh\n")
+
+	for key, value := range f.settings {
+		lines = append(lines, key+"="+value)
+	}
+
+	f.put(f.media.settingsFile, strings.Join(lines, "\n")+"\n")
+	f.screen.Reset()
+
+	return f.media.upgrade()
+}
+
+func (f *mediaFixture) keeps(before map[int]string, changed ...int) {
+	f.t.Helper()
+
+	after := f.digests()
+
+	for number, sum := range before {
+		if len(changed) > 0 && number >= changed[0] && number <= changed[1] {
+			require.NotEqual(f.t, sum, after[number], "partition %d", number)
+		} else {
+			require.Equal(f.t, sum, after[number], "partition %d", number)
+		}
+	}
+}
+
+func TestMediaUpgradesAndKeepsTheRest(t *testing.T) {
+	t.Parallel()
+
+	f := newMediaFixture(t)
+	before := f.digests()
+	kept, err := os.ReadFile(f.file(versionA + ".efi"))
+	require.NoError(t, err)
+
+	require.NoError(t, f.upgrade(), f.screen)
+	f.keeps(before, 5, 7)
+
+	// The old version stays confirmed and the new one has its three tries.
+	require.Equal(t, []string{versionA + ".efi", versionB + "+3-0.efi"}, f.images())
+
+	now, err := os.ReadFile(f.file(versionA + ".efi"))
+	require.NoError(t, err)
+	require.Equal(t, kept, now)
+
+	loader, err := os.ReadFile(f.loader)
+	require.NoError(t, err)
+	require.Equal(t, "timeout 3\neditor no\n", string(loader))
+
+	table, err := f.table(f.image())
+	require.NoError(t, err)
+
+	names := make([]string, 0, len(table))
+	for _, p := range table {
+		names = append(names, p.Name)
+	}
+
+	require.Equal(t, []string{
+		"esp", "ArcaOS_" + versionA, "ArcaOS_" + versionA + "-verity", "ArcaOS_" + versionA + "-verity-sig",
+		"ArcaOS_" + versionB, "ArcaOS_" + versionB + "-verity", "ArcaOS_" + versionB + "-verity-sig", "root", "arca-state", "arca-engine",
+	}, names)
+
+	// The new version has no record of its own of what started it.
+	trial, err := os.ReadFile(filepath.Join(f.dir, "volume/arca-os2-trial.json"))
+	require.NoError(t, err)
+	require.JSONEq(t, `{"version":"`+versionB+`","digest":"`+f.release.digest()+`","probes":[{"kind":"network"}]}`, string(trial))
+
+	verified, err := os.ReadFile(filepath.Join(f.dir, "verified"))
+	require.NoError(t, err)
+
+	for number, version := range map[int]string{2: versionA, 5: versionB} {
+		data, verity, _ := hashes(version)
+		line := "verify " + f.image() + strconv.Itoa(number) + " " + f.image() + strconv.Itoa(number+1) + " " + data + verity
+		require.Contains(t, string(verified), line)
+	}
+
+	uki, err := os.ReadFile(filepath.Join(f.dir, "run/transfers/90-uki.transfer"))
+	require.NoError(t, err)
+	require.Equal(t, "[Source]\nPath="+f.dir+"/run/staging\n[Target]\nPath="+f.dir+"/run/esp/EFI/Linux\n", string(uki))
+
+	usr, err := os.ReadFile(filepath.Join(f.dir, "run/transfers/10-usr.transfer"))
+	require.NoError(t, err)
+	require.Equal(t, "[Transfer]\nProtectVersion="+versionA+"\n[Source]\nPath="+f.dir+"/run/staging\n[Target]\nPath="+f.image()+"\n", string(usr))
+
+	require.Contains(t, f.screen.String(), "version "+versionA)
+	require.Contains(t, f.screen.String(), "arca-engine")
+
+	// Firmware may start the medium again before the new version had its chance, or while it is on trial.
+	before, images := f.digests(), f.images()
+
+	for _, name := range []string{versionB + "+3-0.efi", versionB + "+1-2.efi", versionB + ".efi"} {
+		require.NoError(t, os.Rename(f.file(images[1]), f.file(name)))
+		images = f.images()
+		require.NoError(t, f.upgrade())
+		f.keeps(before)
+		require.Equal(t, images, f.images())
+	}
+}
+
+func TestMediaTriesAFailedVersionOnlyWhenTold(t *testing.T) {
+	t.Parallel()
+
+	f := newMediaFixture(t)
+	require.NoError(t, f.upgrade(), f.screen)
+	require.NoError(t, os.Rename(f.file(versionB+"+3-0.efi"), f.file(versionB+"+0-3.efi")))
+	f.put(filepath.Join(f.dir, "volume/arca-os2-trial.json"), `{"version":"`+versionB+`","digest":"`+f.release.digest()+`","reason":"the network gateway does not answer"}`)
+
+	before := f.digests()
+	f.refused(kindState, f.upgrade())
+	require.Contains(t, f.screen.String(), "the network gateway does not answer")
+	f.keeps(before)
+
+	f.settings["retry"] = "yes"
+	f.settings["network"] = "no"
+	require.NoError(t, f.upgrade(), f.screen)
+	require.Equal(t, []string{versionA + ".efi", versionB + "+3-0.efi"}, f.images())
+
+	trial, err := os.ReadFile(filepath.Join(f.dir, "volume/arca-os2-trial.json"))
+	require.NoError(t, err)
+	require.JSONEq(t, `{"version":"`+versionB+`","digest":"`+f.release.digest()+`","probes":[]}`, string(trial))
+}
+
+func TestMediaRefusesBeforeTheFirstWrite(t *testing.T) {
+	t.Parallel()
+
+	part := func(option string, number int, value string) func(f *mediaFixture) {
+		return func(f *mediaFixture) {
+			require.NoError(f.t, command("sfdisk", "--quiet", "--no-reread", option, f.image(), strconv.Itoa(number), value).Run())
+		}
+	}
+	script := func(name string, body string) func(f *mediaFixture) {
+		return func(f *mediaFixture) { f.script(filepath.Join(f.dir, name), body) }
+	}
+	set := func(key string, value string) func(f *mediaFixture) {
+		return func(f *mediaFixture) { f.settings[key] = value }
+	}
+
+	for name, test := range map[string]struct {
+		words  string
+		change func(f *mediaFixture)
+	}{
+		"a partition is missing": {"partitions", func(f *mediaFixture) {
+			require.NoError(f.t, command("sfdisk", "--quiet", "--no-reread", "--delete", f.image(), "6").Run())
+		}},
+		"no data partition yet": {"holds an installed Arca OS 2", func(f *mediaFixture) {
+			require.NoError(f.t, command("sfdisk", "--quiet", "--no-reread", "--delete", f.image(), "5", "6", "7", "8", "9", "10").Run())
+		}},
+		"another label on the data":       {"partition 10", part("--part-label", 10, "backup")},
+		"another label on a slot":         {"partition 6", part("--part-label", 6, "swap")},
+		"another type of partition 9":     {"partition 9", part("--part-type", 9, slotTypes[0])},
+		"another type of the ESP":         {"partition 1", part("--part-type", 1, slotTypes[0])},
+		"a foreign slot":                  {"slot", part("--part-uuid", 2, "11111111-1111-1111-1111-111111111111")},
+		"no TPM on this machine":          {"TPM or Secure Boot", script("image/security-mode", "exit 1")},
+		"Secure Boot is off":              {"TPM or Secure Boot", script("image/secure-boot-mode", "exit 1")},
+		"the installed version is broken": {"damaged", script("veritysetup", "exit 1")},
+		"the ESP cannot be repaired":      {"boot partition", script("fsck", "exit 4")},
+		"another encryption profile": {"profile", func(f *mediaFixture) {
+			f.put(filepath.Join(f.dir, "usr-a/lib/arca-os2/encryption-profile"), "no-tpm2-opt-in\n")
+		}},
+		"another Secure Boot profile": {"profile", func(f *mediaFixture) {
+			f.put(filepath.Join(f.dir, "usr-a/lib/arca-os2/secure-boot-profile"), "no-secure-boot-opt-in\n")
+		}},
+		"another version in the slot than its boot image says": {"boot image", func(f *mediaFixture) {
+			f.put(filepath.Join(f.dir, "usr-a/lib/os-release"), "IMAGE_VERSION=\"202512010000\"\n")
+		}},
+		"a data volume without encryption": {"arca-engine", func(f *mediaFixture) { f.overwrite(10, make([]byte, 16384)) }},
+		"a data volume for another key":    {"arca-state", func(f *mediaFixture) { f.seal(9, policyKey(f.t)) }},
+		"a release with another policy key": {"another key", func(f *mediaFixture) {
+			f.release = f.newRelease(versionB, policyKey(f.t))
+			f.settings["digest"] = f.release.digest()
+			f.putBytes(f.medium, f.release.stream(f.key))
+		}},
+		"a full ESP": {"no room", func(f *mediaFixture) {
+			f.media.free = func(path string) (int64, error) {
+				if strings.Contains(path, "esp") {
+					return mib, nil
+				}
+
+				return 1 << 40, nil
+			}
+		}},
+		"no confirmed version": {"no confirmed version", func(f *mediaFixture) {
+			require.NoError(f.t, os.Rename(f.file(versionA+".efi"), f.file(versionA+"+2-1.efi")))
+		}},
+		"a boot image that cannot be read": {"boot image", func(f *mediaFixture) { f.put(f.file(versionA+".efi"), "not a program") }},
+		"another disk is named":            {"disk", set("disk", "/dev/disk/by-id/other")},
+		"a kernel name for the disk":       {"settings", set("disk", "/dev/vda")},
+		"a wrong digest":                   {"approved", set("digest", strings.Repeat("0", 64))},
+		"another channel":                  {"channel", set("channel", "testing")},
+		"an unknown setting":               {"settings", set("target", "all")},
+		"an impossible value":              {"settings", set("start", "yes")},
+		"no version":                       {"settings", func(f *mediaFixture) { delete(f.settings, "version") }},
+		"an address without a card":        {"settings", set("address", "192.0.2.4/24")},
+		"no release on the medium":         {"release", func(f *mediaFixture) { require.NoError(f.t, os.Remove(f.medium)) }},
+		"another key signed the release": {"not signed", func(f *mediaFixture) {
+			_, foreign, err := ed25519.GenerateKey(rand.Reader)
+			require.NoError(f.t, err)
+			f.putBytes(f.medium, f.release.stream(foreign))
+		}},
+		"a cut release": {"ended", func(f *mediaFixture) {
+			stream := f.release.stream(f.key)
+			f.putBytes(f.medium, stream[:len(stream)-100])
+		}},
+		"an older release": {"not newer", func(f *mediaFixture) {
+			f.release = f.newRelease("202512310000", f.policy)
+			f.settings["version"], f.settings["digest"] = "202512310000", f.release.digest()
+			f.putBytes(filepath.Join(filepath.Dir(f.medium), "ArcaOS_202512310000.release"), f.release.stream(f.key))
+		}},
+		"two installed disks": {"more than one", func(f *mediaFixture) { f.secondDisk() }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newMediaFixture(t)
+			test.change(f)
+
+			before, images := f.digests(), f.images()
+			whole, err := os.ReadFile(f.image())
+			require.NoError(t, err)
+
+			err = f.upgrade()
+			require.Error(t, err)
+			require.Contains(t, err.Error(), test.words)
+
+			after, err := os.ReadFile(f.image())
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(whole, after), "the disk changed")
+			f.keeps(before)
+			require.Equal(t, images, f.images())
+			require.NoFileExists(t, f.calls)
+			require.NoFileExists(t, filepath.Join(f.dir, "volume/arca-os2-trial.json"))
+
+			loader, err := os.ReadFile(f.loader)
+			require.NoError(t, err)
+			require.Contains(t, string(loader), "default ArcaOS_*")
+		})
+	}
+}
+
+// secondDisk adds a copy of the installed disk.
+func (f *mediaFixture) secondDisk() {
+	content, err := os.ReadFile(f.image())
+	require.NoError(f.t, err)
+	f.putBytes(filepath.Join(f.dir, "dev/vdb"), content)
+	require.NoError(f.t, os.MkdirAll(filepath.Join(f.dir, "sys/block/vdb"), 0o700))
+	f.put(filepath.Join(f.dir, "sys/block/vdb/size"), "81920\n")
+}
+
+func TestMediaTakesTheNamedDiskOfTwo(t *testing.T) {
+	t.Parallel()
+
+	f := newMediaFixture(t)
+	f.secondDisk()
+
+	other, err := os.ReadFile(filepath.Join(f.dir, "dev/vdb"))
+	require.NoError(t, err)
+
+	require.NoError(t, os.MkdirAll(filepath.Join(f.dir, "dev/disk/by-id"), 0o700))
+	require.NoError(t, os.Symlink("../../vda", filepath.Join(f.dir, "dev/disk/by-id/nvme-EXAMPLE")))
+	f.settings["disk"] = "/dev/disk/by-id/nvme-EXAMPLE"
+	require.NoError(t, f.upgrade(), f.screen)
+	require.Contains(t, f.images(), versionB+"+3-0.efi")
+
+	after, err := os.ReadFile(filepath.Join(f.dir, "dev/vdb"))
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(other, after))
+}
+
+func TestMediaAsksUnlessToldNotTo(t *testing.T) {
+	t.Parallel()
+
+	f := newMediaFixture(t)
+	before := f.digests()
+
+	f.settings["start"] = "check"
+	require.NoError(t, f.upgrade())
+	f.keeps(before)
+	require.Contains(t, f.screen.String(), "arca-engine")
+
+	delete(f.settings, "start")
+
+	for _, answer := range []string{"", "yes", "UPGRADE"} {
+		go func() { f.media.answers <- answer }()
+
+		err := f.upgrade()
+		if answer != "UPGRADE" {
+			f.refused(kindInput, err)
+			f.keeps(before)
+
+			continue
+		}
+
+		require.NoError(t, err)
+		f.keeps(before, 5, 7)
+	}
+}
+
+func TestMediaStartsOverAfterACut(t *testing.T) {
+	t.Parallel()
+
+	f := newMediaFixture(t)
+	before := f.digests()
+	f.writer("exit 9")
+	f.refused(kindInternal, f.upgrade())
+	require.Equal(t, []string{versionA + ".efi"}, f.images())
+
+	after := f.digests()
+	for _, number := range []int{1, 2, 3, 4, 8, 9, 10} {
+		require.Equal(t, before[number], after[number], "partition %d", number)
+	}
+
+	f.writer("")
+	require.NoError(t, f.upgrade(), f.screen)
+	require.Equal(t, []string{versionA + ".efi", versionB + "+3-0.efi"}, f.images())
+}
+
+func TestMediaDoesNotArmASlotThatReadsBackWrong(t *testing.T) {
+	t.Parallel()
+
+	f := newMediaFixture(t)
+	f.script(f.media.veritysetup, `case "$2" in *5) exit 1 ;; esac`)
+	f.refused(kindInternal, f.upgrade())
+	require.Equal(t, []string{versionA + ".efi"}, f.images())
+}
+
+func TestMediaFetchesTheRelease(t *testing.T) {
+	t.Parallel()
+
+	f := newMediaFixture(t)
+	requests := 0
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		stream := f.release.stream(f.key)
+
+		// The first download breaks off.
+		if requests == 1 {
+			stream = stream[:len(stream)/2]
+		}
+
+		_, _ = w.Write(stream)
+	}))
+
+	defer server.Close()
+
+	require.NoError(t, os.Remove(f.medium))
+	f.settings["release"] = server.URL + "/ArcaOS.release"
+	f.settings["address"], f.settings["gateway"], f.settings["card"] = "192.0.2.4/24", "192.0.2.1", "02:00:00:00:00:01"
+	require.NoError(t, f.upgrade(), f.screen)
+	require.Equal(t, 2, requests)
+	require.Equal(t, []string{versionA + ".efi", versionB + "+3-0.efi"}, f.images())
+
+	network, err := os.ReadFile(filepath.Join(f.dir, "run/network/05-arca-upgrade.network"))
+	require.NoError(t, err)
+	require.Equal(t, "[Match]\nMACAddress=02:00:00:00:00:01\n\n[Network]\nAddress=192.0.2.4/24\nGateway=192.0.2.1\n", string(network))
+}
+
+func TestMediaRunsOnlyWithItsSettings(t *testing.T) {
+	t.Parallel()
+
+	f := newMediaFixture(t)
+	f.refused(kindInput, f.media.upgrade())
+	require.Equal(t, []string{versionA + ".efi"}, f.images())
+}

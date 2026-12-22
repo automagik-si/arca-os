@@ -73,6 +73,10 @@ func (m *machine) stage(want request, in io.Reader) error {
 	image := filepath.Join(m.staging, "ArcaOS_"+want.version+".efi")
 
 	err = m.bootable(image)
+	if err == nil && m.ready != nil {
+		err = m.ready(image)
+	}
+
 	if err != nil {
 		return err
 	}
@@ -198,6 +202,10 @@ func (m *machine) write(s *state, h *history) error {
 
 	// systemd-sysupdate writes the three partitions, then the boot image with no tries, so nothing starts it yet.
 	writer := command(m.sysupdate, "update", version)
+	if m.definitions != "" {
+		writer.Args = append(writer.Args, "--definitions="+m.definitions)
+	}
+
 	writer.Stdout = os.Stderr
 	writer.Stderr = os.Stderr
 	writer.ExtraFiles = []*os.File{m.held}

@@ -57,6 +57,13 @@ func fail(kind string, format string, args ...any) error {
 }
 
 func main() {
+	// The initrd of rescue media calls this verb, never a running system.
+	if len(os.Args) == 2 && os.Args[1] == "media" {
+		_ = os.Setenv("PATH", "/usr/sbin:/usr/bin")
+
+		os.Exit(installedMedia().start())
+	}
+
 	os.Exit(start(installed(), os.Args[1:]))
 }
 
