@@ -524,19 +524,37 @@ What happens to a named drive that this system has no record of:
 | anything else, or a pool that does not open or is damaged | refused, nothing is changed | erased, new pool |
 | anything that is mounted or otherwise in use | refused, nothing is changed | refused, nothing is changed |
 
-**`erase` is valid for one boot.** The first boot that looks for the drive removes the
-line from the file, also when it was not needed, the drive was missing or refused, or
-the preparation failed. Only a power loss during the preparation lets it count for one
-more boot. After that the drive is judged as in the table, so data written to it later
-is never erased without a new line. A pool that this system has finished is never
-erased, with or without the line.
+**`erase` is valid for one boot.** That boot removes the line from the file, also when it
+was not needed, the drive was missing or refused, or the preparation failed. If the boot
+loses its power before the drive has its new partition, the line is still there and
+counts for one more boot. A remark above it says so. The consent is kept nowhere else:
+take the line out and it is gone. After that the drive is judged as in the table, so data
+written to it later is never erased without a new line. A pool that this system has
+finished is never erased, with or without the line.
+
+"Zeros at both ends" means the first and last 16 MiB. The space between them is not read,
+because that would take hours. A drive with data only there counts as blank.
 
 `arca-os2-storage-pools.service` prepares and activates the pools on every boot
 before Arca starts, one after the other with a time limit each. It records its
-progress in `/var/lib/arca-os2/storage`: a creation cut short by a power loss
-starts over, and a finished pool is only ever activated. It never repairs or
-reformats one. The pools follow the encryption of the system volumes. Sealed
-pools print their recovery keys on the console once, like the other volumes.
+progress in `/var/lib/arca-os2/storage`. A finished pool is only ever activated, never
+repaired or reformatted. When a creation was cut short, the next boot looks at what the
+partition holds now, whatever the record says:
+
+| The partition of an unfinished pool holds | The next boot |
+| --- | --- |
+| nothing: no signature, zeros in the first MiB, the last MiB as it was | creates the pool |
+| our volume group without any volume | creates the pool again |
+| our volume group with its thin pool | keeps the pool as it is and uses it |
+| anything else | refuses it, nothing is changed |
+
+A refused data drive needs a new `erase` line. The system pool has no such line. If
+nothing in it is needed, fill the first and last MiB of partition 11 with zeros from
+rescue Linux; an encrypted one needs a reinstallation instead. A power loss while the
+partition itself is made can also leave a drive that is refused and needs the line.
+
+The pools follow the encryption of the system volumes. Sealed pools print their
+recovery keys on the console once, like the other volumes.
 
 ### Replacing or reinstalling a drive
 
@@ -651,8 +669,9 @@ install a three-try UKI on the ESP. Boot assessment requires a responsive
 Arca socket, a read-only Firecracker helper probe through the Arca user,
 accessible KVM when advertised, a correctly mounted engine, and every storage
 pool that the previous version opened last. This also holds when the drive is not
-there, because the new version may lack its driver. If the previous version cannot
-open the pool either after the fallback, the pool is at fault and no longer counts.
+there, because the new version may lack its driver. If the previous version, or any other
+that has passed its assessment, cannot open the pool either after the fallback, the pool
+is at fault and no longer counts.
 A dead drive therefore costs one fallback, and the refused version must then be
 installed again. A failed
 health check reboots an unblessed entry so systemd-boot can try again and fall

@@ -48,7 +48,7 @@ node() {
     for name in storage-pools drives; do
         sed -E -e "s,/dev/(disk|mapper|console|tty0),$dev/\1,g; s,/run/arca-os,$tmp/run/arca-os,g" \
             -e "s|/var/lib/arca-os2|$tmp/state|g; s|/etc/arca-os|$tmp/etc|g; s|=/usr/lib/arca-os2|=$lib|" \
-            -e "s,/usr/lib/systemd/systemd-cryptsetup,systemd-cryptsetup,; s,\[ -b ,[ -e ,g; s,/usr/lib/os-release,$tmp/os-release,; s/conv=notrunc,fsync/conv=notrunc/" \
+            -e "s,/usr/lib/systemd/systemd-cryptsetup,systemd-cryptsetup,; s,\[ -b ,[ -e ,g; s,/usr/lib/os-release,$tmp/os-release,; s,/sys/firmware/efi/efivars,$tmp/efivars,; s/conv=notrunc,fsync/conv=notrunc/" \
             "$lib/$name" >"$tmp/lib/$name"
     done
     # Every storage-pools process reads this file first, so these are exactly the processes a simulated power loss ends.
@@ -126,13 +126,16 @@ def cell(name, column):
 def vg_on(device):
     with open(os.path.realpath(device), "rb") as f:
         marker = re.match(rb"LVM2 (\S+) (\S+) (\d)", f.read(200))
-    return [x.decode() for x in marker.groups()] if marker else None
+    return [x.decode() for x in marker.groups()] if marker else None  # the digit: 0 no volumes, 1 a thin pool, 2 others
 
 def write_vg(device, name, ident, pool):
     with open(os.path.realpath(device), "r+b") as f:
         f.write(f"LVM2 {name} {ident} {pool} ".encode())
 
-if tool == "lsblk":
+if tool == "lsblk" and args[1] == "NAME,TYPE,SERIAL" and world.get("renamed") and (root / "state/storage/pool1").exists():
+    data = next(d for d in drives if drives[d]["serial"] == world["renamed"])
+    print("\n".join(f"{d}{'x' if d == data else ''} disk {drives[d]['serial']}" for d in sorted(drives)))
+elif tool == "lsblk":
     flags, columns, target = args[0], args[1].split(","), args[2] if len(args) > 2 else None
     if target and target not in drives | parts | world["maps"]:
         sys.exit(32)
@@ -207,7 +210,9 @@ elif tool == "lvm":
         world["active"][f"{dev}/mapper/{name}-pool"] = mine[0]
         save()
         crash("lvcreate " + name)
-    elif "/" in args[-1] and found[mine[0]][2] == "0":
+    elif verb == "lvs" and "-a" in args:
+        print({"0": "", "1": f"  thin{name[-1]}\n  [lvol0_pmspare]", "2": "  customer"}[found[mine[0]][2]])
+    elif "/" in args[-1] and found[mine[0]][2] != "1":
         sys.exit(5)
     elif verb == "lvchange" and "-ay" in args:
         crash("activate " + name)
@@ -249,7 +254,7 @@ version() { printf 'IMAGE_VERSION=%s\n' "$1" >"$tmp/os-release"; }
 # A freshly provisioned node: the system drive with its empty pool partition, a blank data drive and a blank spare.
 fresh() {
     python3 -IS -c 'import shutil,sys; [shutil.rmtree(p, ignore_errors=True) for p in sys.argv[1:]]' \
-        "$dev" "$tmp/run" "$tmp/state" "$tmp/etc"
+        "$dev" "$tmp/run" "$tmp/state" "$tmp/etc" "$tmp/efivars"
     rm -f "$tmp/erased"
     version 202601010001
     mkdir -p "$dev/mapper" "$dev/disk/by-id" "$tmp/run/arca-os2" "$tmp/state/storage" "$tmp/etc"
@@ -273,11 +278,11 @@ boot() {
     : >"$tmp/calls"
     WORLD=$tmp PATH="$stub:$PATH" "$tmp/lib/storage-pools" >"$tmp/log" 2>&1
 }
-# Every boot that ends leaves a report and no consent, in storage.conf or in the record, whether or not it erased anything.
+# A consent is never copied into a record, and every boot that ends leaves a report and no consent, whatever it erased.
 start() {
     boot && [[ ! -e $tmp/refused ]] || { cat "$tmp/log" >&2; exit 1; }
     [[ $(stat -c %a "$tmp/run/arca-os/storage-pools.json") == 644 ]]
-    if grep -s '^erase=' "$tmp/etc/storage.conf" "$tmp/state/storage/pool1"; then printf 'the consent outlived its boot\n' >&2; cat "$tmp/log" >&2; exit 1; fi
+    if grep -s 'erase=' "$tmp/etc/storage.conf" "$tmp/state/storage/"*; then printf 'the consent outlived its boot\n' >&2; cat "$tmp/log" >&2; exit 1; fi
 }
 # power_loss POINT: the boot ends there; false if it never came to that point.
 power_loss() {
@@ -286,6 +291,7 @@ power_loss() {
     [[ $1 != sync-* ]] || : >"$tmp/count-syncs"
     { boot; } 2>/dev/null || status=$?
     rm -f "$tmp/count-syncs"
+    if grep -s 'erase=' "$tmp/state/storage/"*; then printf 'the consent is in a record\n' >&2; return 1; fi
     [[ $status == 137 ]] || { printf 'no power loss at %s: exit %s\n' "$1" "$status" >&2; cat "$tmp/log" >&2; return 1; }
 }
 # expect FILTER: the report satisfies the jq filter.
@@ -330,11 +336,152 @@ interrupted() {
     [[ -z $2 ]] || cp "$top/used" "$data"
     seed data=DATA0001 $2
     power_loss "$1"
-    expect "$good0 and .pools[1].error == \"preparation did not finish\""
+    expect '.pools[1].error == "preparation did not finish"'
     reboot
     start
     expect "$good0 and $good1"
     [[ $(wc -l <"$tmp/erased") == 1 ]]
+}
+# What an unfinished pool partition holds counts more than the record: only a blank one, or our volume group without
+# any volume, is filled. Everything else needs a new consent.
+inside() {
+    local change reason loss encryption
+    while IFS='|' read -r encryption loss reason change; do
+        fresh $encryption
+        seed data=DATA0001
+        power_loss "$loss"
+        reboot
+        world "$change"
+        for _ in 1 2; do
+            refused "$reason"
+            expect '.pools[1].error | endswith("; nothing was changed; add erase=DATA0001 to storage.conf to erase it")'
+            reboot
+        done
+        world 'world["health"] = {}'
+        seed data=DATA0001 erase=DATA0001
+        start
+        expect "$good0 and $good1"
+        [[ $(wc -l <"$tmp/erased") == 2 ]]
+    done
+}
+# Another drive with the same volume group stops the creation, and the partition stays as it is from then on.
+taken() {
+    fresh
+    printf 'LVM2 vg_nvme1 ffff 1 ' | dd of="$spare" conv=notrunc status=none
+    seed data=DATA0001
+    start
+    expect "$good0 and (.pools[1].error | contains(\"another drive already carries a volume group vg_nvme1\"))"
+    reboot
+    mke2fs -qF -t ext4 "${data}p1" 2>/dev/null
+    refused 'holds data this node did not write; nothing was changed; add erase=DATA0001'
+    reboot
+    world 'del drives[spare]'
+    refused 'holds data this node did not write; nothing was changed; add erase=DATA0001'
+}
+# A pool that was whole before its record said so is kept with what it holds by then; the system pool likewise.
+whole() {
+    local before
+    fresh "$@"
+    seed data=DATA0001
+    power_loss 'lvcreate vg_nvme1'
+    reboot
+    printf 'customer volumes' | dd of="${data}p1" bs=1 seek=2000000 conv=notrunc status=none
+    before=$(cat "$data"* | sha256sum)
+    for _ in 1 2; do
+        start
+        expect "$good0 and $good1"
+        [[ $(cat "$data"* | sha256sum) == "$before" ]]
+        no_creation
+        reboot
+    done
+    fresh "$@"
+    power_loss 'lvcreate vg_nvme0'
+    reboot
+    printf 'customer volumes' | dd of="${system}p11" bs=1 seek=2000000 conv=notrunc status=none
+    before=$(cat "$system"* | sha256sum)
+    start
+    expect "$good0"
+    [[ $(cat "$system"* | sha256sum) == "$before" ]]
+    no_creation
+}
+# The system pool has no consent at all: other content is refused at every boot.
+system_inside() {
+    local change before
+    while IFS= read -r change; do
+        fresh
+        power_loss 'vgcreate vg_nvme0'
+        reboot
+        world "$change"
+        before=$(cat "$system"* | sha256sum)
+        for _ in 1 2; do
+            start
+            expect '.pools[0].error | contains("nothing was changed")'
+            [[ $(cat "$system"* | sha256sum) == "$before" ]]
+            reboot
+        done
+    done
+}
+# Old bytes at the end of a new partition, as on a drive without TRIM, are no reason to refuse it; new ones are.
+leftovers() {
+    fresh
+    printf 'old' | dd of="${system}p11" bs=1 seek=4194000 conv=notrunc status=none
+    power_loss sync-2
+    reboot
+    if [[ -n $1 ]]; then
+        printf 'new' | dd of="${system}p11" bs=1 seek=4194000 conv=notrunc status=none
+        start
+        expect '.pools[0].error | contains("data this node did not write")'
+        no_creation
+    else
+        start
+        expect "$good0"
+    fi
+}
+# taken_back POINT: whatever moment the power failed at, a consent the owner takes out of storage.conf is gone.
+taken_back() {
+    fresh
+    cp "$top/used" "$data"
+    seed data=DATA0001 erase=DATA0001
+    power_loss "$1"
+    reboot
+    # The owner may take out the line alone, without the remark above it.
+    grep -qx erase=DATA0001 "$tmp/etc/storage.conf"
+    sed -i /^erase=/d "$tmp/etc/storage.conf"
+    for _ in 1 2; do refused 'add erase=DATA0001'; reboot; done
+    [[ ! -e $tmp/erased ]]
+}
+# A consent that a power loss left behind does not give up what the partition it made holds now.
+left_behind() {
+    fresh
+    cp "$top/used" "$data"
+    seed data=DATA0001 erase=DATA0001
+    power_loss after-repart
+    reboot
+    grep -qx erase=DATA0001 "$tmp/etc/storage.conf"
+    mke2fs -qF -t ext4 "${data}p1" 2>/dev/null
+    for _ in 1 2; do refused 'nothing was changed; add erase=DATA0001'; reboot; done
+}
+# A storage.conf that cannot be changed would give the same consent again and again, so it gives none.
+fixed_config() {
+    [[ $EUID != 0 ]] || return 0
+    fresh
+    cp "$top/used" "$data"
+    seed data=DATA0001 erase=DATA0001
+    for _ in 1 2; do
+        chmod 500 "$tmp/etc"
+        boot || true
+        chmod 700 "$tmp/etc"
+        expect "$good0 and (.pools[1].error | contains(\"add erase=DATA0001\"))"
+        [[ ! -e $tmp/erased ]]
+        reboot
+    done
+}
+# The drive must still answer to its kernel name when the partition table is written.
+renamed() {
+    fresh
+    seed data=DATA0001
+    world 'world["renamed"] = "DATA0001"'
+    refused 'changed its kernel name'
 }
 # later KIND: the drive gained data after a preparation that never made a partition.
 later() {
@@ -523,6 +670,9 @@ fails() {
     blamed "${@:2}"
     reboot
 }
+# The boot loader names the counter of a version that is still on trial.
+settled() { mkdir -p "$tmp/efivars" && rm -f "$tmp/efivars/LoaderBootCountPath-"* && : >"$tmp/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"; }
+on_trial() { settled && : >"$tmp/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"; }
 versions() {
     finished
     blamed
@@ -559,6 +709,30 @@ versions() {
     blamed
     reboot
     fails 'world["dead"] = data + "p1"'
+    # A version opens the pool, goes back for another reason, and the drive dies before the old version is up again.
+    # Once the settled old version has failed after a refusal, the pool is at fault, whichever version opened it.
+    version 202601010002
+    world 'world["dead"] = ""'
+    start
+    reboot
+    version 202601010003
+    start
+    reboot
+    settled
+    version 202601010002
+    fails 'world["dead"] = data + "p1"' pool1
+    on_trial
+    version 202601010004
+    fails '' pool1
+    fails '' pool1
+    # Going back to the old version and forward again costs no second refusal.
+    settled
+    version 202601010002
+    fails ''
+    on_trial
+    version 202601010004
+    fails ''
+    rm -r "$tmp/efivars"
     # A replacement drive whose preparation fails never held a pool that another version could open.
     version 202601010002
     world 'world["dead"] = ""'
@@ -581,8 +755,35 @@ groups() {
         aside interrupted "$point" ''
         aside interrupted "$point" erase=DATA0001
     done
-    # Each record and each change of storage.conf syncs twice: the first 4 are for pool0, and pool1 makes 8.
-    for n in {5..12}; do aside interrupted "sync-$n" erase=DATA0001; done
+    # Each record and each change of storage.conf syncs twice: one change comes first, then 4 for pool0 and 8 for pool1.
+    for n in {1..14}; do aside interrupted "sync-$n" erase=DATA0001; done
+    for point in sync-{3..8} 'activate vg_nvme0' before-repart; do aside taken_back "$point"; done
+    aside left_behind
+    aside fixed_config
+    aside renamed
+    aside taken
+    aside whole
+    aside whole luks2-tpm2
+    aside leftovers ''
+    aside leftovers new
+    aside inside <<'CASES'
+|after-repart|holds data this node did not write|import subprocess; subprocess.run(["mke2fs", "-qF", "-t", "ext4", data + "p1"], check=True, stderr=-3)
+|vgcreate vg_nvme1|holds data this node did not write|import subprocess; subprocess.run(["mke2fs", "-qF", "-t", "ext4", data + "p1"], check=True, stderr=-3)
+|vgcreate vg_nvme1|holds data this node did not write|Path(data + "p1").write_bytes(b"LVM2 other 00 1 ".ljust(4 << 20, b"\0"))
+|lvcreate vg_nvme1|vg_nvme1 holds volumes but no thin1|Path(data + "p1").write_bytes(b"LVM2 vg_nvme1 00 2 ".ljust(4 << 20, b"\0"))
+CASES
+    aside inside <<'CASES'
+|lvcreate vg_nvme1|vg_nvme1/thin1 is unhealthy: thin-pool|world["health"] = {data + "p1": "failed"}
+|after-repart|holds data this node did not write|Path(data + "p1").write_bytes(b"\0" * 4096 + b"x" + b"\0" * ((4 << 20) - 4097))
+|after-repart|holds data this node did not write|Path(data + "p1").write_bytes(b"\0" * ((4 << 20) - 1) + b"x")
+luks2-tpm2|after-repart|holds data this node did not write|Path(data + "p1").write_bytes(b"x".ljust(4 << 20, b"\0"))
+luks2-tpm2|vgcreate vg_nvme1|the pool is not encrypted but the system volumes are|parts[data + "p1"]["luks"] = False
+CASES
+    aside system_inside <<'CASES'
+import subprocess; subprocess.run(["mke2fs", "-qF", "-t", "ext4", system + "p11"], check=True, stderr=-3)
+Path(system + "p11").write_bytes(b"LVM2 vg_nvme0 00 2 ".ljust(4 << 20, b"\0"))
+Path(system + "p11").write_bytes(b"LVM2 other 00 1 ".ljust(4 << 20, b"\0"))
+CASES
     for consent in '' erase=DATA0001; do
         aside changed "$consent"
         for content in known volume unknown; do aside unprepared "$consent" "$content"; done
@@ -665,6 +866,13 @@ refused 'no longer names the data drive'
 # Data nobody recorded is never taken for an empty pool.
 fresh
 printf 'x' | dd of="${system}p11" bs=1 seek=4096 conv=notrunc status=none
+start
+expect '.pools[0].error | contains("data this node did not write")'
+no_creation
+# A RAID member can have its only mark near the end: version 1.0 metadata, 8 KiB before it.
+fresh
+world 'import struct; at = 8176; raid = bytearray(256); struct.pack_into("<II", raid, 0, 0xa92b4efc, 1); struct.pack_into("<Q", raid, 144, at); f = open(system + "p11", "r+b"); f.seek(at * 512); f.write(raid); f.close()'
+[[ $(wipefs --noheadings -O TYPE "${system}p11") == linux_raid_member ]]
 start
 expect '.pools[0].error | contains("data this node did not write")'
 no_creation

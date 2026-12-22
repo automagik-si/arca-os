@@ -19,6 +19,9 @@ config=/etc/arca-os/storage.conf
 posture=$run/posture
 results=$run/pools
 report=/run/arca-os/storage-pools.json
+loader=/sys/firmware/efi/efivars
+loader_id=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+tried='# erase= was read at one boot and counts for one more'
 blank=1048576
 
 encrypted_host() { grep -Eqx 'volume_root=luks2-.+' "$posture" 2>/dev/null; }
@@ -49,23 +52,33 @@ names_no_drive() {
     [ -f "$config" ] && check_drive_config "$config" data && [ -z "$named" ]
 }
 
-# withdraw_consent FILE MODE: erase= counts for one boot, whatever became of it, so that it never meets a drive that
-# comes back later.
-withdraw_consent() {
-    [ ! -L "$1" ] && [ -f "$1" ] && grep -q '^erase=' "$1" || return 0
-    sed '/^erase=/d' "$1" >"$1.tmp" && chmod "$2" "$1.tmp" && sync "$1.tmp" && mv -fT "$1.tmp" "$1" && sync "${1%/*}"
+# change_config SED_SCRIPT: storage.conf outlives a power loss in one piece.
+change_config() {
+    sed "$1" "$config" >"$config.tmp" && chmod 0644 "$config.tmp" && sync "$config.tmp" &&
+        mv -fT "$config.tmp" "$config" && sync "${config%/*}"
+}
+config_has() { [ ! -L "$config" ] && [ -f "$config" ] && grep -Eq "$1" "$config"; }
+withdraw_consent() { ! config_has "^erase=|^$tried\$" || change_config "/^erase=/d; /^$tried\$/d"; }
+
+# The consent stays in storage.conf, where the owner can take it back, until the drive has its partition. It counts for
+# one boot, and for one more only if that boot lost its power, so that it never meets a drive that comes back later.
+take_consent() {
+    config_has '^erase=' || return 0
+    given=$(config_value "$config" erase)
+    if config_has "^$tried\$"; then
+        withdraw_consent && : >"$results/pool1/last-try" || return 1
+    else
+        change_config "1i$tried" || return 1
+    fi
+    printf '%s\n' "$given" >"$results/pool1/consent"
 }
 
-# Only a power loss leaves a consent in the record. It counts for this boot, and is on no drive any more if this boot
-# is cut short too.
-inherit_consent() {
-    inherited=$(sed -n 's/^erase=//p' "$state/pool1" 2>/dev/null) || return 0
-    withdraw_consent "$state/pool1" 0600 && printf '%s\n' "$inherited" >"$results/pool1/consent"
-}
+# The boot loader names the boot counter of a version on trial, and none for a version that has been confirmed.
+settled() { [ -e "$loader/LoaderInfo-$loader_id" ] && [ ! -e "$loader/LoaderBootCountPath-$loader_id" ]; }
 
 # boot-ok refuses a version that cannot open a pool which another version opened last, also when the drive is missing:
-# this version may lack its driver. When the version that opened it fails too after that, the pool is at fault, and
-# going back once more would not help.
+# this version may lack its driver. When, after such a refusal, the version that opened it or a confirmed one fails
+# too, the pool is at fault, and going back once more would not help.
 compare_versions() {
     opened=$state/opened-$1
     refused=$state/refused-$1
@@ -74,11 +87,11 @@ compare_versions() {
         rm -f "$refused"
         [ "$(cat "$opened" 2>/dev/null)" = "$version" ] || printf '%s\n' "$version" >"$opened"
     elif [ -s "$opened" ] && grep -qsx phase=ready "$state/$1"; then
-        if [ "$(cat "$opened")" != "$version" ]; then
+        if [ -e "$refused" ] && { [ "$(cat "$opened")" = "$version" ] || settled; }; then
+            rm -f "$opened" "$refused"
+        elif [ "$(cat "$opened")" != "$version" ]; then
             : >"$results/$1/regression"
             : >"$refused"
-        elif [ -e "$refused" ]; then
-            rm -f "$opened" "$refused"
         fi
     fi
 }
@@ -98,14 +111,15 @@ if [ $# -eq 0 ]; then
         [ ! -d "$results/$pool" ] || printf 'preparation did not finish\n' >"$results/$pool/error"
     done
     write_report
-    inherit_consent || boot_message 'arca-os2-storage-pools: cannot withdraw the erase consent from the pool record'
+    [ ! -d "$results/pool1" ] || take_consent ||
+        boot_message 'arca-os2-storage-pools: cannot change storage.conf, so its erase consent does not count'
     for pool in pool0 pool1; do
         [ -d "$results/$pool" ] || continue
         status=0
         timeout --kill-after=10 180 "$0" "$pool" || status=$?
         [ "$status" -ne 0 ] || rm -f "${results:?}/${pool:?}/error"
         compare_versions "$pool" || boot_message "arca-os2-storage-pools: cannot record which version opened $pool"
-        [ "$pool" = pool0 ] || { withdraw_consent "$config" 0644 && withdraw_consent "$state/pool1" 0600; } ||
+        [ "$pool" = pool0 ] || withdraw_consent ||
             boot_message 'arca-os2-storage-pools: cannot withdraw the erase consent'
         write_report
     done
@@ -131,10 +145,23 @@ note() { printf '%s\n' "$2" >"$result/$1"; }
 recorded() { sed -n "s/^$1=//p" "$record"; }
 uuid_pattern='[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 
-# The record outlives a power loss in one piece. It proves that a partition is ours to fill, not that a drive is.
+# The record outlives a power loss in one piece. It proves that this node made a partition, not what the partition holds.
 save_record() {
     { printf '%s\n' "$@" >"$record.tmp" && sync "$record.tmp" && mv -fT "$record.tmp" "$record" && sync "$state"; } ||
         die 'cannot record the pool state'
+}
+
+# The end of a new partition can hold old bytes, on a drive without TRIM. The record tells them from later ones.
+read_ending() {
+    bytes=$(blockdev --getsize64 "$partition") || die "cannot read $partition"
+    dd if="$partition" of="$run/ending" bs="$blank" skip=$((bytes / blank - 1)) status=none || die "cannot read $partition"
+    ending=$(sha256sum "$run/ending")
+    ending=${ending%% *}
+}
+save_unfinished() {
+    phase=creating
+    read_ending
+    save_record phase=creating "partuuid=$partuuid" "serial=$known" "name=$named" "ending=$ending"
 }
 
 load_record() {
@@ -157,8 +184,6 @@ find_partition() {
     [ "$(printf '%s\n' "$partition" | wc -l)" = 1 ] || die 'several drives carry this pool partition'
     [ "$(lsblk -dnro PARTLABEL "$partition")" = "$label" ] || die 'the pool partition has another label'
 }
-
-zeroed() { cmp -s -n "$blank" "$1" /dev/zero; }
 
 locate_system_pool() {
     system=$(cat "$run/disk")
@@ -197,6 +222,9 @@ partition_drive() {
         printf '[Partition]\nEncrypt=off\n' >"$definitions/10-$label.conf.d/60-no-tpm2.conf"
         set --
     fi
+    # The name comes from a listing that is some seconds old by now.
+    target=$drive
+    resolve_drive "$serial" && [ "$drive" = "$target" ] || die "drive $serial changed its kernel name"
     systemd-repart --dry-run=no --empty="$empty" --definitions="$definitions" "$@" "$drive" >&2 ||
         die "systemd-repart failed on drive $serial"
     udevadm settle --timeout=30 || true
@@ -235,25 +263,33 @@ locate_data_pool() {
     fi
     known=$serial
     note serial "$serial"
-    if [ -n "$partition" ]; then
-        [ "$(lsblk -dnpo PKNAME "$partition")" = "$drive" ] || die "the pool partition is not on drive $serial"
+    [ -z "$partition" ] || [ "$(lsblk -dnpo PKNAME "$partition")" = "$drive" ] ||
+        die "the pool partition is not on drive $serial"
+    if [ "$phase" = ready ]; then
+        [ -n "$partition" ] || die "the pool partition is missing from drive $serial"
         return 0
     fi
-    [ "$phase" != ready ] || die "the pool partition is missing from drive $serial"
+    consent=$(cat "$result/consent" 2>/dev/null) || consent=
+    [ -z "$consent" ] || [ "$consent" = "$serial" ] || die "erase= names $consent but the data drive is $serial"
+    keep="; nothing was changed; add erase=$serial to storage.conf to erase it"
+    if [ -n "$partition" ]; then
+        # A consent left by a power loss has done its work here: only a new one gives up what the partition holds now.
+        if [ -z "$consent" ] || [ -e "$result/last-try" ]; then
+            advice=$keep
+            return 0
+        fi
+        partition=
+    fi
 
     # RAID controllers report no transport for their drives.
     case "$(lsblk -dnro RM,TRAN "$drive")" in
         '0 usb' | [!0]* | '') die "drive $serial is a USB or removable drive" ;;
     esac
-    given=$(config_value "$config" erase)
-    [ -z "$given" ] || [ "$given" = "$serial" ] || die "erase= names $given but the data drive is $serial"
-    consent=$given
-    [ "$(cat "$result/consent" 2>/dev/null)" != "$serial" ] || consent=$serial
     # Without its partition an unfinished record says nothing about the drive, so it is judged as a new one.
     phase=creating
     if [ -z "$consent" ] && find_lost_pool; then
         phase=found
-        advice="; nothing was changed; add erase=$serial to storage.conf to erase it"
+        advice=$keep
         return 0
     fi
     if [ -n "$consent" ]; then
@@ -263,10 +299,10 @@ locate_data_pool() {
     fi
     drive_idle "$drive" || die "$problem"
     partuuid=$(cat /proc/sys/kernel/random/uuid)
-    # The record carries a consent given at this boot over a power loss, but not one that it has carried already.
-    save_record phase=creating "partuuid=$partuuid" "serial=$serial" "name=$named" ${given:+"erase=$given"}
-    withdraw_consent "$config" 0644 || die 'cannot withdraw the erase consent'
+    save_record phase=creating "partuuid=$partuuid" "serial=$serial" "name=$named"
     partition_drive
+    save_unfinished
+    withdraw_consent || die 'cannot withdraw the erase consent'
 }
 
 # The pool device is the LUKS mapping, or the partition itself: a second mapping of a plain one would duplicate the PV.
@@ -305,13 +341,41 @@ on_pool() {
 }
 field() { on_pool "$1" --noheadings --nosuffix --units b --separator '|' -o "$2" "$3" | tr -d ' '; }
 
+# What the partition holds counts more than an unfinished record: somebody may have used it since. It is filled only
+# if it is blank, or holds our volume group without any volume. A whole pool is kept, and anything else is refused.
+judge_partition() {
+    own=0
+    found=$(wipefs --noheadings -O TYPE "$device") || die "cannot read $device"
+    if [ -z "$found" ] && cmp -s -n "$blank" "$device" /dev/zero; then
+        [ -n "$phase" ] || save_unfinished
+        read_ending
+        if [ "$ending" = "$(recorded ending)" ] || [ "$(tr -d '\000' <"$run/ending" | wc -c)" = 0 ]; then return 0; fi
+    fi
+    foreign='the pool partition holds data this node did not write'
+    [ -n "$phase" ] || die "$foreign"
+    found=$(on_pool pvs --noheadings -o vg_name "$device") && [ "$(printf '%s\n' "$found" | tr -d ' ')" = "$vg" ] ||
+        die "$foreign"
+    found=$(on_pool lvs -a --noheadings -o lv_name "$vg") || die "cannot list the volumes of $vg"
+    found=$(printf '%s\n' "$found" | tr -d ' []')
+    if [ -z "$found" ]; then
+        own=1
+    elif printf '%s\n' "$found" | grep -qx "$thin"; then
+        phase=found
+    else
+        die "$vg holds volumes but no $thin"
+    fi
+}
+
 create_pool() {
-    # Nothing uses a pool before its record says ready, so an interrupted creation simply starts over.
     on_pool vgchange -an "$vg" >/dev/null 2>&1 || true
     [ "$(lsblk -nrpo NAME "$device" | wc -l)" = 1 ] || die 'an unfinished pool is still active'
-    dd if=/dev/zero of="$device" bs="$blank" count=1 conv=notrunc,fsync status=none || die 'cannot clear the pool'
     others=$(timeout 60 lvm vgs --noheadings -o vg_name) || die 'cannot list the volume groups'
-    ! printf '%s\n' "$others" | tr -d ' ' | grep -qx "$vg" || die "another drive already carries a volume group $vg"
+    [ "$(printf '%s\n' "$others" | tr -d ' ' | grep -cx "$vg")" = "$own" ] ||
+        die "another drive already carries a volume group $vg"
+    advice=
+    enroll_recovery_key
+    [ "$own" = 0 ] || dd if=/dev/zero of="$device" bs="$blank" count=1 conv=notrunc,fsync status=none ||
+        die 'cannot clear the unfinished pool'
     on_pool vgcreate --yes --setautoactivation n --physicalextentsize 4m "$vg" "$device" >&2 || die "could not create $vg"
     free=$(field vgs vg_free_count "$vg")
     [ "${free:-0}" -gt 32 ] || die 'the drive is too small for a pool'
@@ -319,12 +383,11 @@ create_pool() {
     metadata=$((free / 512))
     [ "$metadata" -ge 16 ] || metadata=16
     [ "$metadata" -le 3968 ] || metadata=3968
-    # A twentieth stays free, so that a full pool can still be extended.
+    # A twentieth stays free, so that a full pool can still be extended. A full pool fails writes at once; DRBD then
+    # drops this replica instead of stalling its peers.
     on_pool lvcreate --yes --type thin-pool --name "$thin" --extents $((free - 2 * metadata - free / 20)) \
-        --poolmetadatasize $((metadata * 4))m --poolmetadataspare y --chunksize 64k --zero y "$vg" >&2 ||
+        --poolmetadatasize $((metadata * 4))m --poolmetadataspare y --chunksize 64k --zero y --errorwhenfull y "$vg" >&2 ||
         die "could not create $vg/$thin"
-    # A full pool fails writes at once; DRBD then drops this replica instead of stalling its peers.
-    on_pool lvchange --errorwhenfull y "$vg/$thin" >&2 || die "could not configure $vg/$thin"
     vg_uuid=$(field vgs vg_uuid "$vg")
     size=$(field lvs lv_size "$vg/$thin")
     [ -n "$vg_uuid" ] && [ "${size:-0}" -gt 0 ] || die "could not read back $vg/$thin"
@@ -362,18 +425,13 @@ grep -Eqx 'volume_root=(none-opt-in|luks2-.+)' "$posture" || die 'the encryption
 load_record
 if [ "$pool" = pool0 ]; then
     locate_system_pool
+    [ "$phase" = ready ] || advice='; nothing was changed'
 else
     locate_data_pool
-    # The erase is done once the partition exists, so the record gives up the consent.
-    [ "$phase" != creating ] || save_record phase=creating "partuuid=$partuuid" "serial=$known" "name=$named"
 fi
 open_partition
-if [ "$pool" = pool0 ] && [ -z "$phase" ]; then
-    zeroed "$device" || die 'the partition holds data this node did not write; nothing was changed'
-    save_record phase=creating "partuuid=$partuuid" "serial=$known"
-    phase=creating
-fi
-[ "$phase" != creating ] || { enroll_recovery_key; create_pool; }
+case "$phase" in '' | creating) judge_partition ;; esac
+[ "$phase" != creating ] || create_pool
 activate_pool
 grep -q "^volume_$label=" "$posture" || printf 'volume_%s=%s\n' "$label" "$method" >>"$posture"
 boot_message "arca-os2-storage-pools: $vg/$thin is active on drive ${known:-without a serial}"
