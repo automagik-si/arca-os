@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -159,9 +160,20 @@ func keeps(files map[string]string, kept map[string]string) bool {
 	return len(kept) > 0
 }
 
-// forgetUnfinished takes a boot image off the list if a cut left it under the name of its writer too, and it is not the one that
-// runs. No start needs it yet. The repair may keep the writer's name only, and then the next update writes the image again.
+// forgetUnfinished takes a boot image off the list if a cut left it under the name of its writer too, and the one that runs is
+// another and is there. No start needs it yet. The repair may keep the writer's name only, and then the next update writes the
+// image again.
 func (b *bootVolume) forgetUnfinished(root string, running string) {
+	runs := func(name string) bool {
+		match := entryPattern.FindStringSubmatch(filepath.Base(name))
+
+		return match != nil && match[1] == running
+	}
+
+	if !slices.ContainsFunc(slices.Collect(maps.Keys(b.kept)), runs) {
+		return
+	}
+
 	names, _ := filepath.Glob(filepath.Join(root, "EFI/Linux/.#sysupdate*"))
 
 	for _, name := range names {

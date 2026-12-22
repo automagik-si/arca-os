@@ -909,6 +909,7 @@ func TestOnlyAnUnfinishedImageMayGo(t *testing.T) {
 		image, rest, content string
 		gone                 bool
 	}{
+		"no running image":     {espWritten, espWriting, "new", false},
 		"the writer's name":    {espWritten, espWriting, "new", true},
 		"another content":      {espWritten, espWriting, "half", false},
 		"an armed image":       {espArmed, rest + "+3-0.efi0123456789abcdef", "new", false},
@@ -923,6 +924,10 @@ func TestOnlyAnUnfinishedImageMayGo(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Join(root, espFolder), 0o700))
 		require.NoError(t, os.WriteFile(filepath.Join(root, test.image), []byte("new"), 0o600))
 		require.NoError(t, os.WriteFile(filepath.Join(root, test.rest), []byte(test.content), 0o600))
+
+		if name != "no running image" {
+			require.NoError(t, os.WriteFile(filepath.Join(root, espInstalled), []byte("old"), 0o600))
+		}
 
 		b := &bootVolume{}
 		b.kept = b.bootFiles(root, "")
@@ -997,8 +1002,10 @@ func newESPVolume(t *testing.T) *espVolume {
 	}
 	v.machine = &machine{
 		records: filepath.Join(dir, "records"), trouble: filepath.Join(dir, "trouble"), log: filepath.Join(dir, "log"),
-		flush: func(string) error { return nil }, place: func(string) int { return 0 },
+		osRelease: filepath.Join(dir, "os-release"),
+		flush:     func(string) error { return nil }, place: func(string) int { return 0 },
 	}
+	require.NoError(t, os.WriteFile(v.machine.osRelease, []byte("IMAGE_VERSION="+versionA+"\n"), 0o600))
 	v.store(nil)
 	v.run("/usr/sbin/mkfs.fat", "-F", "32", "-s", "1", v.node)
 	v.run("mmd", "-i", v.node, "::/EFI", "::/EFI/Linux", "::/EFI/BOOT", "::/EFI/systemd", "::/loader")
@@ -1697,8 +1704,8 @@ func TestADamagedBootPartitionIsReported(t *testing.T) {
 	f.refused(kindBusy, f.checkBoot(&bootVolume{node: f.node()}, time.Minute))
 }
 
-// A boot image that goes can take blocks of another one with it. So with a damaged boot partition no update is written or
-// started, but the running version is confirmed and the way back stays open.
+// A boot image that goes can take blocks of another one with it. So with a damaged boot partition no update is written, but
+// everything that only renames goes on: an update that waits, the confirmation and the way back.
 func TestADamagedBootPartitionStopsUpdatesOnly(t *testing.T) {
 	t.Parallel()
 
@@ -1707,24 +1714,28 @@ func TestADamagedBootPartitionStopsUpdatesOnly(t *testing.T) {
 	require.NoError(t, f.stage(versionB))
 	f.put(f.trouble, `Broken: see "A damaged boot partition"`)
 
-	// Without the damage, a changed image is removed here.
-	f.put(f.file(versionB+"+0-0.efi"), "changed")
+	refused := func(args ...string) {
+		t.Helper()
 
-	for _, args := range [][]string{{"stage", versionC, "testing", strings.Repeat("0", 64)}, {"reboot", versionB}} {
 		_, err := f.run(strings.NewReader(""), args...)
 		require.ErrorContains(t, err, "A damaged boot partition", args[0])
+		require.Contains(t, f.images(), versionB+"+0-0.efi")
 	}
 
-	require.Equal(t, []string{versionA + ".efi", versionB + "+0-0.efi"}, f.images())
-	require.NoError(t, os.Remove(f.trouble))
-	_, err := f.run(nil, "reboot", versionB)
-	require.ErrorContains(t, err, "is removed")
-	require.NoError(t, f.stage(versionB))
+	refused("stage", versionC, "testing", strings.Repeat("0", 64))
+
+	// Without the damage, a changed image is removed here.
+	staged := f.file(versionB + "+0-0.efi")
+	image, err := os.ReadFile(staged)
+	require.NoError(t, err)
+	f.put(staged, "changed")
+	refused("reboot", versionB)
+	f.putBytes(staged, image)
+
 	_, err = f.run(nil, "reboot", versionB)
 	require.NoError(t, err)
 
 	f.start(versionB, 3)
-	f.put(f.trouble, "Broken.")
 	f.healthy()
 	require.Equal(t, []string{versionA + ".efi", versionB + ".efi"}, f.images())
 
@@ -1761,4 +1772,118 @@ func TestAnUpdateStartsOverAfterACutInTheWritersRename(t *testing.T) {
 	f.healthy()
 	require.Equal(t, []string{versionA + ".efi", versionB + ".efi"}, f.images())
 	require.NoError(t, f.stage(versionC))
+}
+
+// A torn write can leave a piece of a long name. It is no part of the next name for the kernel, and not for this reader.
+func TestAPieceOfALongNameIsNoPartOfTheNext(t *testing.T) {
+	t.Parallel()
+
+	v := newESPVolume(t)
+	v.store(v.moments[0])
+
+	image := filepath.Join(filepath.Dir(v.node), "file")
+	v.run("mcopy", "-i", v.node, image, "::/"+espArmed)
+	v.run("mcopy", "-i", v.node, image, "::/"+espConfirmed)
+
+	whole := v.load()
+	records := v.records(whole)
+	size := len(v.contents[espWritten])
+	piece, next := v.entry(whole, records, v.firstBlock(espArmed), size), v.entry(whole, records, v.firstBlock(espConfirmed), size)
+
+	short := func(i int) string {
+		name := whole[records[i]:]
+
+		return espFolder + strings.TrimSpace(string(name[:8])) + "." + string(name[8:11])
+	}
+
+	// The first name has three parts and the second one two. The last part comes first, and the short name follows.
+	for name, test := range map[string]struct {
+		records []int
+		names   []string
+	}{
+		"nothing is torn":       {[]int{piece - 3, piece - 2, piece - 1, piece, next - 2, next - 1, next}, []string{espArmed, espConfirmed}},
+		"the beginning is gone": {[]int{piece - 2, piece - 1, next - 2, next - 1, next}, []string{espConfirmed}},
+		"the end is gone":       {[]int{piece - 3, piece - 2, next - 2, next - 1, next}, []string{espConfirmed}},
+		"a part is gone":        {[]int{piece - 3, piece - 1, piece, next - 2, next - 1, next}, []string{short(piece), espConfirmed}},
+		"a part is not its own": {[]int{piece - 3, piece - 2, next - 1, piece, next - 2, next - 1, next}, []string{short(piece), espConfirmed}},
+		"the short name is not": {[]int{piece - 3, piece - 2, piece - 1, next}, []string{short(next)}},
+	} {
+		volume := bytes.Clone(whole)
+		for i := piece - 3; i <= next; i++ {
+			volume[records[i]] = 0xe5
+		}
+
+		for i, from := range test.records {
+			copy(volume[records[piece-3+i]:], whole[records[from]:records[from]+32])
+		}
+
+		v.store(volume)
+
+		var names []string
+
+		require.NoError(t, readFAT(v.node, func(name string, _ string) {
+			if strings.HasPrefix(name, espFolder) && name != espInstalled {
+				names = append(names, name)
+			}
+		}))
+		require.Equal(t, test.names, names, name)
+	}
+}
+
+// The next repair keeps only one of two names for one content, and an armed version would lose its own. So this restart is only
+// for the repair, and nothing that Arca reads says that the update failed or is done.
+func TestARestartRepairsTheTwoNamesOfAWaitingImage(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"left alone", "not checked"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newFixture(t)
+			f.healthy()
+			require.NoError(t, f.stage(versionB))
+
+			writing := filepath.Join(f.esp, filepath.Base(espWriting))
+			require.NoError(t, os.Link(f.file(versionB+"+0-0.efi"), writing))
+
+			if name == "left alone" {
+				f.put(f.trouble, "Broken.")
+			}
+
+			f.place = func(string) int { return 7 }
+
+			before := f.status()
+			images := f.images()
+
+			_, err := f.run(nil, "reboot", versionB)
+			f.refused(kindState, err)
+			require.ErrorContains(t, err, "restarted without the update to repair the boot partition; send the update again")
+
+			restarts, err := os.ReadFile(f.reboots)
+			require.NoError(t, err)
+			require.Equal(t, "--no-block reboot\n", string(restarts))
+			require.Equal(t, images, f.images())
+			require.Equal(t, before, f.status())
+
+			// The start leaves the writer's name and an empty one.
+			require.NoError(t, os.Remove(f.file(versionB+"+0-0.efi")))
+			f.put(f.file(versionB+"+0-0.efi"), "")
+			_ = os.Remove(f.trouble)
+			f.boot(versionA)
+
+			status := f.status()
+			require.Equal(t, versionA, status["version"])
+			require.Equal(t, versionA, status["confirmed"])
+			require.Equal(t, false, status["trying"])
+			require.Empty(t, status["failed"])
+
+			for _, field := range []string{"pending", "blocked", "returned"} {
+				require.Nil(t, status[field], field)
+			}
+
+			require.NoError(t, f.stage(versionB))
+			_, err = f.run(nil, "reboot", versionB)
+			require.NoError(t, err)
+		})
+	}
 }
