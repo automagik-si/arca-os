@@ -8,7 +8,8 @@ for tool in openssl python3 cert-to-efi-sig-list cert-to-efi-hash-list sign-efi-
 done
 
 tmp=$(mktemp -d)
-trap 'chmod -R u+w "$tmp"; rm -rf -- "$tmp"' EXIT
+memory=$(mktemp -d /dev/shm/prod-ca-test.XXXXXXXX)
+trap 'chmod -R u+w "$tmp"; rm -rf -- "$tmp" "$memory"' EXIT
 unset ARCA_PROD_CA_FINGERPRINTS
 scratch=$tmp/checkout
 mkdir -p "$scratch/scripts/arca" "$scratch/incus-osd/certs"
@@ -118,6 +119,18 @@ for form in '' -traditional; do
 done
 mv plain.key "$key"
 pass 'a DB-1 key with a passphrase stops with a clear sentence'
+
+# The stage holds a plain copy of the key.
+mkdir "$tmp/spy"
+printf '#!/bin/sh\nstat -f -c %%T "$3" > "%s"\necho "$3" >> "%s"\nexec %s "$@"\n' "$tmp/stage" "$tmp/stage" "$(command -v python3)" > "$tmp/spy/python3"
+chmod +x "$tmp/spy/python3"
+for dir in /var/tmp "$memory"; do
+	runs env TMPDIR="$dir" PATH="$tmp/spy:$PATH" "$inject" --check --expect-fingerprints "$pin"
+	[ "$(head -1 "$tmp/stage")" = tmpfs ] || fail "the key was copied to a disk with TMPDIR=$dir"
+	[ ! -e "$(tail -1 "$tmp/stage")" ] || fail 'the check left its copy of the key'
+done
+[[ $(tail -1 "$tmp/stage") == "$memory"/* ]] || fail 'the check does not use the memory of its caller'
+pass 'the check keeps its copy of the key in memory'
 
 # A CA of the past, and two on either side of the day the warning starts.
 dated_ca() {
