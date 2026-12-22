@@ -15,10 +15,11 @@ mkdir -p "$stub" "$tmp/lib"
 for name in storage-pools drives; do
     sed -E -e "s,/dev/(disk|mapper|console|tty0),$dev/\1,g; s,/run/arca-os,$tmp/run/arca-os,g" \
         -e "s|/var/lib/arca-os2|$tmp/state|g; s|/etc/arca-os|$tmp/etc|g; s|=/usr/lib/arca-os2|=$lib|" \
-        -e "s,/usr/lib/systemd/systemd-cryptsetup,systemd-cryptsetup,; s,\[ -b ,[ -e ,g; s,--kill-after=10 180,--kill-after=1 5," \
+        -e "s,/usr/lib/systemd/systemd-cryptsetup,systemd-cryptsetup,; s,\[ -b ,[ -e ,g; s,--kill-after=10 180,--kill-after=1 40," \
         "$lib/$name" >"$tmp/lib/$name"
 done
-printf 'boot_message() { echo "$*" >&2; }\n' >"$tmp/lib/boot-message"
+# Every storage-pools process reads this file first, so POOL_PID names exactly the process a simulated power loss ends.
+printf 'export POOL_PID=$$\nboot_message() { echo "$*" >&2; }\n' >"$tmp/lib/boot-message"
 chmod +x "$tmp/lib/storage-pools"
 
 cat >"$stub/fake" <<'PY'
@@ -35,15 +36,30 @@ line = " ".join(args)
 with open(root / "calls", "a") as log:
     log.write(f"{tool} {line}\n")
 
+def end_pool():
+    "Never the parent process: when the pool is gone already, that is the user's systemd and SIGKILL ends the whole session."
+    pid = int(os.environ["POOL_PID"])
+    try:
+        pool = os.pidfd_open(pid)
+        command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except (ProcessLookupError, FileNotFoundError):
+        sys.exit("the pool ended before its power loss")
+    if os.fsencode(root / "lib/storage-pools") not in command:
+        sys.exit(f"process {pid} is not the pool of this test")
+    signal.pidfd_send_signal(pool, signal.SIGKILL)
+
 def crash(point):
     if world.get("crash") == point:
         world["crash"] = ""
         save()
-        os.kill(os.getppid(), signal.SIGKILL)
+        end_pool()
         sys.exit(1)
 
 def save():
-    (root / "world.json").write_text(json.dumps(world))
+    "In one step, because the time limit can end this process at any point."
+    new = root / f"world.{os.getpid()}"
+    new.write_text(json.dumps(world))
+    new.replace(root / "world.json")
 
 def rows(target, d):
     "The devices lsblk lists: every drive or one device, with its children unless -d is given."
@@ -292,6 +308,15 @@ fresh
 seed data=DATA0001
 world "drives['$data']['tran'] = 'sata'"
 refused 'is not an NVMe drive'
+
+# A simulated power loss ends the pool of this test and no other process.
+fresh
+world "world['crash'] = 'before-repart'"
+sleep 60 &
+bystander=$!
+if WORLD=$tmp POOL_PID=$bystander "$stub/systemd-repart" "$data" 2>"$tmp/log"; then exit 1; fi
+grep -q 'is not the pool of this test' "$tmp/log"
+kill "$bystander"
 
 # Power loss at any step of either pool ends in a working pool, and never in a second erase.
 for point in before-repart after-repart vgcreate lvcreate; do
