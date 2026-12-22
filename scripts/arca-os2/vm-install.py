@@ -285,6 +285,9 @@ def inspect(node, version, arca, encrypted_expected=False, data=True):
             check(f"{name} carries an error", bool(pool.get("error")), pool.get("error", ""))
             continue
         check(f"{name} has no error", "error" not in pool, pool.get("error", ""))
+        # The volumes of this check change the fill level, so it does not count when reports are compared.
+        levels = [pool.pop("dataPercent", None), pool.pop("metadataPercent", None)]
+        check(f"{name} reports its fill level", all(isinstance(level, (int, float)) and 0 <= level < 100 for level in levels), str(levels))
         facts = text(f"lvs --noheadings --nosuffix --units b --separator ' ' -o lv_size,segtype,lv_active,lv_when_full,chunk_size,"
                      f"lv_metadata_size,lv_health_status {name} | tail -n 1").split()
         check(f"{name} matches LVM", facts[:5] == [str(pool["sizeBytes"]), "thin-pool", "active", "error", "65536"], " ".join(facts))
@@ -322,7 +325,7 @@ def main():
     (seed / "network/10-uplink.network").write_text(
         f"[Match]\nMACAddress={MAC}\n\n[Network]\nAddress={ADDRESS}/29\nGateway={GATEWAY}\nDNS=192.0.2.53\n")
     (seed / "hostname").write_text("dell-vm\n")
-    (seed / "storage.conf").write_text(f"data={DATA}\nerase={DATA}\n")
+    (seed / "storage.conf").write_text(f"data={DATA}\nerase={DATA}\nsystem-pool=yes\n")
 
     for name, size in (("system", DRIVE), ("data", DRIVE), ("sata1", 8 << 30), ("sata2", 8 << 30), ("usb", 4 << 30)):
         used_drive(d / f"{name}.raw", size)
@@ -355,7 +358,7 @@ def main():
         shell = node.start()
         first = inspect(shell, version, arca)
         network(wire)
-        check("a used erase consent is gone", shell("cat /etc/arca-os/storage.conf")[1] == f"data={DATA}")
+        check("a used erase consent is gone", shell("cat /etc/arca-os/storage.conf")[1] == f"data={DATA}\nsystem-pool=yes")
         check("the seed left the ESP", shell("ls /boot/arca-seed")[0] != 0)
         layout = shell(f"lsblk -nro PARTN,PARTLABEL,SIZE /dev/disk/by-id/nvme-*{SYSTEM} | sort -un | grep .")[1]
         print("      " + layout.replace("\n", "; "), flush=True)
@@ -389,7 +392,7 @@ def main():
 
         print("== fourth boot, data drive back", flush=True)
         shell = node.start()
-        check("both pools are back", json.loads(shell("cat /run/arca-os/storage-pools.json")[1]) == first)
+        check("both pools are back", inspect(shell, version, arca) == first)
         survived(shell, wanted)
         node.cut_power()
     finally:

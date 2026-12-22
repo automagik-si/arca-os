@@ -6,25 +6,66 @@ export PATH=$PATH:/usr/sbin:/sbin
 
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
 lib=$repo/os2/mkosi.extra/usr/lib/arca-os2
-tmp=$(mktemp -d)
-trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$tmp"' EXIT
-stub=$tmp/bin
-dev=$tmp/dev
-mkdir -p "$stub" "$tmp/lib"
+top=$(readlink -f "$(mktemp -d)")
+trap 'wait; python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$top"' EXIT
+stub=$top/bin
+mkdir "$stub"
+export SIGNAL_OWN=$repo/scripts/arca-os2/test/signal-own.py
 
-for name in storage-pools drives; do
-    sed -E -e "s,/dev/(disk|mapper|console|tty0),$dev/\1,g; s,/run/arca-os,$tmp/run/arca-os,g" \
-        -e "s|/var/lib/arca-os2|$tmp/state|g; s|/etc/arca-os|$tmp/etc|g; s|=/usr/lib/arca-os2|=$lib|" \
-        -e "s,/usr/lib/systemd/systemd-cryptsetup,systemd-cryptsetup,; s,\[ -b ,[ -e ,g; s,--kill-after=10 180,--kill-after=1 40," \
-        "$lib/$name" >"$tmp/lib/$name"
-done
-# Every storage-pools process reads this file first, so POOL_PID names exactly the process a simulated power loss ends.
-printf 'export POOL_PID=$$\nboot_message() { echo "$*" >&2; }\n' >"$tmp/lib/boot-message"
-chmod +x "$tmp/lib/storage-pools"
+# The simulated power loss never reaches a process of someone else. Signals are only recorded here: `ours` runs the
+# script, by the look of its command line; its parent, this shell, does not, and neither does process 1.
+python3 -IS - "$SIGNAL_OWN" "$top/script" <<'PY'
+import os, runpy, signal, sys
+helper, script = sys.argv[1:]
+ours, parent = os.getpid(), os.getppid()
+sent = []
+def record(*args): sent.append(args)
+signal.pidfd_send_signal = os.kill = os.killpg = record
+os.pidfd_open = lambda pid: pid
+def run(*pids):
+    sent.clear()
+    sys.argv = [helper, "KILL", script, *map(str, pids)]
+    try:
+        runpy.run_path(helper, run_name="__main__")
+    except SystemExit as refusal:
+        assert "nothing was signalled" in refusal.code, refusal.code
+        return None
+    return list(sent)
+assert run(ours) == [(ours, signal.SIGKILL)], sent
+for pids in ([parent], [1], [0], [-1], [ours, parent], [parent, ours], [ours, 1], [2**22 + 1]):
+    assert run(*pids) is None and not sent, (pids, sent)
+PY
+
+# A node of its own: the scripts with their paths moved below $tmp. No fsync: on a busy disk one can take a minute.
+node() {
+    local name
+    tmp=$(mktemp -d -p "$top")
+    dev=$tmp/dev
+    system=$dev/nvme0n1
+    data=$dev/nvme1n1
+    spare=$dev/nvme2n1
+    mkdir "$tmp/lib"
+    for name in storage-pools drives; do
+        sed -E -e "s,/dev/(disk|mapper|console|tty0),$dev/\1,g; s,/run/arca-os,$tmp/run/arca-os,g" \
+            -e "s|/var/lib/arca-os2|$tmp/state|g; s|/etc/arca-os|$tmp/etc|g; s|=/usr/lib/arca-os2|=$lib|" \
+            -e "s,/usr/lib/systemd/systemd-cryptsetup,systemd-cryptsetup,; s,\[ -b ,[ -e ,g; s,/usr/lib/os-release,$tmp/os-release,; s/conv=notrunc,fsync/conv=notrunc/" \
+            "$lib/$name" >"$tmp/lib/$name"
+    done
+    # Every storage-pools process reads this file first, so these are exactly the processes a simulated power loss ends.
+    printf '%s\n' 'if [ $# -eq 0 ]; then export SERVICE_PID=$$; else export POOL_PID=$$; fi' \
+        'boot_message() { echo "$*" >&2; }' >"$tmp/lib/boot-message"
+    chmod +x "$tmp/lib/storage-pools"
+}
+# aside FUNCTION ARGUMENT...: runs these cases beside the others, on a node of their own, at most 8 at a time.
+aside() {
+    while [[ $(jobs -rp | wc -l) -ge 8 ]]; do wait -n; done
+    (node; "$@") <&0 &
+    beside+=($!)
+}
 
 cat >"$stub/fake" <<'PY'
-#!/usr/bin/env python3
-import glob, json, os, re, signal, subprocess, sys, time, uuid
+#!/usr/bin/env -S python3 -IS
+import glob, json, os, re, signal, sys
 from pathlib import Path
 
 tool, args = os.path.basename(sys.argv[0]), sys.argv[1:]
@@ -36,24 +77,25 @@ line = " ".join(args)
 with open(root / "calls", "a") as log:
     log.write(f"{tool} {line}\n")
 
-def end_pool():
-    "Never the parent process: when the pool is gone already, that is the user's systemd and SIGKILL ends the whole session."
-    pid = int(os.environ["POOL_PID"])
-    try:
-        pool = os.pidfd_open(pid)
-        command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-    except (ProcessLookupError, FileNotFoundError):
-        sys.exit("the pool ended before its power loss")
-    if os.fsencode(root / "lib/storage-pools") not in command:
-        sys.exit(f"process {pid} is not the pool of this test")
-    signal.pidfd_send_signal(pool, signal.SIGKILL)
+def stop(name, *pids):
+    "Signal processes of this node; exits if one of them is not."
+    import subprocess
+    if subprocess.run([sys.executable, "-IS", os.environ["SIGNAL_OWN"], name, str(root / "lib/storage-pools"), *map(str, pids)]).returncode:
+        (root / "refused").touch()
+        sys.exit(1)
 
 def crash(point):
+    "A power loss: the pool's script and the service that started it end at once."
     if world.get("crash") == point:
         world["crash"] = ""
         save()
-        end_pool()
+        stop("KILL", *(os.environ[name] for name in ("POOL_PID", "SERVICE_PID") if name in os.environ))
         sys.exit(1)
+
+def hang():
+    "A drive that never answers: the time limit, which leads this process group, runs out now instead of in 3 minutes."
+    stop("ALRM", os.getpgrp())
+    signal.pause()
 
 def save():
     "In one step, because the time limit can end this process at any point."
@@ -74,10 +116,10 @@ def rows(target, d):
 
 def cell(name, column):
     drive, part = drives.get(name), parts.get(name)
-    kind = "disk" if drive else "part" if part else "crypt" if name in world["maps"] else "lvm"
+    kind = world.get("types", {}).get(name) or ("disk" if drive else "part" if part else "crypt" if name in world["maps"] else "lvm")
     return str({
         "NAME": name, "TYPE": kind, "SERIAL": drive and drive["serial"], "TRAN": drive and drive.get("tran", "nvme"),
-        "MOUNTPOINTS": "", "PARTN": part and part["n"], "PARTLABEL": part and part["label"], "PARTUUID": part and part["uuid"],
+        "RM": drive and drive.get("rm", "0"), "MOUNTPOINTS": world.get("mounts", {}).get(name), "PARTN": part and part["n"], "PARTLABEL": part and part["label"], "PARTUUID": part and part["uuid"],
         "PKNAME": part and part["drive"], "FSTYPE": "LVM2_member" if name in drives | parts and vg_on(name) else "",
     }[column] or "")
 
@@ -101,22 +143,31 @@ elif tool == "systemd-repart":
     drive = args[-1]
     definitions = re.search(r"--definitions=(\S+)", line)[1]
     text = "".join(Path(p).read_text() for p in sorted(glob.glob(definitions + "/**/*.conf", recursive=True)))
+    import subprocess
     if "--empty=require" in args and subprocess.run(["wipefs", "--noheadings", drive], capture_output=True).stdout:
         sys.exit(77)
     for old in [p for p in parts if parts[p]["drive"] == drive]:
         del parts[old]
-    subprocess.run(["sfdisk", "-q", "--wipe", "always", drive], input=b"label: gpt\n,\n", check=True)
+    subprocess.run(["cp", "--sparse=always", root.parent / "used", drive], check=True)
     part = drive + "p1"
     Path(part).write_bytes(b"\0" * (4 << 20))
     parts[part] = {"drive": drive, "n": 1, "label": "arca-pool1", "uuid": re.search(r"^UUID=(.*)", text, re.M)[1],
                    "luks": "Encrypt=off" not in text}
     save()
+    with open(root / "erased", "a") as log:
+        log.write(drive + "\n")
     crash("after-repart")
 elif tool == "cryptsetup":
     if args[0] == "isLuks":
         sys.exit(not parts[args[1]].get("luks"))
     print('{"tokens":{"0":{"type":"systemd-tpm2"}}}')
+elif tool == "count-sync":
+    world["syncs"] = world.get("syncs", 0) + 1
+    save()
+    crash(f"sync-{world['syncs']}")
 elif tool == "systemd-cryptsetup":
+    if world.get("sealed") == args[2]:
+        sys.exit(1)
     mapper = f"{dev}/mapper/{args[1]}"
     os.symlink(args[2], mapper)
     world["maps"][mapper] = args[2]
@@ -129,7 +180,7 @@ elif tool == "lvm":
         at = args.index("--devices")
         devices = [args[at + 1]]
         if world.get("hang") == devices[0]:
-            time.sleep(60)
+            hang()
         if world.get("dead") == devices[0]:
             sys.exit(5)
     else:
@@ -140,8 +191,8 @@ elif tool == "lvm":
     if verb == "vgcreate":
         if mine:
             sys.exit(5)
-        write_vg(devices[0], args[-2], uuid.uuid4().hex, 0)
-        crash("vgcreate")
+        write_vg(devices[0], args[-2], os.urandom(16).hex(), 0)
+        crash("vgcreate " + args[-2])
     elif verb == "pvs":
         print(" ", found[devices[0]][0] if found else "")
     elif verb == "vgs" and name == "vg_name":
@@ -153,40 +204,51 @@ elif tool == "lvm":
         write_vg(mine[0], name, found[mine[0]][1], 1)
         world["active"][f"{dev}/mapper/{name}-pool"] = mine[0]
         save()
-        crash("lvcreate")
+        crash("lvcreate " + name)
+    elif "/" in args[-1] and found[mine[0]][2] == "0":
+        sys.exit(5)
     elif verb == "lvchange" and "-ay" in args:
         world["active"][f"{dev}/mapper/{name}-pool"] = mine[0]
         save()
+    elif verb == "vgchange" and world.get("busy") == name:
+        sys.exit(5)
     elif verb == "vgchange":
         world["active"].pop(f"{dev}/mapper/{name}-pool", None)
         save()
     elif verb in ("vgs", "lvs"):
         print(" ", {"vg_free_count": "20000", "vg_uuid": found[mine[0]][1], "lv_size": "83000000000",
-                    "segtype,lv_active,lv_health_status": f"thin-pool|active|{world.get('health', '')}"}[args[args.index("-o") + 1]])
+                    "lv_size,data_percent,metadata_percent": "83000000000|12.50|3.07",
+                    "segtype,lv_active,lv_health_status": f"thin-pool|active|{world.get('health', {}).get(mine[0], '')}"}[args[args.index("-o") + 1]])
 PY
 chmod +x "$stub/fake"
-for name in lsblk systemd-repart cryptsetup systemd-cryptsetup systemd-cryptenroll lvm; do ln -s fake "$stub/$name"; done
-printf '#!/bin/sh\nexit 0\n' | tee "$stub/udevadm" >"$stub/sync"
+for name in lsblk systemd-repart cryptsetup systemd-cryptsetup systemd-cryptenroll lvm count-sync; do ln -s fake "$stub/$name"; done
+printf '#!/bin/sh\nexit 0\n' >"$stub/udevadm"
 printf '#!/bin/sh\nexec stat -c %%s "$2"\n' >"$stub/blockdev"
-chmod +x "$stub/udevadm" "$stub/sync" "$stub/blockdev"
+printf '#!/bin/sh\n[ ! -e "$WORLD/count-syncs" ] || exec count-sync\n' >"$stub/sync"
+# The wait for a drive has three turns here, and a late drive shows up in the first.
+printf '#!/bin/sh\necho 1 2 3\n' >"$stub/seq"
+printf '#!/bin/sh\n[ ! -e "$WORLD/late.json" ] || mv "$WORLD/late.json" "$WORLD/world.json"\n' >"$stub/sleep"
+chmod +x "$stub"/*
 
-world() { python3 - "$tmp/world.json" "$1" <<'PY'
+world() { python3 -IS - "$tmp/world.json" "$1" <<'PY'
 import json, sys
 from pathlib import Path
 path = Path(sys.argv[1])
 world = json.loads(path.read_text())
 drives, parts = world["drives"], world["parts"]
+dev = f"{path.parent}/dev"
+system, data, spare = (f"{dev}/nvme{n}n1" for n in range(3))
 exec(sys.argv[2])
 path.write_text(json.dumps(world))
 PY
 }
-system=$dev/nvme0n1
-data=$dev/nvme1n1
-spare=$dev/nvme2n1
+version() { printf 'IMAGE_VERSION=%s\n' "$1" >"$tmp/os-release"; }
 # A freshly provisioned node: the system drive with its empty pool partition, a blank data drive and a blank spare.
 fresh() {
-    python3 -c 'import shutil,sys; [shutil.rmtree(p, ignore_errors=True) for p in sys.argv[1:]]' \
+    python3 -IS -c 'import shutil,sys; [shutil.rmtree(p, ignore_errors=True) for p in sys.argv[1:]]' \
         "$dev" "$tmp/run" "$tmp/state" "$tmp/etc"
+    rm -f "$tmp/erased"
+    version 202601010001
     mkdir -p "$dev/mapper" "$dev/disk/by-id" "$tmp/run/arca-os2" "$tmp/state/storage" "$tmp/etc"
     truncate -s 64M "$system" "$data" "$spare"
     truncate -s 4M "${system}p11"
@@ -204,10 +266,24 @@ reboot() {
     world 'world["maps"] = {}; world["active"] = {}'
 }
 seed() { printf '%s\n' "$@" >"$tmp/etc/storage.conf"; }
-start() {
+boot() {
     : >"$tmp/calls"
-    WORLD=$tmp PATH="$stub:$PATH" "$tmp/lib/storage-pools" >"$tmp/log" 2>&1 || { cat "$tmp/log" >&2; exit 1; }
+    WORLD=$tmp PATH="$stub:$PATH" "$tmp/lib/storage-pools" >"$tmp/log" 2>&1
+}
+# Every boot that ends leaves a report and has used up the consent, whether or not it erased anything.
+start() {
+    boot && [[ ! -e $tmp/refused ]] || { cat "$tmp/log" >&2; exit 1; }
     [[ $(stat -c %a "$tmp/run/arca-os/storage-pools.json") == 644 ]]
+    if grep -s '^erase=' "$tmp/etc/storage.conf"; then printf 'the consent outlived its boot\n' >&2; cat "$tmp/log" >&2; exit 1; fi
+}
+# power_loss POINT: the boot ends there; false if it never came to that point.
+power_loss() {
+    local status=0
+    world "world['crash'] = '$1'"
+    [[ $1 != sync-* ]] || : >"$tmp/count-syncs"
+    { boot; } 2>/dev/null || status=$?
+    rm -f "$tmp/count-syncs"
+    [[ $status == 137 ]] || { printf 'no power loss at %s: exit %s\n' "$1" "$status" >&2; cat "$tmp/log" >&2; return 1; }
 }
 # expect FILTER: the report satisfies the jq filter.
 expect() { jq -e "$1" "$tmp/run/arca-os/storage-pools.json" >/dev/null || {
@@ -215,33 +291,274 @@ expect() { jq -e "$1" "$tmp/run/arca-os/storage-pools.json" >/dev/null || {
     cat "$tmp/run/arca-os/storage-pools.json" "$tmp/log" "$tmp/calls" >&2
     exit 1
 }; }
-good0='(.pools[0] | .vg == "vg_nvme0" and .thinPool == "thin0" and .serial == "SYSTEM001" and .sizeBytes == 83000000000 and (has("error") | not))'
-good1='(.pools[1] | .vg == "vg_nvme1" and .thinPool == "thin1" and .serial == "DATA0001" and .sizeBytes == 83000000000 and (has("error") | not))'
+good0='(.pools[0] | .vg == "vg_nvme0" and .thinPool == "thin0" and .serial == "SYSTEM001" and .sizeBytes == 83000000000 and .dataPercent == 12.5 and .metadataPercent == 3.07 and (has("error") | not))'
+good1='(.pools[1] | .vg == "vg_nvme1" and .thinPool == "thin1" and .serial == "DATA0001" and .sizeBytes == 83000000000 and .dataPercent == 12.5 and .metadataPercent == 3.07 and (has("error") | not))'
 # The data pool is refused with the given reason, no byte of the drives changes, and pool0 still works.
 refused() {
     local before
-    before=$(cat "$data" "$spare" | sha256sum)
+    before=$(cat "$data"* "$spare"* | sha256sum)
     start
     expect "$good0 and (.pools[1].error | contains(\"$1\"))"
-    [[ $(cat "$data" "$spare" | sha256sum) == "$before" ]] || { printf 'a refused drive was written: %s\n' "$1" >&2; exit 1; }
+    [[ $(cat "$data"* "$spare"* | sha256sum) == "$before" ]] || { printf 'a refused drive was written: %s\n' "$1" >&2; exit 1; }
     if grep -q '^systemd-repart' "$tmp/calls"; then exit 1; fi
 }
 no_creation() { if grep -Eq '^(systemd-repart|lvm (vgcreate|lvcreate))' "$tmp/calls"; then cat "$tmp/calls" >&2; exit 1; fi; }
 
+# finished: a node with both pools, then switched off. Later calls bring back that same state.
+finished() {
+    local kept=$tmp/finished${1:-}
+    if [[ ! -d $kept ]]; then
+        fresh "$@"
+        seed data=DATA0001
+        start
+        expect "$good0 and $good1"
+        reboot
+        mkdir "$kept"
+        cp -a --sparse=always "$dev" "$tmp"/{run,state,etc,world.json,erased,os-release} "$kept/"
+        return
+    fi
+    python3 -IS -c 'import shutil,sys; [shutil.rmtree(p) for p in sys.argv[1:]]' "$dev" "$tmp/run" "$tmp/state" "$tmp/etc"
+    cp -a --sparse=always "$kept/." "$tmp/"
+}
+
+# Power loss at any step ends in a working pool after exactly one erase, and no consent is left.
+interrupted() {
+    fresh
+    [[ -z $2 ]] || cp "$top/used" "$data"
+    seed data=DATA0001 $2
+    power_loss "$1"
+    expect "$good0 and .pools[1].error == \"preparation did not finish\""
+    reboot
+    start
+    expect "$good0 and $good1"
+    [[ $(wc -l <"$tmp/erased") == 1 ]]
+    if grep '^erase=' "$tmp/state/storage/pool1"; then exit 1; fi
+}
+# The erase is over once the partition exists: a drive that comes back with other content is judged as a new one.
+changed() {
+    fresh
+    [[ -z $1 ]] || cp "$top/used" "$data"
+    seed data=DATA0001 $1
+    power_loss 'vgcreate vg_nvme1'
+    world 'del parts[data + "p1"]'
+    truncate -s 0 "$data"
+    truncate -s 64M "$data"
+    printf 'x' | dd of="$data" bs=1 seek=4096 conv=notrunc status=none
+    reboot
+    refused 'is not blank; add erase=DATA0001'
+}
+# A consent that met a missing or refused drive is gone when the drive is fine again; `start` checks that after every boot.
+spent() {
+    local change reason
+    fresh
+    cp "$top/used" "$data"
+    printf 'LVM2 old 00 1 ' | dd of="$data" conv=notrunc status=none
+    cp "$tmp/world.json" "$tmp/plain.json"
+    while IFS='|' read -r reason change; do
+        cp "$tmp/plain.json" "$tmp/world.json"
+        world "$change"
+        seed data=DATA0001 erase=DATA0001
+        refused "$reason"
+    done <<'CASES'
+no drive matches|del drives[data]
+preparation did not finish|world["hang"] = data
+volume group old is in use|world["busy"] = "old"
+is a USB or removable drive|drives[data]["tran"] = "usb"
+is a USB or removable drive|drives[data]["rm"] = "1"
+is in use|world["mounts"] = {data: "/mnt"}
+is in use|Path(data + "p1").touch(); parts[data + "p1"] = {"drive": data, "n": 1, "label": "old", "uuid": "0"}; world["mounts"] = {data + "p1": "/mnt"}
+is in use|Path(data + "p1").touch(); parts[data + "p1"] = {"drive": data, "n": 1, "label": "old", "uuid": "0"}; world["mounts"] = {data + "p1": "[SWAP]"}
+is in use|Path(dev + "/mapper/x").touch(); world["maps"][dev + "/mapper/x"] = data
+is in use|Path(dev + "/drbd0").touch(); world["maps"][dev + "/drbd0"] = data; world["types"] = {dev + "/drbd0": "disk"}
+CASES
+    cp "$tmp/plain.json" "$tmp/world.json"
+    refused 'add erase=DATA0001'
+}
+# fits TRANSPORT: any fixed drive will do; RAID controllers report no transport.
+fits() {
+    fresh
+    world "drives[data]['tran'] = '$1'"
+    seed data=DATA0001
+    start
+    expect "$good0 and $good1"
+}
+# A new system drive has no record of the pool that the data drive still holds.
+lose_system() {
+    rm -r "$tmp/state/storage"
+    truncate -s 0 "${system}p11"
+    truncate -s 4M "${system}p11"
+}
+kept() {
+    local before
+    finished "$@"
+    before=$(sha256sum "$data"*)
+    lose_system
+    for _ in 1 2; do
+        start
+        expect "$good0 and $good1"
+        [[ $(sha256sum "$data"*) == "$before" && $(wc -l <"$tmp/erased") == 1 ]]
+        reboot
+    done
+    no_creation
+    grep -qx phase=ready "$tmp/state/storage/pool1"
+    # Only the owner's word gives the pool up.
+    lose_system
+    seed data=DATA0001 erase=DATA0001
+    start
+    expect "$good0 and $good1"
+    [[ $(sha256sum "$data"*) != "$before" && $(wc -l <"$tmp/erased") == 2 ]]
+}
+# A found pool that is not whole or does not open stays as it is.
+unfit() {
+    local change reason encryption
+    while IFS='|' read -r encryption reason change; do
+        finished $encryption
+        lose_system
+        world "$change"
+        refused "$reason"
+        [[ ! -e $tmp/state/storage/pool1 ]]
+    done
+}
+# A drive that was replaced and comes back is a found pool too.
+returned() {
+    finished
+    world 'world["away"] = drives.pop(data), parts.pop(data + "p1")'
+    seed data=SPARE001
+    start
+    world 'drives[data], parts[data + "p1"] = world.pop("away"); del drives[spare], parts[spare + "p1"]'
+    seed data=DATA0001
+    start
+    expect "$good0 and $good1"
+}
+# blamed POOL...: boot-ok refuses this version for exactly these pools.
+blamed() {
+    [[ $(find "$tmp/run/arca-os2/pools" -name regression -printf '%h\n' | sed 's,.*/,,' | sort | xargs) == "$*" ]] ||
+        { printf 'line %s: expected blame for: %s\n' "${BASH_LINENO[0]}" "$*" >&2; find "$tmp/run/arca-os2/pools" "$tmp/state" >&2; exit 1; }
+}
+# fails CHANGE POOL...: with the change, the version fails to open a pool and is blamed for the given ones.
+fails() {
+    world "$1"
+    start
+    expect 'any(.pools[]; has("error"))'
+    blamed "${@:2}"
+    reboot
+}
+versions() {
+    finished
+    blamed
+    fails 'world["dead"] = data + "p1"'
+    # The pool had already failed under the old version, so the new one is not blamed.
+    version 202601010002
+    fails ''
+    world 'world["dead"] = ""'
+    start
+    blamed
+    reboot
+    # The next version is, at every try, until it opens the pool once itself.
+    version 202601010003
+    fails 'world["hang"] = data + "p1"; world["p11"] = parts.pop(system + "p11")' pool0 pool1
+    fails 'world["hang"] = ""; world["dead"] = data + "p1"; parts[system + "p11"] = world.pop("p11")' pool1
+    fails 'world["dead"] = ""; world["away"] = drives.pop(data), parts.pop(data + "p1")'
+    fails 'drives[data], parts[data + "p1"] = world.pop("away"); world["dead"] = data + "p1"' pool1
+    world 'world["dead"] = ""'
+    start
+    expect "$good0 and $good1"
+    blamed
+    reboot
+    fails 'world["dead"] = data + "p1"'
+    # A replacement drive whose preparation fails never held a pool that another version could open.
+    version 202601010002
+    world 'world["dead"] = ""'
+    start
+    reboot
+    version 202601010003
+    seed data=SPARE001
+    fails 'del drives[data], parts[data + "p1"]; world["hang"] = spare + "p1"'
+    grep -qx phase=creating "$tmp/state/storage/pool1"
+}
+
+# A drive with an old partition table.
+truncate -s 64M "$top/used"
+printf 'label: gpt\n,\n' | sfdisk -q "$top/used"
+# These groups run while the cases below take their turns.
+groups() {
+    trap wait EXIT
+    beside=()
+    for point in before-repart after-repart 'vgcreate vg_nvme1' 'lvcreate vg_nvme1'; do
+        aside interrupted "$point" ''
+        aside interrupted "$point" erase=DATA0001
+    done
+    # Each record and each change of storage.conf syncs twice: the first 4 are for pool0, and pool1 makes 8.
+    for n in {5..12}; do aside interrupted "sync-$n" erase=DATA0001; done
+    for consent in '' erase=DATA0001; do aside changed "$consent"; done
+    aside spent
+    for transport in sata sas ''; do aside fits "$transport"; done
+    aside kept
+    aside kept luks2-tpm2
+    aside returned
+    aside unfit <<'CASES'
+luks2-tpm2|could not unlock the pool; nothing was changed; add erase=DATA0001|world["sealed"] = data + "p1"
+|the pool is encrypted but the system volumes are not; nothing was changed|parts[data + "p1"]["luks"] = True
+|add erase=DATA0001|parts[data + "p1"]["label"] = "other"
+|add erase=DATA0001|Path(data + "p2").touch(); parts[data + "p2"] = {"drive": data, "n": 2, "label": "arca-pool1", "uuid": "0"}
+|is a USB or removable drive|drives[data]["tran"] = "usb"
+CASES
+    aside unfit <<'CASES'
+|does not hold vg_nvme1; nothing was changed|Path(data + "p1").write_bytes(b"LVM2 other 00 1 ")
+|could not activate vg_nvme1/thin1; nothing was changed|Path(data + "p1").write_bytes(b"LVM2 vg_nvme1 00 0 ")
+|vg_nvme1/thin1 is unhealthy|world["health"] = {data + "p1": "failed"}
+|several volume groups are named vg_nvme1|Path(spare).write_bytes(b"LVM2 vg_nvme1 00 1 ")
+|several drives carry this pool partition|Path(spare + "p1").touch(); parts[spare + "p1"] = dict(parts[data + "p1"], drive=spare)
+CASES
+    aside versions
+    for pid in "${beside[@]}"; do wait "$pid"; done
+}
+groups &
+groups=$!
+
+node
 # A single-drive node, and its next boot, which only activates.
 fresh
 start
 expect ".schema == 1 and (.pools | length) == 1 and $good0 and .pools[0].encrypted == false"
+# Of 20000 extents, 39 each go to the metadata and its spare copy and 5% stay free.
+grep -q '^lvm lvcreate .* --extents 18922 --poolmetadatasize 156m ' "$tmp/calls"
 grep -Fxq 'volume_arca-pool0=none-opt-in' "$tmp/run/arca-os2/posture"
 reboot
 start
 expect "(.pools | length) == 1 and $good0"
 no_creation
-# A disk installed before pools existed reports none.
+# A disk made by an older image: partitions 1 to 10 with VMs on the last, no pool, no record and no storage.conf.
+for profile in none-opt-in luks2-tpm2; do
+    fresh "$profile"
+    rm -r "$tmp/state" "${tmp:?}/etc" "${system}p11"
+    world 'parts.clear(); parts.update({f"{system}p{n}": {"drive": system, "n": n, "label": "arca-engine" if n == 10 else "old", "uuid": str(n)} for n in range(1, 11)})'
+    for n in {1..10}; do echo "content of $n" >"${system}p$n"; done
+    before=$(cat "$system"* "$data" "$spare" | sha256sum)
+    for image in 202601010002 202601010003; do
+        version "$image"
+        start
+        expect '. == {schema: 1, pools: []}'
+        [[ $(cat "$system"* "$data" "$spare" | sha256sum) == "$before" && -z $(ls "$tmp/state/storage") && -z $(ls "$tmp/run/arca-os2/pools") ]]
+        if grep -v '^lsblk ' "$tmp/calls"; then printf 'a disk without a pool was touched\n' >&2; exit 1; fi
+        reboot
+    done
+done
 fresh
 world "parts.clear()"
+# Without the partition, storage.conf may still name a data drive; with only the system pool option it names none.
+seed data=DATA0001
 start
-expect '. == {schema: 1, pools: []}'
+expect '[.pools[].vg] == ["vg_nvme1"]'
+fresh
+seed system-pool=yes
+start
+expect "(.pools | length) == 1 and $good0"
+seed system-pool=yes data=DATA0001
+start
+expect "$good0 and $good1"
+seed system-pool=yes
+refused 'no longer names the data drive'
 # Data nobody recorded is never taken for an empty pool.
 fresh
 printf 'x' | dd of="${system}p11" bs=1 seek=4096 conv=notrunc status=none
@@ -264,9 +581,8 @@ done
 [[ $(cat "$spare" | tr -d '\000' | wc -c) == 0 ]]
 
 # Existing content needs consent for exactly that drive, and a used consent never applies again.
-printf 'label: gpt\n,\n' >"$tmp/table"
 fresh
-sfdisk -q "$data" <"$tmp/table"
+cp "$top/used" "$data"
 seed data=DATA0001
 refused 'add erase=DATA0001'
 seed "data=$dev/disk/by-id/nvme-Model_DATA0001" erase=SPARE001
@@ -275,8 +591,8 @@ seed data=DATA0001 erase=DATA0001
 start
 expect "$good1"
 grep -q '^systemd-repart .*--empty=force' "$tmp/calls"
-if grep -q erase "$tmp/etc/storage.conf"; then exit 1; fi
 reboot
+seed data=DATA0001 erase=DATA0001
 start
 expect "$good1"
 no_creation
@@ -293,7 +609,7 @@ world "world['active']['$dev/mapper/old-pool'] = '$data'"
 start
 expect "$good1"
 
-# Names that do not single out one spare NVMe drive.
+# Names that do not single out one spare drive.
 fresh
 seed data=SYSTEM001
 refused 'names the system drive'
@@ -304,39 +620,20 @@ refused 'invalid storage.conf'
 seed data=DATA0001
 world "drives['$spare']['serial'] = 'DATA0001'"
 refused 'several drives report the serial DATA0001'
+seed data=DATA0001 erase=DATA0001 force=yes
+refused 'invalid storage.conf'
+# A drive that shows up late is not missing, so its consent still counts.
 fresh
-seed data=DATA0001
-world "drives['$data']['tran'] = 'sata'"
-refused 'is not an NVMe drive'
+cp "$top/used" "$data"
+seed data=DATA0001 erase=DATA0001
+cp "$tmp/world.json" "$tmp/late.json"
+world 'del drives[data]'
+start
+expect "$good0 and $good1"
 
-# A simulated power loss ends the pool of this test and no other process.
-fresh
-world "world['crash'] = 'before-repart'"
-sleep 60 &
-bystander=$!
-if WORLD=$tmp POOL_PID=$bystander "$stub/systemd-repart" "$data" 2>"$tmp/log"; then exit 1; fi
-grep -q 'is not the pool of this test' "$tmp/log"
-kill "$bystander"
-
-# Power loss at any step of either pool ends in a working pool, and never in a second erase.
-for point in before-repart after-repart vgcreate lvcreate; do
-    for consent in '' erase=DATA0001; do
-        fresh
-        [[ -z $consent ]] || sfdisk -q "$data" <"$tmp/table"
-        start
-        seed data=DATA0001 $consent
-        world "world['crash'] = '$point'"
-        start
-        expect "$good0 and .pools[1].error == \"preparation did not finish\""
-        reboot
-        start
-        expect "$good0 and $good1"
-    done
-done
-for point in vgcreate lvcreate; do
+for point in 'vgcreate vg_nvme0' 'lvcreate vg_nvme0'; do
     fresh
-    world "world['crash'] = '$point'"
-    start
+    power_loss "$point"
     expect '.pools[0].error == "preparation did not finish"'
     reboot
     start
@@ -346,20 +643,11 @@ done
 fresh
 start
 seed data=DATA0001
-world "world['crash'] = 'before-repart'"
-start
-sfdisk -q "$data" <"$tmp/table"
+power_loss before-repart
+cp "$top/used" "$data"
 reboot
 refused 'changed since its preparation was interrupted'
 
-# finished: a node with both pools, then switched off.
-finished() {
-    fresh
-    seed data=DATA0001
-    start
-    expect "$good0 and $good1"
-    reboot
-}
 finished
 world "world['dead'] = '${data}p1'"
 start
@@ -404,7 +692,7 @@ finished
 printf 'LVM2 vg_nvme1 ffff 1 ' | dd of="$spare" conv=notrunc status=none
 refused 'several volume groups are named vg_nvme1'
 finished
-world "world['health'] = 'metadata_read_only'"
+world 'world["health"] = {pool: "metadata_read_only" for pool in (system + "p11", data + "p1")}'
 start
 expect '[.pools[].error | contains("unhealthy: thin-pool|active|metadata_read_only")] == [true, true]'
 no_creation
@@ -436,4 +724,5 @@ start
 expect '.pools[0].error | contains("unknown")'
 no_creation
 
+wait "$groups"
 printf '%s\n' 'Storage pool tests passed'

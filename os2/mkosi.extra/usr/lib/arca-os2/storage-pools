@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
-# One LVM thin pool per NVMe drive: pool0 on the system drive, pool1 on the drive storage.conf names.
+# One LVM thin pool per drive: pool0 on the system drive, if it has the partition, and pool1 on the drive storage.conf names.
 # Called without arguments it handles both and writes the report; a failed pool never fails the boot.
 set -eu
 umask 077
@@ -32,22 +32,51 @@ write_report() {
         jq -n --arg n "${pool#pool}" --argjson encrypted "$encrypted" \
             --arg serial "$(cat "$results/$pool/serial" 2>/dev/null)" \
             --arg size "$(cat "$results/$pool/size" 2>/dev/null)" \
+            --arg data "$(cat "$results/$pool/data" 2>/dev/null)" --arg metadata "$(cat "$results/$pool/metadata" 2>/dev/null)" \
             --arg error "$(cat "$results/$pool/error" 2>/dev/null)" '
             {vg: "vg_nvme\($n)", thinPool: "thin\($n)", serial: $serial, sizeBytes: ($size | tonumber? // 0), encrypted: $encrypted}
-            + if $error == "" then {} else {error: $error} end'
+            + if $error == "" then {dataPercent: ($data | tonumber? // null), metadataPercent: ($metadata | tonumber? // null)}
+              else {error: $error} end'
     done | jq -s '{schema: 1, pools: .}' >"$report.tmp"
     chmod 0644 "$report.tmp"
     mv -fT "$report.tmp" "$report"
+}
+
+# A storage.conf that only asks for the system pool, which the initrd has read, names no data drive.
+names_no_drive() {
+    [ ! -L "$config" ] || return 1
+    [ -e "$config" ] || return 0
+    [ -f "$config" ] && check_drive_config "$config" data && [ -z "$named" ]
+}
+
+# erase= counts for one boot, whatever became of it, so that it never meets a drive that comes back later.
+withdraw_consent() {
+    [ ! -L "$config" ] && [ -f "$config" ] && grep -q '^erase=' "$config" || return 0
+    sed '/^erase=/d' "$config" >"$config.tmp" && chmod 0644 "$config.tmp" && sync "$config.tmp" &&
+        mv -fT "$config.tmp" "$config" && sync "${config%/*}"
+}
+
+# boot-ok refuses a version that cannot open a pool which another version opened last, if the drive is still there.
+# When the version that opened it fails too, the pool is at fault, and going back to that version would not help.
+compare_versions() {
+    opened=$state/opened-$1
+    version=$(sed -n 's/^IMAGE_VERSION=//p' /usr/lib/os-release)
+    if [ ! -e "$results/$1/error" ]; then
+        [ "$(cat "$opened" 2>/dev/null)" = "$version" ] || printf '%s\n' "$version" >"$opened"
+    elif [ -s "$opened" ] && grep -qsx phase=ready "$state/$1" &&
+        { [ "$1" = pool0 ] || lsblk -dnro SERIAL | grep -qxF "$(sed -n 's/^serial=//p' "$state/$1")"; }; then
+        if [ "$(cat "$opened")" = "$version" ]; then rm -f "$opened"; else : >"$results/$1/regression"; fi
+    fi
 }
 
 if [ $# -eq 0 ]; then
     rm -rf "${results:?}"
     install -d -m 0700 "$results" "$state"
     system=$(cat "$run/disk") || system=
-    if [ -n "$system" ] && lsblk -nrpo PARTN,PARTLABEL "$system" | grep -qx '11 arca-pool0'; then
+    if [ -e "$state/pool0" ] || { [ -n "$system" ] && lsblk -nrpo PARTN,PARTLABEL "$system" | grep -qx '11 arca-pool0'; }; then
         mkdir "$results/pool0"
     fi
-    if [ -e "$config" ] || [ -L "$config" ] || [ -e "$state/pool1" ]; then
+    if [ -e "$state/pool1" ] || ! names_no_drive; then
         mkdir "$results/pool1"
     fi
     # Every pool is reported as unfinished first, so a drive that hangs still leaves a truthful report.
@@ -60,6 +89,8 @@ if [ $# -eq 0 ]; then
         status=0
         timeout --kill-after=10 180 "$0" "$pool" || status=$?
         [ "$status" -ne 0 ] || rm -f "${results:?}/${pool:?}/error"
+        compare_versions "$pool" || boot_message "arca-os2-storage-pools: cannot record which version opened $pool"
+        [ "$pool" = pool0 ] || withdraw_consent || boot_message 'arca-os2-storage-pools: cannot withdraw the erase consent'
         write_report
     done
     exit 0
@@ -74,9 +105,10 @@ label=arca-$pool
 record=$state/$pool
 result=$results/$pool
 
+advice=
 die() {
-    printf '%s\n' "$*" >"$result/error"
-    boot_message "arca-os2-storage-pools: $label: $*"
+    printf '%s\n' "$*$advice" >"$result/error"
+    boot_message "arca-os2-storage-pools: $label: $*$advice"
     exit 1
 }
 note() { printf '%s\n' "$2" >"$result/$1"; }
@@ -155,17 +187,27 @@ partition_drive() {
     find_partition || die "drive $serial has no pool partition after partitioning"
 }
 
+# The drive's only partition is a pool without a record, as after the loss of the system drive.
+find_lost_pool() {
+    found=$(lsblk -nrpo TYPE,PARTLABEL,PARTUUID "$drive" | sed -n 's/^part //p')
+    whole_match "$found" "$label $uuid_pattern" || return 1
+    partuuid=${found#* }
+    find_partition
+}
+
 locate_data_pool() {
     [ -e "$config" ] || [ -L "$config" ] || die 'storage.conf no longer names the data drive; the pool stays off'
     [ ! -L "$config" ] && [ -f "$config" ] || die 'storage.conf is not a regular file'
     check_drive_config "$config" data || die "invalid storage.conf: $problem"
-    named=$(config_value "$config" data)
+    [ -n "$named" ] || die 'storage.conf no longer names the data drive; the pool stays off'
     case "$known:$named" in :/*) ;; :*) note serial "$named" ;; esac
+    # A SAS controller can show its drives late, and a drive that is missing costs the owner the erase= line.
+    for _ in $(seq 30); do
+        if resolve_drive "$named"; then break; fi
+        sleep 1
+    done
     udevadm settle --timeout=30 || true
-    if [ -n "$partuuid" ] && ! find_partition && [ "$named" = "$(recorded name)" ]; then
-        udevadm wait --timeout=30 "/dev/disk/by-partuuid/$partuuid" || true
-        find_partition || partition=
-    fi
+    [ -z "$partuuid" ] || find_partition || true
     resolve_drive "$named" || die "$problem"
     [ "$drive" != "$(readlink -f "$(cat "$run/disk")")" ] || die 'data= names the system drive'
     if [ "$phase" = ready ] && [ "$known" != "$serial" ]; then
@@ -176,6 +218,7 @@ locate_data_pool() {
         load_record
     fi
     [ -z "$known" ] || [ "$known" = "$serial" ] || die "the pool was started on drive $known, not on $serial"
+    known=$serial
     note serial "$serial"
     if [ -n "$partition" ]; then
         [ "$(lsblk -dnpo PKNAME "$partition")" = "$drive" ] || die "the pool partition is not on drive $serial"
@@ -183,9 +226,19 @@ locate_data_pool() {
     fi
     [ "$phase" != ready ] || die "the pool partition is missing from drive $serial"
 
-    [ "$(lsblk -dnro TRAN "$drive")" = nvme ] || die "drive $serial is not an NVMe drive"
+    # RAID controllers report no transport for their drives.
+    case "$(lsblk -dnro RM,TRAN "$drive")" in
+        '0 usb' | [!0]* | '') die "drive $serial is a USB or removable drive" ;;
+    esac
     consent=$(config_value "$config" erase)
     [ -z "$consent" ] || [ "$consent" = "$serial" ] || die "erase= names $consent but the data drive is $serial"
+    # The partition existed once, so nothing was interrupted that may be repeated: judge the drive as a new one.
+    if [ "$phase" = creating ] && [ -n "$(recorded partitioned)" ]; then phase=; fi
+    if [ -z "$phase$consent" ] && find_lost_pool; then
+        phase=found
+        advice="; nothing was changed; add erase=$serial to storage.conf to erase it"
+        return 0
+    fi
     if [ "$phase" = creating ]; then
         # A consent given before the interruption still stands; without one the drive must not have gained a table.
         [ -n "$consent" ] || consent=$(recorded erase)
@@ -199,8 +252,10 @@ locate_data_pool() {
     if [ -z "$phase" ]; then
         partuuid=$(cat /proc/sys/kernel/random/uuid)
         save_record phase=creating "partuuid=$partuuid" "serial=$serial" "name=$named" "erase=$consent"
-        phase=creating known=$serial
+        phase=creating
     fi
+    # The record carries the consent from here on, so an erase that was begun is finished but never repeated.
+    withdraw_consent || die 'cannot withdraw the erase consent'
     partition_drive
 }
 
@@ -254,7 +309,8 @@ create_pool() {
     metadata=$((free / 512))
     [ "$metadata" -ge 16 ] || metadata=16
     [ "$metadata" -le 3968 ] || metadata=3968
-    on_pool lvcreate --yes --type thin-pool --name "$thin" --extents $((free - 2 * metadata)) \
+    # A twentieth stays free, so that a full pool can still be extended.
+    on_pool lvcreate --yes --type thin-pool --name "$thin" --extents $((free - 2 * metadata - free / 20)) \
         --poolmetadatasize $((metadata * 4))m --poolmetadataspare y --chunksize 64k --zero y "$vg" >&2 ||
         die "could not create $vg/$thin"
     # A full pool fails writes at once; DRBD then drops this replica instead of stalling its peers.
@@ -267,17 +323,27 @@ create_pool() {
 
 activate_pool() {
     found=$(field vgs vg_uuid "$vg")
-    [ -n "$found" ] && [ "$found" = "$(recorded vg_uuid)" ] || die "the partition does not hold the recorded $vg"
+    [ -n "$found" ] || die "the partition does not hold $vg"
+    [ "$phase" = found ] || [ "$found" = "$(recorded vg_uuid)" ] || die "the partition does not hold the recorded $vg"
     on_pool lvchange -ay "$vg/$thin" >&2 || die "could not activate $vg/$thin"
     summary=$(field lvs segtype,lv_active,lv_health_status "$vg/$thin")
     case "$summary" in
         'thin-pool|active|' | 'thin-pool|active|out_of_data') ;;
         *) die "$vg/$thin is unhealthy: ${summary:-no answer}" ;;
     esac
-    note size "$(field lvs lv_size "$vg/$thin")"
+    IFS='|' read -r size data metadata <<LEVELS
+$(field lvs lv_size,data_percent,metadata_percent "$vg/$thin")
+LEVELS
+    note size "$size"
+    note data "$data"
+    note metadata "$metadata"
     # Arca addresses pools by name; a second group of that name, on any drive, would make the name ambiguous.
     if groups=$(timeout 60 lvm vgs --noheadings -o vg_name); then
         [ "$(printf '%s\n' "$groups" | tr -d ' ' | grep -cx "$vg")" = 1 ] || die "several volume groups are named $vg"
+    fi
+    if [ "$phase" = found ]; then
+        advice=
+        save_record phase=ready "partuuid=$partuuid" "serial=$known" "name=$named" "vg_uuid=$found" "size=$size"
     fi
 }
 
@@ -288,6 +354,8 @@ if [ "$pool" = pool0 ]; then
     locate_system_pool
 else
     locate_data_pool
+    # The erase is done once the partition exists, so the record gives up the consent.
+    [ "$phase" != creating ] || save_record phase=creating "partuuid=$partuuid" "serial=$known" "name=$named" partitioned=yes
 fi
 open_partition
 if [ "$pool" = pool0 ] && [ -z "$phase" ]; then
@@ -295,12 +363,7 @@ if [ "$pool" = pool0 ] && [ -z "$phase" ]; then
     save_record phase=creating "partuuid=$partuuid" "serial=$known"
     phase=creating
 fi
-# A used consent leaves the configuration, so it can never erase a finished pool.
-if [ "$pool" = pool1 ] && grep -q '^erase=' "$config"; then
-    sed '/^erase=/d' "$config" >"$config.tmp" && chmod 0644 "$config.tmp" && sync "$config.tmp" &&
-        mv -fT "$config.tmp" "$config" || die 'cannot withdraw the erase consent'
-fi
-[ "$phase" = ready ] || { enroll_recovery_key; create_pool; }
+[ "$phase" != creating ] || { enroll_recovery_key; create_pool; }
 activate_pool
 grep -q "^volume_$label=" "$posture" || printf 'volume_%s=%s\n' "$label" "$method" >>"$posture"
 boot_message "arca-os2-storage-pools: $vg/$thin is active on drive ${known:-without a serial}"

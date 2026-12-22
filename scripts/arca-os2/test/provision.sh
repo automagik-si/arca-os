@@ -5,7 +5,7 @@ set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
 lib=$repo/os2/initrd-tree/usr/lib/arca-os2
-tmp=$(mktemp -d)
+tmp=$(readlink -f "$(mktemp -d)")
 trap 'rm -rf "$tmp"' EXIT
 stub=$tmp/stub
 mkdir -p "$stub" "$tmp/lib" "$tmp/sys/firmware/efi/efivars" "$tmp/dev/disk/by-partuuid"
@@ -38,7 +38,7 @@ loader_fixture terminated
 # Device nodes are plain files here, so block-device tests become existence tests.
 sed -e "s|/sys/firmware|$tmp/sys/firmware|g; s|/run/|$tmp/run/|g; s|/usr/lib/arca-os2/|$tmp/lib/|g" \
     -e "s|/dev/disk/by-|$tmp/dev/disk/by-|g; s|/dev/mapper/arca-install|$tmp/dev/mapper/arca-install|g; s|/proc/cmdline|$tmp/cmdline|" \
-    -e 's/\[ -b /[ -e /g' "$lib/provision" >"$tmp/provision"
+    -e 's/\[ -b /[ -e /g; s|/usr/lib/systemd/systemd-cryptsetup|systemd-cryptsetup|' "$lib/provision" >"$tmp/provision"
 sed -e "s|/dev/|$tmp/dev/|g" -e 's/\[ -c /[ -f /g; s/>"\$terminal"/>>"$terminal"/' "$lib/boot-message" >"$tmp/boot-message"
 sed "s|/dev/disk/by-|$tmp/dev/disk/by-|g" "$lib/drives" >"$tmp/drives"
 touch "$tmp/cmdline" "$tmp/dev/tty0" "$tmp/dev/console"
@@ -71,6 +71,9 @@ case "\$*" in
     '-bnro TYPE,START,SIZE $tmp/disk')
         printf '%s\n' 'disk  8388608' "part \$(cat "$tmp/first-start") 1048576" 'part 6144 1048576' 'part 4096 1048576' ;;
     '-bdnro SIZE $tmp/target') cat "$tmp/target-size" ;;
+    '-bdnro SIZE $tmp/disk') cat "$tmp/disk-size" ;;
+    '-ndo PARTLABEL $tmp/part9') [ ! -e "$tmp/older" ] || echo arca-state ;;
+    '-ndo PARTLABEL $tmp/part10') [ ! -e "$tmp/older" ] || echo arca-engine ;;
     '-dno SIZE,MODEL $tmp/target') echo '1T Fixture' ;;
     '-bdnro START,SIZE $tmp/part1') echo '2048 1048576' ;;
     '-dnrpo NAME,TYPE,SERIAL') cat "$tmp/serials" ;;
@@ -80,7 +83,10 @@ case "\$*" in
     *) exit 1 ;;
 esac
 EOF
-# systemd-repart creates partitions 5 to 11 unless told to fail.
+cp -r "$repo/os2/repart.d" "$tmp/lib/repart.d"
+cp -r "$repo/os2/repart.d" "$tmp/lib/repart-no-tpm2.d"
+cp -r "$repo/os2/no-tpm2.d/." "$tmp/lib/repart-no-tpm2.d/"
+# systemd-repart creates the partitions from 5 on that its definitions hold, unless told to fail or to change the last one.
 cat >"$stub/systemd-repart" <<EOF
 #!/bin/sh
 echo repart >>"$tmp/calls"
@@ -89,7 +95,11 @@ umask >"$tmp/repart-umask"
 [ "\$(stat -c %s "$tmp/run/arca-os2/blank")" = 1048576 ] || exit 1
 case " \$* " in *' --root=/ --seed=random '*) ;; *) exit 1 ;; esac
 if [ -e "$tmp/repart-fails" ]; then echo 'SENSITIVE_MARKER_9999' >&2; exit 13; fi
-for n in 5 6 7 8 9 10 11; do echo "$tmp/part\$n \$n" >>"$tmp/layout"; : >"$tmp/part\$n"; done
+definitions=\$(printf '%s\n' "\$@" | sed -n 's/^--definitions=//p')
+cp -r "\$definitions" "$tmp/definitions"
+last=\$(ls -d "\$definitions"/*.conf | wc -l)
+[ ! -e "$tmp/repart-last" ] || last=\$(cat "$tmp/repart-last")
+for n in \$(seq 5 "\$last"); do echo "$tmp/part\$n \$n" >>"$tmp/layout"; : >"$tmp/part\$n"; done
 EOF
 # Model a failed read even when the fixture runs with privileged filesystem access.
 cat >"$stub/od" <<EOF
@@ -121,7 +131,9 @@ case "\$*" in
         for source; do case "\$source" in "$tmp"/*esp-probe) ;; "$tmp"/*) source=\$(readlink -f "\$source"); break ;; esac; done
         case "\$source" in
             "$tmp/part1" | "$tmp/dev/mapper/arca-install-esp")
-                [ ! -e "$tmp/marker" ] || cp "$tmp/marker" "$tmp/run/arca-os2/esp-probe/arca-installer" ;;
+                [ ! -e "$tmp/marker" ] || cp "$tmp/marker" "$tmp/run/arca-os2/esp-probe/arca-installer"
+                [ ! -e "$tmp/storage.conf" ] ||
+                    { mkdir "$tmp/run/arca-os2/esp-probe/arca-seed" && cp "$tmp/storage.conf" "$tmp/run/arca-os2/esp-probe/arca-seed/"; } ;;
         esac
         exit 0
         ;;
@@ -133,7 +145,7 @@ EOF
 cat >"$stub/umount" <<EOF
 #!/bin/sh
 if [ -e "\$1/arca-installer" ]; then echo marked; else echo clean; fi >>"$tmp/umounts"
-rm -f "\$1/arca-installer"
+rm -rf "\$1/arca-installer" "\$1/arca-seed"
 EOF
 # The operator unplugs the USB disk once told to, or during the countdown.
 cat >"$stub/sleep" <<EOF
@@ -149,11 +161,13 @@ EOF
 printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>\"$tmp/systemctl\"" >"$stub/systemctl"
 cat >"$stub/blockdev" <<EOF
 #!/bin/sh
-case "\$1 \$2" in "--getsize64 $tmp/target") cat "$tmp/target-size" ;; esac
+case "\$1 \$2" in "--getsize64 $tmp/target") cat "$tmp/target-size" ;; "--getsz $tmp/part"*) echo 2048 ;; esac
 EOF
 printf '%s\n' '#!/bin/sh' "cat \"$tmp/target-signature\"" >"$stub/wipefs"
 printf '%s\n' '#!/bin/sh' "echo \"modprobe \$*\" >>\"$tmp/mounts\"" >"$stub/modprobe"
-printf '%s\n' '#!/bin/sh' 'exit 1' >"$stub/cryptsetup"
+# Only a disk with sealed volumes, which already have their recovery keys, is LUKS.
+printf '%s\n' '#!/bin/sh' "[ -e \"$tmp/sealed\" ] || exit 1" "echo '{\"type\": \"systemd-recovery\"}'" >"$stub/cryptsetup"
+printf '%s\n' '#!/bin/sh' "[ \"\$1\" = attach ] && echo \"\$2 \$3\" >>\"$tmp/opened\"" >"$stub/systemd-cryptsetup"
 cat >"$stub/dmsetup" <<EOF
 #!/bin/sh
 echo "\$*" >>"$tmp/dmsetup"
@@ -170,7 +184,9 @@ case " \$* " in
         echo write >>"$tmp/writes"
         if [ -e "$tmp/stop-at" ] && [ "\$(wc -l <"$tmp/writes")" = "\$(cut -d' ' -f1 "$tmp/stop-at")" ]; then
             if grep -q short "$tmp/stop-at"; then exec $(command -v dd) "\$@" if=/dev/null; fi
-            if grep -q power "$tmp/stop-at"; then kill -9 "\$(cat "$tmp/run/pid")" "\$PPID"; fi
+            if grep -q power "$tmp/stop-at"; then
+                python3 -IS "$repo/scripts/arca-os2/test/signal-own.py" KILL "$tmp/provision" "\$(cat "$tmp/run/pid")"
+            fi
             exit 1
         fi ;;
 esac
@@ -182,19 +198,20 @@ chmod +x "$stub"/* "$tmp/lib"/*
 # Layout lines, then whether the window opened and repart ran.
 run() {
     local n
-    rm -rf "$tmp/run" "$tmp/calls" "$tmp"/part* "$tmp/lsblk-fails" "$tmp/repart-fails" "$tmp/mounts"
+    rm -rf "$tmp/run" "$tmp/calls" "$tmp"/part* "$tmp/lsblk-fails" "$tmp/repart-fails" "$tmp/mounts" "$tmp/definitions"
     mkdir -p "$tmp/run/systemd"
     : >"$tmp/dev/tty0"
     : >"$tmp/dev/console"
     : >"$tmp/part1"
     echo key >"$tmp/run/systemd/tpm2-pcr-public-key.pem"
+    echo 2000000000000 >"$tmp/disk-size"
     printf '%s \n' "$tmp/disk" >"$tmp/layout"
     for n in "$@"; do
         echo "$tmp/part$n $n" >>"$tmp/layout"
         : >"$tmp/part$n"
     done
 }
-# Every case here ends in a failure: the stubs cannot unlock a volume.
+# Every case ends in a failure, because the stubs cannot unlock a volume; only a disk of an older image boots here.
 provision() {
     # shellcheck disable=SC2016
     if PATH="$stub:$PATH" bash -c 'echo $$ >"$1/run/pid"; exec bash "$1/provision"' _ "$tmp" >"$tmp/stdout" 2>"$tmp/log"; then
@@ -248,6 +265,109 @@ for layout in '1 2 3 4 5 6 7 8 9 10' '1 2 3 4 5 6 7 8 9 10 11'; do
     closed "layout '$layout'"
     [[ ! -e $tmp/calls ]]
 done
+
+# A disk made by an older image has partitions 1 to 10, with VMs on the last, and no pool. The new image opens its volumes
+# and leaves every partition as it is, whatever the size of the disk and even if a storage.conf asks for a pool.
+older_disk() {
+    run 1 2 3 4 5 6 7 8 9 10
+    echo "$1" >"$tmp/disk-size"
+    for n in 1 2 3 4 5 6 7 8 9 10; do echo "content of $n" >"$tmp/part$n"; done
+    before=$(sha256sum "$tmp"/{disk,layout,part*})
+    PATH="$stub:$PATH" bash "$tmp/provision" >"$tmp/stdout" 2>"$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
+    [[ $(sha256sum "$tmp"/{disk,layout,part*}) == "$before" && ! -e $tmp/calls ]] ||
+        { printf 'a disk of %s bytes from an older image was changed\n' "$1" >&2; exit 1; }
+    closed 'a disk made by an older image'
+    [[ $(grep '^volume_' "$tmp/run/arca-os2/posture" | xargs) == "volume_root=$2 volume_arca-state=$2 volume_arca-engine=$2" ]]
+}
+touch "$tmp/older"
+for conf in '' system-pool=yes; do
+    [[ -z $conf ]] || echo "$conf" >"$tmp/storage.conf"
+    for bytes in 960197124096 3840755982336; do
+        touch "$tmp/sealed"
+        older_disk "$bytes" luks2-tpm2
+        [[ $(cat "$tmp/opened") == "root $tmp/part8"$'\n'"arca-state $tmp/part9"$'\n'"arca-engine $tmp/part10" ]]
+        rm "$tmp/sealed" "$tmp/opened"
+        printf 'no-tpm2-opt-in\n' >"$tmp/lib/encryption-profile"
+        printf '%s\n' '#!/bin/sh' 'echo "no-tpm2-opt-in false"' >"$tmp/lib/security-mode"
+        older_disk "$bytes" none-opt-in
+        rm "$tmp/lib/encryption-profile" "$tmp/dmsetup"
+        printf '%s\n' '#!/bin/sh' 'echo "tpm2 true"' >"$tmp/lib/security-mode"
+    done
+done
+rm "$tmp/older" "$tmp/storage.conf" "$tmp/dev/mapper"/*
+
+# Below 2 TB only system-pool=yes brings a pool; otherwise the engine takes its space and nothing else changes.
+layout_for() {
+    run 1 2 3 4
+    echo "$1" >"$tmp/disk-size"
+    if [[ $# -gt 1 ]]; then printf '%b' "$2" >"$tmp/storage.conf"; fi
+    provision
+    rm -f "$tmp/storage.conf"
+}
+for variant in repart.d repart-no-tpm2.d; do
+    if [[ $variant == repart-no-tpm2.d ]]; then
+        printf 'no-tpm2-opt-in\n' >"$tmp/lib/encryption-profile"
+        printf '%s\n' '#!/bin/sh' 'echo "no-tpm2-opt-in false"' >"$tmp/lib/security-mode"
+    fi
+    while read -r bytes conf; do
+        layout_for "$bytes" ${conf:+"$conf"}
+        [[ -e $tmp/run/arca-os2/first-boot ]]
+        diff -r "$tmp/lib/$variant" "$tmp/definitions"
+    done <<'CASES'
+2000000000000
+3840755982336 data=SERIAL0001\nerase=SERIAL0001\n
+1920383410176 system-pool=yes\n
+960197124096 # small\ndata=SERIAL0001\nsystem-pool=yes\nerase=SERIAL0001\n
+CASES
+    while read -r bytes conf; do
+        layout_for "$bytes" ${conf:+"$conf"}
+        [[ -e $tmp/run/arca-os2/first-boot ]]
+        [[ $(cat "$tmp/definitions/50-arca-engine.conf.d/90-no-pool.conf") == $'[Partition]\nSizeMaxBytes=2T' ]]
+        rm "$tmp/definitions/50-arca-engine.conf.d/90-no-pool.conf"
+        rmdir --ignore-fail-on-non-empty "$tmp/definitions/50-arca-engine.conf.d"
+        [[ $(diff -r "$tmp/lib/$variant" "$tmp/definitions" | sed 's/^Only in [^ ]*: //' | xargs) == \
+            "60-arca-pool0.conf$([[ $variant == repart.d ]] || echo ' 60-arca-pool0.conf.d')" ]]
+    done <<'CASES'
+1999999999999
+1920383410176 data=SERIAL0001\nerase=SERIAL0001\n
+CASES
+done
+rm "$tmp/lib/encryption-profile"
+printf '%s\n' '#!/bin/sh' 'echo "tpm2 true"' >"$tmp/lib/security-mode"
+# The layout is permanent, so a file that the seed would reject later stops the boot before anything is written.
+while IFS='|' read -r conf reason; do
+    layout_for 3840755982336 "$conf"
+    grep -Fq "arca-os2-provision: invalid storage.conf: $reason" "$tmp/log"
+    closed "storage.conf '$conf'"
+    [[ ! -e $tmp/calls ]]
+done <<CASES
+|data= must name a drive
+system-pool=no\n|unknown key or malformed line
+system-pool=yes\r\n|unknown key or malformed line
+system-pool=yes\nsystem-pool=yes\n|repeated key
+system-pool=yes\nerase=SERIAL0001\n|data= must name a drive
+system-pool=yes\ndata=nvme1n1\n|data= must name a drive
+system-pool=yes\n#$(printf '%1100s' '' | tr ' ' x)\n|not a KEY=VALUE file
+CASES
+run 1 2 3 4
+echo "-bdnro SIZE $tmp/disk" >"$tmp/lsblk-refuses"
+provision
+rm "$tmp/lsblk-refuses"
+grep -Fxq 'arca-os2-provision: cannot read the boot disk size' "$tmp/log"
+closed 'unknown disk size'
+[[ ! -e $tmp/calls ]]
+# The window opens only for the layout that was asked for.
+while read -r bytes last; do
+    echo "$last" >"$tmp/repart-last"
+    layout_for "$bytes"
+    grep -Fxq 'arca-os2-provision: provisioning did not create the data volumes' "$tmp/log"
+    closed "$last partitions on $bytes bytes"
+done <<'CASES'
+1920383410176 11
+1920383410176 9
+3840755982336 10
+CASES
+rm "$tmp/repart-last"
 
 mv "$loader" "$loader.fixture"
 run 1 2 3 4
@@ -370,10 +490,12 @@ refuses 'no UEFI boot disk'
 # The USB installer writes only to a target that passes every check, and never touches it otherwise.
 printf 'usrhash=%s\n' "$hash" >"$tmp/cmdline"
 cp "$loader.fixture" "$loader"
+rm -r "$tmp/lib/repart.d"
 mkdir -p "$tmp/lib/repart.d/50-engine.conf.d" "$tmp/dev/disk/by-id" "$tmp/pristine"
 printf '[Partition]\nSizeMinBytes=1M\n' >"$tmp/lib/repart.d/00-esp.conf"
 printf '[Partition]\nSizeMinBytes=200G\n' >"$tmp/lib/repart.d/50-engine.conf"
 printf '[Partition]\nSizeMinBytes=4M\n' >"$tmp/lib/repart.d/50-engine.conf.d/10-size.conf"
+echo 11 >"$tmp/repart-last"
 truncate -s 8M "$tmp/pristine/disk"
 printf 'label: gpt\n2048,2048\n4096,2048\n6144,2048\n' | sfdisk -q "$tmp/pristine/disk"
 printf 'payload' | dd of="$tmp/pristine/disk" bs=1 seek=$((8192 * 512 - 7)) conv=notrunc status=none
@@ -626,6 +748,7 @@ target=nvme0n1|invalid installer marker: target= must name a drive
 target=$by_id-part1 erase=TARGET.01|invalid installer marker: target= must name a drive
 target=TARGET.01 target=OTHER0001|invalid installer marker: repeated key
 target=TARGET.01 force=yes|invalid installer marker: unknown key
+target=TARGET.01 system-pool=yes|invalid installer marker: unknown key
 target=TARGET.01 erase=TARGET.01 run=2|invalid installer marker: unknown key
 target=TARGET.01 erase=OTHER0001|invalid installer marker: erase= must repeat
 target=$by_path-part1 erase=TARGET.01|invalid installer marker: target= must name a drive

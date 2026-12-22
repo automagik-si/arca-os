@@ -167,6 +167,10 @@ install_from_usb() {
     # The by-partuuid link can move to another Arca OS 2 disk; use the partition of the disk resolved above.
     usb_esp=$(part 1)
     mount -t vfat -o ro "$usb_esp" "$esp_probe" || die 'cannot read the ESP to look for an installer marker'
+    # One byte over the limit is enough for the check to refuse a longer file.
+    if [ -e "$esp_probe/arca-seed/storage.conf" ]; then
+        head -c 1025 "$esp_probe/arca-seed/storage.conf" >"$storage" || die 'cannot read storage.conf in the seed'
+    fi
     if [ ! -e "$esp_probe/arca-installer" ]; then
         umount "$esp_probe" || die 'cannot release the ESP'
         return 0
@@ -320,29 +324,54 @@ GEOMETRY
     sleep 30
     die 'restart the machine to boot Arca OS 2'
 }
+# A small system drive needs its space for images and jails, so there the owner has to ask for a pool.
+# The layout is permanent: a storage.conf that apply-seed would reject later must stop the boot now.
+storage=/run/arca-os2/storage.conf
+wants_pool() {
+    if [ -e "$storage" ]; then
+        check_drive_config "$storage" data || die "invalid storage.conf: $problem; nothing was written"
+        ! grep -qx system-pool=yes "$storage" || return 0
+    fi
+    capacity=$(lsblk -bdnro SIZE "$disk") || die 'cannot read the boot disk size'
+    [ "$capacity" -ge 2000000000000 ]
+}
 case "$numbers" in
     '1 2 3 4')
         install_from_usb
+        definitions=/usr/lib/arca-os2/repart.d
+        $tpm2 || definitions=/usr/lib/arca-os2/repart-no-tpm2.d
+        wanted='1 2 3 4 5 6 7 8 9 10'
+        if wants_pool; then
+            wanted="$wanted 11"
+        else
+            # Nothing follows the engine here, so it takes the whole rest of the drive.
+            poolless=/run/arca-os2/repart.d
+            cp -r "$definitions" "$poolless" && rm -r "$poolless"/60-arca-pool0.conf* &&
+                mkdir -p "$poolless/50-arca-engine.conf.d" &&
+                printf '[Partition]\nSizeMaxBytes=2T\n' >"$poolless/50-arca-engine.conf.d/90-no-pool.conf" ||
+                die 'cannot prepare a layout without a pool'
+            definitions=$poolless
+        fi
         # Both layouts copy this marker into the storage pool partition.
         dd if=/dev/zero of=/run/arca-os2/blank bs=1M count=1 status=none || die 'cannot create the blank pool marker'
         if $tpm2; then
             pcr_key=/run/systemd/tpm2-pcr-public-key.pem
             [ -s "$pcr_key" ] || pcr_key=/.extra/tpm2-pcr-public-key.pem
             [ -s "$pcr_key" ] || die 'signed PCR public key missing from UKI'
-            repart --definitions=/usr/lib/arca-os2/repart.d \
+            repart --definitions="$definitions" \
                 --tpm2-device=auto --tpm2-pcrs=7 --tpm2-public-key="$pcr_key" --tpm2-public-key-pcrs=11
         else
             boot_message 'Arca OS 2: no TPM 2.0; creating unencrypted volumes by explicit opt-in.'
-            repart --definitions=/usr/lib/arca-os2/repart-no-tpm2.d
+            repart --definitions="$definitions"
         fi
         udevadm settle --timeout=30 || die 'could not settle provisioned device discovery'
         layout
-        [ "$numbers" = '1 2 3 4 5 6 7 8 9 10 11' ] && [ -b "$(part 10)" ] && [ -b "$(part 11)" ] ||
+        [ "$numbers" = "$wanted" ] && [ -b "$(part 10)" ] && [ -b "$(part "${wanted##* }")" ] ||
             die 'provisioning did not create the data volumes'
         # Only the boot that created the data volumes may apply the ESP commissioning seed.
         : >/run/arca-os2/first-boot
         ;;
-    # A provisioned disk; storage-pools checks partition 11, and older disks or operator partitions stay as they are.
+    # A provisioned disk, with or without a pool; storage-pools checks partition 11, and operator partitions stay as they are.
     '1 2 3 4 5 6 7 8 9 10' | '1 2 3 4 5 6 7 8 9 10 '*) ;;
     *) die "unexpected boot disk layout: partitions ${numbers:-none}" ;;
 esac

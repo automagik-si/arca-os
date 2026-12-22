@@ -4,7 +4,7 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 repo=$(cd "$here/../.." && pwd)
-tmp=$(mktemp -d)
+tmp=$(readlink -f "$(mktemp -d)")
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$tmp"' EXIT
 
 expect_failure() {
@@ -97,7 +97,7 @@ assert [(p.parent.name, dict(config(p, "Partition"))) for p in opt_in] == [
     (f"{name}.conf.d", {"encrypt": "off"}) for name in ("30-root", "40-arca-state", "50-arca-engine", "60-arca-pool0")
 ]
 assert all((os2 / "repart.d" / p.parent.name.removesuffix(".d")).exists() for p in opt_in)
-assert "--definitions=/usr/lib/arca-os2/repart-no-tpm2.d" in provision
+assert "$tpm2 || definitions=/usr/lib/arca-os2/repart-no-tpm2.d" in provision
 assert 'die "$name is not encrypted and this image requires TPM 2.0 encryption"' in provision
 assert provision.index("! $tpm2 || die") < provision.index('dmsetup create "$name"')
 assert provision.index('[ "$profile" = no-tpm2-opt-in ] || die') < provision.index('dmsetup create "$name"')
@@ -173,9 +173,11 @@ pools = config(units / pools_name, "Unit")
 arca_unit = config(units / "arca.service", "Unit")
 assert pools_name in arca_unit["Wants"].split() and pools_name in arca_unit["After"].split()
 assert pools_name not in arca_unit.get("Requires", "").split()
-assert "arca.service" in pools["Before"].split() and "OnFailure" not in pools
+# The health check reads the pool report of this boot, never an unfinished one.
+assert {"arca.service", "arca-boot-ok.service"} <= set(pools["Before"].split()) and "OnFailure" not in pools
 assert {"arca-os2-seed.service", "systemd-tmpfiles-setup.service"} <= set(pools["After"].split())
 assert config(units / pools_name, "Service")["TimeoutStartSec"] == "8min"
+# An upgrade of an older image applies no presets, so /usr itself has to enable the unit.
 assert (units / "multi-user.target.wants" / pools_name).readlink() == Path("..") / pools_name
 assert "L /etc/lvm/lvm.conf - - - - /usr/lib/arca-os2/lvm.conf" in tmpfiles
 assert {"dm_thin_pool", "kvm"} <= set((units.parents[1] / "modules-load.d/arca.conf").read_text().split())
@@ -444,6 +446,7 @@ printf '%s\n' '#!/bin/sh' \
     "echo 'arca-os2-provision: unexpected ESP partition'" \
     "echo 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal'" \
     "echo 'arca-os2-provision: installer target SERIAL01: /dev/nvme0n1 already carries LVM2_member; add erase=SERIAL01 to arca-installer to erase it'" \
+    "echo 'arca-os2-provision: invalid storage.conf: repeated key; nothing was written'" \
     "echo 'PrivateKey=synthetic-fixture'" >"$diag/bin/journalctl"
 chmod +x "$diag/bin/"*
 touch "$diag/tty0" "$diag/ttyS0"
@@ -457,6 +460,7 @@ for tree in initrd-tree mkosi.extra; do
         grep -Fxq 'arca-os2-provision: unexpected ESP partition' "$output"
         grep -Fxq 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal' "$output"
         grep -Fxq 'arca-os2-provision: installer target SERIAL01: /dev/nvme0n1 already carries LVM2_member; add erase=SERIAL01 to arca-installer to erase it' "$output"
+        grep -Fxq 'arca-os2-provision: invalid storage.conf: repeated key; nothing was written' "$output"
         grep -Fq 'LoaderFixture' "$output"
         if grep -Eq 'synthetic-(fixture|efi-content)|awk: not found' "$output"; then
             printf '%s\n' 'emergency diagnostics replayed sensitive input or used awk' >&2
@@ -474,10 +478,10 @@ printf '%s\n' '#!/bin/sh' 'printf "rw,nosuid,relatime\n"' >"$ok/bin/findmnt"
 printf '%s\n' '#!/bin/sh' 'printf "meta-data=fixture reflink=1\n"' >"$ok/bin/xfs_info"
 printf '%s\n' '#!/bin/sh' ':' >"$ok/bin/nft"
 printf '%s\n' '#!/bin/sh' ':' >"$ok/bin/sleep"
-printf '%s\n' '#!/bin/sh' '[ "$*" = "is-active --quiet arca-fc-images.service" ] && [ -z "${IMAGES_FAILED:-}" ]' >"$ok/bin/systemctl"
+printf '%s\n' '#!/bin/sh' '[ "$*" != "is-active --quiet ${UNIT_FAILED:-}.service" ]' >"$ok/bin/systemctl"
 printf '%s\n' '#!/bin/sh' 'shift 3' '[ "$1" != sudo ] || { printf "[]"; exit; }' 'exec env -u CURL_HOME -u XDG_CONFIG_HOME HOME="$FIXTURE_HOME" "$@"' >"$ok/bin/runuser"
 chmod +x "$ok/bin/"*
-sed -e 's|/proc/cpuinfo|"$CPUINFO_FIXTURE"|' -e 's|/run/arca/arca.sock|"$SOCKET_FIXTURE"|' \
+sed -e 's|/proc/cpuinfo|"$CPUINFO_FIXTURE"|' -e 's|/run/arca/arca.sock|"$SOCKET_FIXTURE"|' -e "s|/run/arca-os2/|$ok/run/|" \
     "$repo/os2/mkosi.extra/usr/lib/arca-os2/boot-ok" >"$ok/boot-ok"
 cp "$repo/os2/mkosi.extra/usr/lib/arca-os2/boot-message" "$ok/"
 cat >"$ok/server.py" <<'SERVER'
@@ -519,6 +523,8 @@ boot_ok() {
     kill "$(cat "$ok/sock.pid")"
     return "$result"
 }
+# This node has no pools, like a disk made by an older image.
+[[ ! -e $ok/run ]]
 boot_ok notfound
 grep -q '^GET / ' "$ok/requests"
 if grep -Eqi '^DELETE|curlrc-fixture' "$ok/requests"; then
@@ -526,7 +532,17 @@ if grep -Eqi '^DELETE|curlrc-fixture' "$ok/requests"; then
     exit 1
 fi
 expect_failure 'Arca socket did not answer' boot_ok truncated
-IMAGES_FAILED=1 expect_failure 'the microVM boot files do not match this image' boot_ok notfound
+UNIT_FAILED=arca-fc-images expect_failure 'the microVM boot files do not match this image' boot_ok notfound
+UNIT_FAILED=arca-os2-storage-pools expect_failure 'the storage pools were not checked' boot_ok notfound
+# storage-pools.sh covers when a pool is marked; one that merely has an error does not fail the check.
+for pool in pool0 pool1; do
+    mkdir -p "$ok/run/pools/$pool"
+    touch "$ok/run/pools/$pool/error"
+    boot_ok notfound
+    touch "$ok/run/pools/$pool/regression"
+    expect_failure "this version cannot open the storage pool arca-$pool" boot_ok notfound
+    rm "$ok/run/pools/$pool/regression"
+done
 
 mkdir "$tmp/bin"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$BOOT_STATUS"; exit "${BOOT_STATUS_EXIT:-0}"' >"$tmp/bin/bless-boot"

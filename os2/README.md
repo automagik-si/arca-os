@@ -91,16 +91,28 @@ state, engine and storage pool partitions exclusively on that parent:
 | 1 ESP, 2-4 `/usr` A, 5-7 `/usr` B | about 7.5 GiB |
 | 8 `root` | 8 GiB |
 | 9 `arca-state` | 64 GiB |
-| 10 `arca-engine`, XFS for images, jails and snapshots | 200 to 1536 GiB |
-| 11 `arca-pool0`, see Storage pools | all remaining space, at least 8 GiB |
+| 10 `arca-engine`, XFS for images, jails and snapshots | at least 200 GiB, see below |
+| 11 `arca-pool0`, see Storage pools | from 2 TB, or on request: all remaining space, at least 8 GiB |
 
-The system drive needs at least 288 GiB. The engine gets about three quarters of the space
-beyond the fixed partitions, within its bounds: 610 GiB on a 960 GB drive,
-1281 GiB on 1.92 TB, 1536 GiB from about 2.3 TB. **The engine cannot grow after
-installation**, because the pool follows it. Decide its size before building
-with `SizeMinBytes`, `SizeMaxBytes` and `Weight` in
-`repart.d/50-arca-engine.conf`. Disks installed by earlier images keep their
-ten partitions and boot unchanged, without a storage pool. Rehearsal reduces
+The system drive needs at least 288 GiB. Its size decides the rest of the layout:
+
+| System drive | Engine | Pool |
+| --- | --- | --- |
+| below 2 TB (2,000,000,000,000 bytes), so also 1.92 TB | all remaining space: 814 GiB on 960 GB, 1708 GiB on 1.92 TB | none |
+| below 2 TB with `system-pool=yes` in `storage.conf` | three quarters: 611 GiB on 960 GB, 1281 GiB on 1.92 TB | 203 GiB, 427 GiB |
+| 2 TB or more | three quarters, at most 1536 GiB, which it reaches at about 2.3 TB | the rest: 1961 GiB on 3.84 TB |
+
+**This choice is permanent.** The engine cannot grow into the pool, and a pool cannot be
+added later without reinstalling. The initrd reads `system-pool=yes` from
+`arca-seed/storage.conf` on the ESP, only while it creates the partitions. A
+`storage.conf` that breaks the rules under [Storage pools](#storage-pools) stops
+that boot before anything is written, so correct the file and start again.
+
+To change the share with a pool, set `SizeMinBytes`, `SizeMaxBytes` and `Weight` in
+`repart.d/50-arca-engine.conf` before building. Without a pool the engine always takes
+the whole rest. A disk installed by an earlier image keeps its
+ten partitions and boots unchanged, without a system pool, even with `system-pool=yes`.
+A data drive can still be added to it. Rehearsal reduces
 state and the engine to 4 GiB each and the pool minimum to 1 GiB.
 
 Write the seed disk straight to the drive from rescue Linux, or let it copy
@@ -318,8 +330,8 @@ hold a WireGuard private key.
 The ESP is outside the verified image, so the seed is read on one boot only.
 The initrd writes `/run/arca-os2/first-boot` only on the boot that creates
 the data volumes: the partition listing must succeed, the disk must hold
-exactly the four seed partitions, and partitions 5 to 11 must exist after
-`systemd-repart`. A failed listing or any other layout stops the boot without
+exactly the four seed partitions, and partitions 5 to 10, and 11 if the drive
+gets a pool, must exist after `systemd-repart`. A failed listing or any other layout stops the boot without
 opening the window. The helper also exits without reading the ESP once
 `/var/lib/arca-os2/.seed-applied` exists. A first boot with no seed writes
 that marker too. A rejected seed writes no marker, but the window still
@@ -344,7 +356,7 @@ DNS=192.0.2.53
 EOF
 printf 'add element inet arca_perimeter ingress_tcp { 443 }\n' >/mnt/arca-seed/ingress-ports.nft
 printf 'node-a\n' >/mnt/arca-seed/hostname
-printf 'data=SERIAL_OF_THE_SECOND_NVME\n' >/mnt/arca-seed/storage.conf
+printf 'data=SERIAL_OF_THE_DATA_DRIVE\n' >/mnt/arca-seed/storage.conf
 umount /mnt
 ```
 
@@ -382,7 +394,9 @@ with numeric `"version": 1`. The only optional fields are `hostname`
 (an object mapping `<id>.hash` to a complete LF-terminated hash record)
 and `ingressPortsNft` (a string of perimeter declarations). Use only
 non-secret configuration and token hashes. Never include plaintext
-credentials or scripts. The ESP limits, checks, modes and staging rules
+credentials or scripts. The payload has no `storage.conf`, because the partitions exist
+before the network does: to ask for a system pool, write the ESP seed into the
+image. The ESP limits, checks, modes and staging rules
 above apply. The live hostname and perimeter update before Arca starts.
 
 A successful install, a non-cloud machine, a missing attribute or user
@@ -471,29 +485,49 @@ every boot. This does not yet guarantee which kernel runs.
 
 ## Storage pools
 
-Every NVMe drive carries one independent LVM thin pool, so losing a drive
-loses only its pool. A volume group never spans drives.
+A node has up to two LVM thin pools, one on the system drive and one on a data
+drive. Each is independent, so losing a drive loses only its pool. A volume
+group never spans drives. Other drives are left alone.
 
 | Drive | Partition | Volume group and thin pool |
 | --- | --- | --- |
-| System drive | 11 `arca-pool0` | `vg_nvme0/thin0` |
+| System drive, from 2 TB or on request | 11 `arca-pool0` | `vg_nvme0/thin0` |
 | Data drive, optional | 1 `arca-pool1` | `vg_nvme1/thin1` |
 
-The data drive is used only when `/etc/arca-os/storage.conf` names it, normally
-through the commissioning seed:
+The names are the same on SATA and SAS drives. `/etc/arca-os/storage.conf`,
+normally written by the commissioning seed, holds the owner's choices:
 
 ```text
 data=SERIAL
 erase=SERIAL
+system-pool=yes
 ```
 
-`data` names the drive by its serial or by a whole-drive `/dev/disk/by-id/`
-link, never by a kernel name. The drive must be NVMe and blank: no partitions,
-no signature `wipefs` knows and zeros at both ends. `erase` is the consent to destroy what is on it,
-must repeat its serial, and is removed from the file once used. A drive nobody
-named is never written. Without the file the node runs with `vg_nvme0/thin0`
-alone. To add the drive later, write the file and reboot. The host has no
-shell, so edit the file from rescue Linux.
+| Line | Meaning |
+| --- | --- |
+| `data` | The data drive, by its serial or by a whole-drive `/dev/disk/by-id/` link, never by a kernel name |
+| `erase` | Consent to destroy what is on that drive. Must repeat its serial |
+| `system-pool=yes` | Creates the system pool on a drive below 2 TB. Counts only during installation, see the layout above |
+
+`data` may be left out only when `system-pool=yes` is there and `erase` is not. The
+data drive may be NVMe, SATA or SAS, also behind a RAID controller, but not USB
+or removable. A drive nobody named is never written. To add the drive later,
+write the file and reboot. The host has no shell, so edit the file from rescue
+Linux.
+
+What happens to a named drive that this system has no record of:
+
+| The drive holds | Without `erase` | With `erase` |
+| --- | --- | --- |
+| nothing: no partitions, no signature `wipefs` knows, zeros at both ends | new pool | new pool |
+| a pool of Arca OS as its only partition | **the pool is kept** and used | erased, new pool |
+| anything else, or a pool that does not open or is damaged | refused, nothing is changed | erased, new pool |
+| anything that is mounted or otherwise in use | refused, nothing is changed | refused, nothing is changed |
+
+**`erase` is valid for one boot.** The first boot that reads it removes it from the
+file, also when it was not needed or the drive was missing or refused. An erase
+cut short by a power loss is finished on the next boot, but never repeated. A pool
+that this system has finished is never erased, with or without the line.
 
 `arca-os2-storage-pools.service` prepares and activates the pools on every boot
 before Arca starts, one after the other with a time limit each. It records its
@@ -502,21 +536,51 @@ starts over, and a finished pool is only ever activated. It never repairs or
 reformats one. The pools follow the encryption of the system volumes. Sealed
 pools print their recovery keys on the console once, like the other volumes.
 
+### Replacing or reinstalling a drive
+
+If the **system drive** is lost or reinstalled, name the data drive again without
+`erase`, and its pool is kept. An encrypted pool opens by itself only with the same
+TPM, not cleared, the same Secure Boot state and keys, and an image from the same
+signer. On another server, or after any of these changed, the pool is refused and
+stays as it is. Its recovery key, printed when it was created, still opens it from
+rescue Linux. A new system with the other encryption setting refuses it too.
+
+If the **data drive** fails, power off, swap it, name the new serial in
+`storage.conf` and reboot. The new drive follows the table above. While the old
+drive is still attached the change is refused, as are two drives with the same
+serial or the same pool partition.
+
+### Report, fill level and reserve
+
 The service writes `/run/arca-os/storage-pools.json`, `0644 root:root`:
 
 ```json
-{"schema":1,"pools":[{"vg":"vg_nvme0","thinPool":"thin0","serial":"S1","sizeBytes":1375731712000,"encrypted":false}]}
+{"schema":1,"pools":[{"vg":"vg_nvme0","thinPool":"thin0","serial":"S1","sizeBytes":1375731712000,"encrypted":false,"dataPercent":12.5,"metadataPercent":3.07}]}
 ```
 
-`sizeBytes` is the size of the thin pool. A pool that is not usable carries an
-`error` with the reason, and the node still boots and starts Arca. `serial` is
-empty when the drive is unknown. Disks without partition 11 report an empty
-list. The same reasons appear on the console.
+| Field | Meaning |
+| --- | --- |
+| `serial` | Serial of the drive, empty when unknown |
+| `sizeBytes` | Size of the thin pool, without the reserve |
+| `dataPercent`, `metadataPercent` | How full the pool and its metadata were at this boot. `lvs` gives the current values |
+| `error` | Why the pool is not usable. Takes the place of the two percentages |
 
-To replace a failed data drive, power off, swap it, name the new serial in
-`storage.conf` and reboot. The new drive starts empty. While the old drive is
-still attached the change is refused, as are two drives with the same serial or
-the same pool partition.
+A node with an unusable pool still boots and starts Arca. A node without pools
+reports an empty list. The reasons also appear on the console.
+
+**A full pool fails writes at once**, so volumes without a healthy replica get I/O
+errors. This holds for full data and for full metadata. Each new pool therefore
+leaves 5% of its volume group free. The reserve is not extra capacity but time to
+delete or move data after a pool has filled up. These commands use it while the
+volumes stay in use:
+
+```sh
+lvextend --poolmetadatasize +1G vg_nvme1/thin1
+lvextend --extents +100%FREE vg_nvme1/thin1
+```
+
+Nothing extends a pool by itself. The host has no shell, so this is a task for Arca, or
+for rescue Linux until Arca does it.
 
 LVM ignores DRBD, RBD, NBD and loop devices through `/etc/lvm/lvm.conf`, so a
 volume group created inside a guest is never activated by the host. Volume
@@ -582,7 +646,10 @@ metadata and artifact verification, the native updater invokes
 transfers write the inactive data, hash and signature partitions first, then
 install a three-try UKI on the ESP. Boot assessment requires a responsive
 Arca socket, a read-only Firecracker helper probe through the Arca user,
-accessible KVM when advertised, and a correctly mounted engine. A failed
+accessible KVM when advertised, a correctly mounted engine, and every storage
+pool that the previous version opened last. A pool whose drive is gone, or that had already
+failed under the previous version, does not count, because going back would not
+bring it back. A failed
 health check reboots an unblessed entry so systemd-boot can try again and fall
 back after three failures. Blessing and the health-triggered reboot require
 the loader's `LoaderBootCountPath` EFI variable. Without it, systemd treats

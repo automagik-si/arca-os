@@ -249,11 +249,18 @@ data=SERIAL0001\ndata=SERIAL0002\n|repeated key
 data=SERIAL0001\nerase=yes\n|erase= must repeat the serial
 data=SERIAL0001\nerase=SERIAL0002\n|erase= must repeat the serial
 data=SERIAL0001\nsystem=SERIAL0002\n|unknown key or malformed line
+system-pool=no\n|unknown key or malformed line
+system-pool=yes\nsystem-pool=yes\n|repeated key
+system-pool=yes\nerase=SERIAL0001\n|data= must name a drive
 data=SERIAL0001\0\n|not a KEY=VALUE file
 CASES
-fresh
-printf 'data=/dev/disk/by-id/nvme-Model_X_SERIAL0001\nerase=SERIAL0001\n' >"$seed/storage.conf"
-apply >/dev/null
+for body in 'data=/dev/disk/by-id/nvme-Model_X_SERIAL0001\nerase=SERIAL0001\n' 'system-pool=yes\n' 'data=SERIAL0001\nsystem-pool=yes\n'; do
+    fresh
+    printf '%b' "$body" >"$seed/storage.conf"
+    cp "$seed/storage.conf" "$tmp/storage.conf"
+    apply >/dev/null
+    cmp "$tmp/storage.conf" "$root/etc/arca-os/storage.conf"
+done
 fresh
 head -c 65537 /dev/zero | tr '\0' ' ' >"$seed/node.json"
 expect_rejected 'commissioning seed entry exceeds size limit'

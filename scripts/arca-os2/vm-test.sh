@@ -53,7 +53,7 @@ for slot in A B C; do
     if [[ $slot == A ]]; then
         [[ -s $src/ArcaOS_$version.raw ]] || die 'A is missing the seed disk'
         cp --reflink=auto --sparse=always "$src/ArcaOS_$version.raw" "$work/seed.raw"
-        printf 'data=ARCADATA01\n' >"$work/storage.conf"
+        printf 'data=ARCADATA01\nsystem-pool=yes\n' >"$work/storage.conf"
         esp=$work/seed.raw@@$(($(esp_start "$work/seed.raw") * 512))
         mmd -i "$esp" ::/arca-seed
         mcopy -i "$esp" "$work/storage.conf" ::/arca-seed/

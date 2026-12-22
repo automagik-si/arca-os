@@ -19,15 +19,21 @@ valid_drive_name() {
 }
 
 # check_drive_config FILE DRIVE_KEY: KEY=VALUE lines and # comments; DRIVE_KEY is required.
+# Only a storage.conf, whose key is data, may ask for the system pool, and then it need not name a drive.
 check_drive_config() {
     problem='not a KEY=VALUE file of at most 1024 bytes'
     size=$(wc -c <"$1") && [ "$size" -le 1024 ] && [ "$(tr -d '\000' <"$1" | wc -c)" -eq "$size" ] || return 1
     problem='unknown key or malformed line'
-    ! grep -Eqvx "(#.*|($2|erase)=[^[:space:]]+|)" "$1" || return 1
+    option=
+    [ "$2" != data ] || option=system-pool=yes
+    ! grep -Eqvx "(#.*|($2|erase)=[^[:space:]]+|$option|)" "$1" || return 1
     problem='repeated key'
-    [ -z "$(sed -n 's/^\([a-z]*\)=.*/\1/p' "$1" | sort | uniq -d)" ] || return 1
-    problem="$2= must name a drive by serial or /dev/disk/by-id link"
+    [ -z "$(sed -n 's/^\([a-z-]*\)=.*/\1/p' "$1" | sort | uniq -d)" ] || return 1
     named=$(config_value "$1" "$2")
+    if [ -n "$option" ] && grep -qx "$option" "$1" && ! grep -Eq '^(data|erase)=' "$1"; then
+        return 0
+    fi
+    problem="$2= must name a drive by serial or /dev/disk/by-id link"
     # A slot may hold another drive later, so only the one-time installer target may name one.
     links=id
     [ "$2" != target ] || links='(id|path)'
