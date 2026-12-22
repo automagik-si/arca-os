@@ -306,7 +306,7 @@ def upgrade(config, media, disk, **options):
 def confirmed(machine, version, timeout=600):
     """Wait until the running version has passed its trial."""
     machine.sh(f"""for _ in $(seq {timeout}); do
-        if [ "$({UPDATER} status | jq -r .confirmed)" = {version} ] && [ -e /boot/EFI/Linux/ArcaOS_{version}.efi ]; then exit 0; fi
+        if {UPDATER} status | jq -e '.version == "{version}" and (.trying | not)' && [ -e /boot/EFI/Linux/ArcaOS_{version}.efi ]; then exit 0; fi
         sleep 1
     done; {UPDATER} status; ls /boot/EFI/Linux; systemctl --failed --no-pager; exit 1""", timeout * 3)
     machine.sh(KEPT)

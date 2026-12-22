@@ -545,7 +545,9 @@ checked before the first write, and the medium is not needed any more from then 
    The virtual machines are off during this time. Step 3 checks the same things again, so
    leave this one out where every restart counts.
 3. Make the media again with `start=auto`, or without `start` if somebody is at the screen
-   to type `UPGRADE`. Start the server from it once more, and remove the medium.
+   to type `UPGRADE`. Start the server from it once more, and remove the medium. The media
+   eject their own CD at the end. If the server starts from them again all the same, they
+   change nothing and restart it, until the medium is gone.
 4. The machine restarts into the new version. The old one stays until the update after
    this one. Arca shows the running version. The result stays on the screen for a while,
    and in `arca-upgrade.txt` on the boot partition, which is `/boot` on the running machine.
