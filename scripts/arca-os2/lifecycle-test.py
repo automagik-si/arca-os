@@ -310,7 +310,9 @@ TENANT = ARCA + """
 answers
 settings=$(jq '.kernel += {serviceCidr: "10.219.0.0/24", workspaceMicrovm: {rootfs: "workload.ext4"}, tenants: {createRate: {count: 2, perSeconds: 3600},
     maxTenants: 2, capacity: {instances: 4, cpu: 8, memory: "16GiB", disk: "64GiB"},
-    defaultCaps: {instances: 4, containers: 0, virtualMachines: 4, cpu: 4, memory: "8GiB", disk: "32GiB"}}}' /etc/arca/node.json)
+    defaultCaps: {instances: 4, containers: 0, virtualMachines: 4, cpu: 4, memory: "8GiB", disk: "32GiB"}}} |
+    .workloads = {listen: "127.0.0.1:8088", app: {name: "apps", settings: {subnet: "10.218.0.0/24", uidRange: 21, dns: ["1.1.1.1"], egress: ["1.1.1.1"],
+    kernel: "vmlinux", supervisor: "workload.ext4", scratch: "empty.ext4", helper: ["sudo", "-n", "arca-fc-helper"], maxInstances: 4}}}' /etc/arca/node.json)
 printf '%s\\n' "$settings" >/etc/arca/node.new
 mv -f /etc/arca/node.new /etc/arca/node.json
 arca token mint --scope admin --tools tenant_create,service_create,service_logs,instance_start --id lifecycle \\
