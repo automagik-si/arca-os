@@ -154,6 +154,23 @@ image_is 1
 sync_images
 in_step 'half copy'
 
+# A read error in the second look at a good kernel fails the boot and never brings in the previous version.
+mkdir "$tmp/bad-read"
+cat >"$tmp/bad-read/cmp" <<'STUB'
+#!/bin/sh
+for target; do :; done
+if [ "${target##*/}" = vmlinux ]; then
+    echo look >>"$LOOKS"
+    [ "$(grep -c '' "$LOOKS")" -lt 2 ] || exit 2
+fi
+PATH=$REAL_PATH exec cmp "$@"
+STUB
+chmod +x "$tmp/bad-read/cmp"
+for version in 4 1; do image_is "$version"; sync_images; done
+[[ -f $images/.vmlinux.old ]] || fail 'no previous version to test with'
+LOOKS=$tmp/looks REAL_PATH=$real_path PATH=$tmp/bad-read:$real_path refuses 'differs from the running version'
+in_step 'read error'
+
 settings /proc
 refuses 'are on different file systems'
 settings "$tmp/engine/jails"

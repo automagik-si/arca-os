@@ -34,8 +34,11 @@ cleanup
 
 # .FILE.old keeps the previous version, so going back needs no free space. The helper refuses names with a leading dot.
 copy=
+swap=
 for file in $files; do
-    matches "$file" "$images/$file" || matches "$file" "$images/.$file.old" || copy="$copy $file"
+    if matches "$file" "$images/$file"; then continue; fi
+    swap="$swap $file"
+    matches "$file" "$images/.$file.old" || copy="$copy $file"
 done
 
 # Finish and check every copy before touching the current set, so a failure leaves that set complete.
@@ -48,9 +51,8 @@ done
 
 # Each swap is one rename, so a power cut leaves the wanted and the previous file, each under one of these names.
 for file in $copy; do mv -fT -- "$images/.$file.part" "$images/.$file.old"; done
-for file in $files; do
+for file in $swap; do
     current=$images/$file
-    if matches "$file" "$current"; then continue; fi
     if [ -e "$current" ] || [ -L "$current" ]; then
         mv --exchange -T -- "$images/.$file.old" "$current"
     else
@@ -59,3 +61,6 @@ for file in $files; do
     printf 'arca-fc-images: installed %s\n' "$file"
 done
 sync -- "$images"
+for file in $files; do
+    matches "$file" "$images/$file" || die "$file differs from the running version"
+done

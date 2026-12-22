@@ -400,7 +400,9 @@ set stays complete. The health check then fails, so a new version that has not
 been blessed falls back to the version that this set belongs to. The previous
 version of each file stays beside it as `.<file>.old`, so going back needs no
 free space. The folder therefore holds two sets, as `/usr` has two slots. The
-unit gives up after two minutes, and Arca starts either way.
+unit gives up after two minutes, and Arca starts either way. A file altered on a
+volume with no room for a copy fails the health check, but stays in use and
+does not reboot a confirmed version.
 
 The three files belong to root and are checked against the running version at
 every boot. This does not yet guarantee which kernel runs.
