@@ -263,6 +263,7 @@ settings = {
     "CONFIG_MLX4_CORE_GEN2=y", "CONFIG_MLX4_INFINIBAND=m", "CONFIG_DRM_MGAG200=m",
     "CONFIG_FW_LOADER=y", "CONFIG_FW_LOADER_COMPRESS=y", "CONFIG_FW_LOADER_COMPRESS_XZ=y",
     "CONFIG_FW_LOADER_COMPRESS_ZSTD=y",
+    "CONFIG_USB_RTL8152=m", "CONFIG_USB_NET_CDCETHER=m", "CONFIG_USB_NET_CDC_NCM=m", "CONFIG_USB_NET_AX88179_178A=m",
 }
 assert settings <= kernel, settings - kernel
 # The initrd mounts the ESP before any module for it could load.
@@ -275,7 +276,7 @@ assert "enable arca-nvidia-init.service" in preset
 # The in-tree driver is DRBD 8.4; DRBD 9 is LINBIT's out-of-tree module.
 assert not any(line.startswith("CONFIG_BLK_DEV_DRBD=") for line in kernel)
 audit = (scripts / "audit-build.sh").read_text()
-assert 'python3 "$here/microcode.py" "$build/$prefix.efi"' in audit and "rbd amdgpu be2net" in audit
+assert 'python3 "$here/microcode.py" "$build/$prefix.efi"' in audit and "rbd amdgpu be2net r8152 cdc_ether cdc_ncm ax88179_178a" in audit
 assert "mount.usrfstype=erofs" in audit and "usr/lib/modules-load.d/arca-os2.conf" in audit
 assert "modinfo -F firmware" in (os2 / "mkosi.finalize.d/90-audit").read_text()
 

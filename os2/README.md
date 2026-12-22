@@ -364,6 +364,9 @@ when an operator flashes the adapter with `ethtool -f`, so the image ships no
 be2net firmware. The final-tree audit fails if the module goes missing or
 starts declaring firmware.
 
+The host includes USB Ethernet drivers for Realtek RTL8152 and RTL8153, ASIX
+AX88179, CDC Ethernet and CDC NCM adapters.
+
 Images built with `--nvidia-dir` carry the NVIDIA open kernel modules, the
 CUDA and NVML libraries, `nvidia-smi` and the NVIDIA container toolkit, using
 the versions pinned in `mkosi.images/nvidia`. When an NVIDIA display

@@ -147,7 +147,7 @@ for driver in $modules; do
     grep -qxF "$driver" "$build/modules.txt" || die "missing installed module $driver"
     grep -qxF "$driver" "$build/initrd-modules.txt" || die "missing initrd module $driver"
 done
-for driver in rbd amdgpu be2net; do
+for driver in rbd amdgpu be2net r8152 cdc_ether cdc_ncm ax88179_178a; do
     grep -qxF "$driver" "$build/modules.txt" || die "missing installed module $driver"
 done
 if [[ -d $media/nvidia-overlay/usr ]]; then
