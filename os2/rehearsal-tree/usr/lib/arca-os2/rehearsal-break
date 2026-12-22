@@ -1,0 +1,44 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Break this version in another way at each of its tries. It runs before the local file systems and the network.
+set -eu
+export LC_ALL=C
+
+say() { printf 'ARCA_OS2_TEST %s\n' "$*" >/dev/ttyS0; }
+# systemd-boot counts the tries in the name of the boot image.
+variable=/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+left=$(tr -d '\000' <"$variable" | sed -n 's/.*+\([0-2]\)-[1-3]\.efi$/\1/p')
+round=$(cat /var/lib/arca-os2/rehearsal/round)
+run=/run/systemd/system
+
+case "$round:$left" in
+    1:2)
+        say 'BREAK kernel'
+        printf 'c\n' >/proc/sysrq-trigger ;;
+    1:1)
+        say 'BREAK mount'
+        exit 1 ;;
+    1:0)
+        udevadm settle --timeout=30
+        for card in /sys/class/net/*/device; do
+            [ -e "$card/driver/unbind" ]
+            card=$(readlink -f "$card")
+            printf '%s\n' "${card##*/}" >"$card/driver/unbind"
+        done
+        say 'BREAK network' ;;
+    2:2)
+        mkdir -p "$run/arca.service.d"
+        printf '[Service]\nExecStart=\nExecStart=/usr/bin/sleep infinity\n' >"$run/arca.service.d/break.conf"
+        systemctl daemon-reload
+        say 'BREAK arca' ;;
+    2:1)
+        mkdir -p "$run/arca-boot-ok.service.d"
+        printf '[Service]\nExecStartPre=/usr/bin/sleep infinity\nTimeoutStartSec=infinity\n' >"$run/arca-boot-ok.service.d/break.conf"
+        systemctl daemon-reload
+        say 'BREAK start' ;;
+    # Nothing is wrong but the paired machine, which this version never connects to.
+    2:0) say 'BREAK link' ;;
+    *)
+        say FAIL
+        systemctl --no-block poweroff ;;
+esac

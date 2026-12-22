@@ -55,7 +55,8 @@ scripts/arca-os2/hardware-intake.sh --sanitized
 
 # Build a seed disk image (defaults: --encryption-profile tpm2 --secure-boot-profile required)
 scripts/arca-os2/build.sh --ca test --version "$version" \
-  --artifacts "$bundle" --update-ed25519-pub "$update_pub" --out "$output"
+  --artifacts "$bundle" --update-ed25519-pub "$release_pub" \
+  --offline-ed25519-pub "$offline_pub" --out "$output"
 ```
 
 ### IncusOS-based image (`Makefile`)

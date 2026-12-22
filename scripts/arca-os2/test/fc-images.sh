@@ -4,8 +4,12 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
-script=${ARCA_TEST_FC_IMAGES:-$repo/os2/mkosi.extra/usr/lib/arca-os2/fc-images}
 tmp=$(mktemp -d)
+# A copy, so that the simulated power cut can tell this test's own process by its path.
+script=$tmp/fc-images
+cp "${ARCA_TEST_FC_IMAGES:-$repo/os2/mkosi.extra/usr/lib/arca-os2/fc-images}" "$script"
+cp "$repo/os2/mkosi.extra/usr/lib/arca-os2/boot-message" "$tmp/"
+export SIGNAL_OWN=$repo/scripts/arca-os2/test/signal-own.py CUT_SCRIPT=$script
 trap 'chmod -R u+w "$tmp"; python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$tmp"' EXIT
 src=$tmp/usr
 images=$tmp/engine/images
@@ -43,7 +47,7 @@ name=${0##*/}
 for target; do :; done
 step=$(($(cat "$STEPS") + 1))
 echo "$step" >"$STEPS"
-if [ "$step" = "${CUT:-}" ]; then kill -9 "$PPID"; exit 1; fi
+if [ "$step" = "${CUT:-}" ]; then PATH=$REAL_PATH exec python3 -IS "$SIGNAL_OWN" KILL "$CUT_SCRIPT" "$PPID"; fi
 if [ "$name" = cp ]; then
     case "$target" in ${NO_SPACE:-none}) echo half >"$target"; exit 1 ;; esac
     if [ -n "${SHORT:-}" ]; then echo half >"$target"; exit 0; fi

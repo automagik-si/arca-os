@@ -26,7 +26,7 @@ for name in usr-x86-64 usr-x86-64-verity usr-x86-64-verity-sig; do
     files=("$build/$prefix.$name".*.raw)
     [[ ${#files[@]} == 1 && -s ${files[0]} ]] || die "missing split partition $name"
     case "$name" in
-        usr-x86-64) limit=$((3 * 1024**3)); usr=${files[0]} ;;
+        usr-x86-64) usr=${files[0]}; continue ;;
         usr-x86-64-verity) limit=$((256 * 1024**2)) ;;
         *) limit=$((1024**2)) ;;
     esac
@@ -38,7 +38,8 @@ bytes=$(awk -F: '
     /^Filesystem blocks:/ {blocks=$2}
     END {if (size>0 && blocks>0) printf "%.0f", size*blocks; else exit 1}
 ' "$build/erofs.txt")
-[[ $bytes -lt $((3 * 1024**3)) ]] || die 'the EROFS filesystem needs headroom in the 3 GiB slot'
+# fit-slots.sh cut the partition to what dm-verity covers, which has to be the whole file system.
+[[ $bytes -eq $(stat -c %s "$usr") && $bytes -le $((3 * 1024**3)) ]] || die 'the EROFS filesystem does not fit every /usr slot in use'
 modules_initrd=$build/$prefix.kernel-modules-initrd
 audit_tmp=$(mktemp -d)
 trap 'rm -r -- "$audit_tmp"' EXIT
@@ -95,11 +96,20 @@ link_info=$(dump.erofs --path="/${emergency_link#usr/}" "$usr")
 [[ $link_info == *'symlink file'* ]] || die 'EROFS /usr lacks the emergency diagnostics symlink'
 [[ $(dump.erofs --cat --path="/${emergency_link#usr/}" "$usr") == "../${diagnostics##*/}" ]] ||
     die 'EROFS /usr emergency diagnostics symlink has the wrong target'
-for file in usr/lib/arca-os2/{boot-message,emergency-diag,security-profile,apply-update,apply-seed,apply-cloud-seed,boot-ok,nvidia-init} "$diagnostics"; do
+for file in usr/lib/arca-os2/{boot-message,emergency-diag,security-profile,reboot-unblessed,sudoers,apply-seed,apply-cloud-seed,boot-ok,nvidia-init} "$diagnostics"; do
     expected=$(cat "$media/mkosi.extra/$file")
     [[ -n $expected && $(dump.erofs --cat --path="/${file#usr/}" "$usr") == "$expected" ]] ||
         die "EROFS /usr lacks the expected $file"
 done
+helper=$media/mkosi.extra/usr/lib/arca-os2/os-update
+[[ -s $helper ]] || die 'the build has no os-update'
+dump.erofs --cat --path=/lib/arca-os2/os-update "$usr" | cmp -s - "$helper" || die 'EROFS /usr lacks the expected os-update'
+keys=$media/mkosi.extra/usr/lib/arca-os2/update-keys
+[[ $(find "$keys" -maxdepth 1 -name '*.pub' -size 32c | wc -l) == 2 ]] || die 'the build needs exactly two update keys'
+while read -r key; do
+    dump.erofs --cat --path="/lib/arca-os2/update-keys/$key" "$usr" | cmp -s - "$keys/$key" ||
+        die "EROFS /usr lacks the update key $key"
+done < <(find "$keys" -name '*.pub' -printf '%P\n')
 # Older versions have published faults that a hostile image or container can use, the last one CVE-2026-133553.
 crun_minimum=1.32
 dump.erofs --cat --path=/bin/crun "$usr" >"$audit_tmp/crun" && [[ -s $audit_tmp/crun ]] || die 'missing /usr/bin/crun'
@@ -146,7 +156,7 @@ check_no_awk() {
         die "$1 requires an awk alternative on a fresh root"
     fi
 }
-for name in security-profile emergency-diag apply-update apply-seed apply-cloud-seed boot-ok enrollment-console link-standalone nvidia-init; do
+for name in security-profile emergency-diag reboot-unblessed apply-seed apply-cloud-seed boot-ok enrollment-console link-standalone nvidia-init; do
     script=$(dump.erofs --cat --path="/lib/arca-os2/$name" "$usr") || die "cannot read $name from the EROFS /usr"
     check_no_awk "$name (EROFS)" "$script"
 done

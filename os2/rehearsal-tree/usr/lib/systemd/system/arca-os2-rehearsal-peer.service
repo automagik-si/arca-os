@@ -1,0 +1,9 @@
+[Unit]
+Description=Stand in for a paired machine in a test VM
+RequiresMountsFor=/var/lib/arca
+Before=arca-boot-ok.service
+ConditionVirtualization=kvm
+ConditionPathExists=!/usr/lib/arca-os2/force-unhealthy
+
+[Service]
+ExecStart=/usr/lib/arca-os2/rehearsal-peer

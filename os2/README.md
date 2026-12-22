@@ -35,11 +35,12 @@ pinned upstream archive SHA-256 before extraction.
 
 ```sh
 scripts/arca-os2/build.sh --ca test --version "$version" \
-    --artifacts "$bundle" --update-ed25519-pub "$update_pub" --out "$output"
+    --artifacts "$bundle" --update-ed25519-pub "$release_pub" \
+    --offline-ed25519-pub "$offline_pub" --out "$output"
 ```
 
-Use the same persistent test CA and Ed25519 public key for every rehearsal
-version. The host kernel build verifies the kernel.org 6.18.65 source hash,
+Use the same persistent test CA and the same two Ed25519 public keys for every
+rehearsal version. "Update keys" below says what the two are for. The host kernel build verifies the kernel.org 6.18.65 source hash,
 merges the shared Arca config with `kernel/os2.config`, and embeds the public
 verity-signing certificate. Use `--kernel-dir` to reuse its audited package,
 config and checksums while building more versions with the same CA. The build
@@ -79,17 +80,33 @@ and the SHA-256 PCR bank is allocated. Enable the bank in UEFI setup if
 intake reports it missing. Hosts that cannot have TPM 2.0 need the explicit
 opt-in profile described below.
 
-The seed disk contains the 1 GiB ESP and the signed A slot. The initrd
+The seed disk contains the 2 GiB ESP and the signed A slot. The initrd
 resolves the ESP's parent using the UEFI boot-loader device UUID. If firmware
-does not expose that variable, the initrd uses the signed UKI's `usrhash=` to
-identify a unique A or B slot and find the ESP on that same disk. It appends
-the 3 GiB B slot and its verity partitions and creates the encrypted root,
+does not expose that variable, or it names a disk without the `/usr` of this image,
+the initrd uses the signed UKI's `usrhash=` to identify a unique A or B slot and find
+the ESP on that same disk. It appends
+the 4 GiB B slot and its verity partitions and creates the encrypted root,
 state and engine partitions exclusively on that parent. Provision
 using a target large enough for the 8 GiB root, 64 GiB state, 200 GiB minimum
 engine, and the ESP and two `/usr` slots. Equal repart weight and padding
 weight give the engine half of the remaining space when the disk is large
 enough. Padding remains unallocated. Rehearsal reduces state and the engine
 minimum to 4 GiB each.
+
+A machine keeps these sizes for its whole life, since an update never moves a
+partition. A machine is installed once and takes every later release, so the smallest
+sizes in use are a fixed contract: the machines installed first have 3 GiB for each
+`/usr` and a 1 GiB ESP. `fit-slots.sh` holds every build to that. It cuts the `/usr` file
+of a release to what dm-verity covers, so that one release fits every slot, and refuses
+more than 3 GiB of `/usr` or a boot image of more than 480 MiB. New machines get more
+room, for the day when the first ones are gone:
+
+| Partition | Size | Why |
+| --- | --- | --- |
+| ESP | 2 GiB | A boot image is about 95 MiB now. The volume holds four of 480 MiB, so a set-aside or damaged one never stands in the way. |
+| `/usr`, twice | 4 GiB | The compressed tree is about 450 MiB now, and drivers and tools will be added. More than 4 GiB would not help: an update is unpacked on the 8 GiB root volume first and checked there. |
+| verity hashes, twice | 256 MiB | The hash tree of 4 GiB needs 33 MiB. |
+| verity signature, twice | 1 MiB | See below. |
 
 Both production and rehearsal use 1 MiB verity signature slots. This leaves
 room for the 16 KiB signature partition mkosi produces and meets the 4 MiB
@@ -225,7 +242,22 @@ The opt-in profile never weakens disk encryption. With TPM 2.0 present,
 volumes still seal to PCR 7 and the signed PCR 11 policy. PCR 7 then
 measures the Secure Boot disabled state, so turning Secure Boot on or
 changing its keys later breaks TPM unlock. Unlock with the recorded
-recovery key and re-enroll, or reprovision. `publish-build.sh` records the
+recovery key and re-enroll, or reprovision. To re-enroll, start the machine with
+its final Secure Boot state from media of the same CA, and run in a root shell:
+
+```sh
+for volume in root arca-state arca-engine; do
+    systemd-cryptenroll --wipe-slot=tpm2 --tpm2-device=auto --tpm2-pcrs=7 \
+        --tpm2-public-key=/run/systemd/tpm2-pcr-public-key.pem --tpm2-public-key-pcrs=11 \
+        "/dev/disk/by-partlabel/$volume"
+done
+```
+
+It asks for the recovery key of each volume. Name the public key: without it,
+`systemd-cryptenroll` can write an entry that opens for every boot image with the
+same Secure Boot key, and no longer only for those with a signed policy.
+
+`publish-build.sh` records the
 profile in `.secure-boot-profile`, treats older trees as `required`, and
 refuses to publish the other profile to the same tree.
 
@@ -487,35 +519,274 @@ perimeter table. See
 `publish-build.sh BUILD_DIR TREE testing|stable ED25519_PRIVATE_KEY` produces
 the shared update tree with S/MIME `.sjson` and raw 64-byte Ed25519 `.json.sig`
 files. The authenticated bytes are the complete corresponding `.json` file.
-A native updater can verify them using the 32-byte public key embedded in
-the verity-protected image and verify each artifact digest before staging.
+The signed `origin` of an OS 2 release is
+`arca-os2/ENCRYPTION_PROFILE/SECURE_BOOT_PROFILE`, so an image never takes a
+release that was built for another profile. A machine takes only newer versions, so
+`publish-build.sh` and `release-assets.sh` refuse a version that is more than ten
+minutes later than now in UTC: after such a one, no real release would be newer.
 
-The root-owned handoff directory is `/var/lib/arca-os2/update`. After trusted
-metadata and artifact verification, the native updater invokes
-`/usr/lib/arca-os2/apply-update VERSION` through its privileged handoff. The
-transfers write the inactive data, hash and signature partitions first, then
-install a three-try UKI on the ESP. Boot assessment requires a responsive
-Arca socket, a read-only Firecracker helper probe through the Arca user,
-accessible KVM when advertised, and a correctly mounted engine. A failed
-health check reboots an unblessed entry so systemd-boot can try again and fall
-back after three failures. Blessing and the health-triggered reboot require
-the loader's `LoaderBootCountPath` EFI variable. Without it, systemd treats
-the boot as uncounted and Arca still runs the health check.
-The native Arca client, its update window and
-promotion control are cross-repository integration points. The OS 2 image
-provides the staging and boot contract.
+`/usr/lib/arca-os2/os-update` is the root step of an update and the only way
+to write a slot. Its source is `incus-osd/cmd/os2-update`. Arca runs it with
+`sudo`, and it trusts nothing Arca gives it:
+
+| Command | What it does |
+| --- | --- |
+| `status` | Prints the versions, the trial and failure state and the update keys as JSON. |
+| `stage VERSION CHANNEL DIGEST` | Reads a signed release from stdin and writes it to the inactive slot. |
+| `retry VERSION CHANNEL DIGEST` | The same, for a version that failed on this machine. |
+| `reboot VERSION` | Arms the staged version and restarts into it. |
+| `rollback VERSION` | Sets the running version aside and restarts into the previous one. |
+| `check` | On trial, waits until the machine is as reachable as before the restart. |
+| `known FAULT` | On trial, says whether the version before had this fault of `boot-ok` too. |
+| `confirm` | Keeps a healthy version and repairs what a power cut left on the ESP. |
+
+`DIGEST` is the SHA-256 of `update.json`, which holds the digest of every file. It
+is what the owner read on the card, and nothing else is installed.
+
+The stream for `stage` and `retry` is the 64-byte signature, the length of
+`update.json` as four big-endian bytes, `update.json`, and then the `.gz` file of
+each `os` artifact of type `update-efi`, `update-usr`, `update-usr-verity` and
+`update-usr-verity-signature`, in the order of the metadata. The helper opens no
+path that Arca controls. It checks the following, in this order:
+
+1. No other update runs. A kernel lock is held until the writer ends.
+2. The version is newer than the running one, which is already confirmed, and
+   not older than any version confirmed here before. A version that failed here
+   needs `retry`. The only way back is `rollback`.
+3. The signature matches a key in the verity-protected image. Nothing in the
+   metadata is read before this.
+4. The approved digest, the version, the channel, the origin, and one file of
+   each type with a possible size.
+5. The size and SHA-256 of each file, while it is unpacked into
+   `/var/lib/arca-os2/update`, which only root can open. The root volume always
+   keeps 256 MiB free.
+6. The boot image is signed by a certificate that this firmware accepts.
+7. The TPM opens `root`, `arca-state` and `arca-engine` for it: its PCR policy is signed
+   with the key they were sealed for, and the boot image with the same Secure Boot key as
+   the running one. An entry of the TPM that names no policy key asks only for the second.
+   Volumes that the TPM does not open, such as those of a machine without one, ask for
+   nothing.
+
+Check 7 refuses only when it has read both keys and they differ. Where one cannot be
+read, for example because the boot image of the running version is damaged, the helper
+says so in the kernel log and goes on: an update is what repairs such a machine, and a
+version that cannot open the data falls back. The same holds for a `loader.conf` that
+cannot be read. A check of this helper judges every later release on machines that are
+installed once, so one that cannot decide must not refuse. Check 6 is the exception:
+firmware that does not accept a boot image can wait for a person instead of falling back.
+
+Only then does the disk change. The helper finds the running slot by the root
+hash the kernel booted with, removes the boot image of the inactive slot, and
+empties that slot's labels. `systemd-sysupdate` writes the data, hash and
+signature partitions, and installs the boot image on the ESP last. The helper then
+reads the three partitions and the boot image from the disk and compares their SHA-256
+with what it unpacked from the signed files. If one differs or the disk returns an error,
+it removes the boot image again. A boot image therefore always has a complete slot, and a
+power cut at any point leaves the running version bootable. The next attempt
+starts over. The transfers match only the two `/usr` slots, and the helper
+compares the partition table afterwards. A refusal prints
+`{"error": KIND, "message": TEXT}` and exits with 1.
+
+The approval of the owner is checked by Arca, and the helper cannot see it. Whoever
+controls the `arca` account can therefore stage and start any newer signed release,
+confirm it, or return to the previous version in the other slot. That account can
+never install anything unsigned, or go back further than that one version.
+
+The name of a boot image says what systemd-boot does with it:
+
+| Name ends in | State |
+| --- | --- |
+| `+0-0` | Staged. It has no tries, so it does not start, whatever restarts the machine. |
+| `+3-0` | `reboot` armed it: it starts next. |
+| `+2-1`, `+1-2`, `+0-3` | On trial, and the last try. |
+| none | Confirmed. |
+| `+0` | A rollback set it aside. |
+
+FAT has no atomic rename. A cut in the middle can leave an empty file, or two names
+for one file. `arca-os2-esp-check.service` checks the ESP before it is mounted,
+systemd-boot skips an empty file, and every command of the helper first repairs the
+names it finds or refuses with a sentence that says what to do. This includes slot
+labels that a cut left half changed.
+
+### The trial
+
+Boot assessment requires a responsive Arca socket, a read-only Firecracker
+helper probe through the Arca user, accessible KVM when advertised, and a
+correctly mounted engine. `check` then compares the machine with what `reboot` or
+`rollback` recorded right before the restart:
+
+- every gateway that answered answers again, and the default routes are there,
+- the perimeter lets in everything it let in,
+- if a paired machine was connected over Arca Link, one of them has connected again.
+
+What did not work before is not asked for. The same holds for the engine, KVM, the
+perimeter, the Firecracker helper and the microVM boot files: right before the restart,
+`boot-ok faults` names what is wrong with them, and the next version is not refused for a
+fault that is on this list. Otherwise a machine with such a fault could never take the
+version that repairs it. A name keeps its meaning in every later version. If the list is
+not finished in 30 seconds, it ends with `unlisted`, which stands for every fault. A
+record without a list, such as one from rescue media, excuses nothing.
+
+Arca's socket is the exception. It is always asked for, even where Arca did not answer
+before the restart, because it is the only way to the next update. If Arca answered
+before, the machine would lose that way. If it did not, a version that does not change
+that is worth no more than the one before it, and falling back loses nothing.
+
+`check` waits up to three minutes and asks
+no host beyond the gateway and the paired machines. A network fault during the trial
+can therefore cause a fallback that was not needed, which is the safe side.
+
+A version that fails restarts, so systemd-boot can try again and fall back after
+three failures. That also covers a kernel that panics, a start that ends in emergency
+mode in the initrd or later, and a start that does not finish in 15 minutes. A kernel
+that hangs without a panic needs the hardware watchdog of the server. The reason is
+kept in `status`, and the version is offered again only as a retry.
+
+Nothing here needs a boot entry in the firmware. Where the firmware cannot start the
+system disk itself, another boot loader on a USB stick can start
+`EFI/BOOT/BOOTX64.EFI` from the ESP of that disk. It must start that file, which is
+systemd-boot, and never a boot image: only systemd-boot counts the tries. Where the
+firmware hides the variables of systemd-boot from Linux, every start that ends in
+emergency mode restarts after five minutes, since nothing says whether it is a trial.
+
+Rescue media can put a version on trial without this helper. It leaves the record in
+`/arca-os2-trial.json` on the ESP before it installs the boot image:
+`{"version": "...", "digest": "...", "probes": [{"kind": "network"}]}`, with the
+SHA-256 of the signed `update.json`. The probe `network` asks for any gateway that
+answers. A failed `check` adds the `reason`, and the next confirmation or approved
+restart removes the file.
+
+What is stored on the data partitions must stay usable for the version before, until
+the new one is confirmed. Arca holds its migrations back for that. The helper's own
+record, `/var/lib/arca-os2/update-history.json`, only ever gains fields.
+
+### Update keys
+
+An image trusts the keys in `/usr/lib/arca-os2/update-keys`, two in normal use. A
+release signed by either is valid.
+
+- The **release key** signs releases.
+- The **offline key** signs nothing until the release key is lost or stolen.
+
+`build.sh --retire-ed25519-pub OLD.pem` makes a release that withdraws a key. The
+withdrawal counts from the moment that release is confirmed, and it stays when the
+machine later returns to an image that still holds the old key. A machine never drops
+its last key.
+
+The owner makes the real keys once, before the first image, because an image installed
+from USB trusts only the keys that were built into it:
+
+1. Start a computer from a live system without a network, and make both keys there.
+   `openssl` asks for a passphrase; use a different one for each.
+
+   ```sh
+   umask 077
+   for name in release offline; do
+       openssl genpkey -algorithm ed25519 -aes-256-cbc -out "$name.pem"
+       openssl pkey -in "$name.pem" -pubout -out "$name.pub.pem"
+   done
+   ```
+
+2. Copy `offline.pem` to two storage devices, and keep them in two places that one
+   fire or one thief cannot reach together. Keep its passphrase in neither. Nothing
+   else has a copy: no CI, no password manager that syncs, no server.
+3. Test every copy before relying on it: sign a file and check it with the public key.
+
+   ```sh
+   openssl pkeyutl -sign -rawin -inkey offline.pem -in note -out note.sig
+   openssl pkeyutl -verify -rawin -pubin -inkey offline.pub.pem -in note -sigfile note.sig
+   ```
+
+4. Keep `release.pem` where releases are signed, readable only for the person who
+   signs. It never goes into a repository.
+5. Give both public files to every build. `ca.info` in the build output names the
+   SHA-256 of each; compare them with the originals.
+6. Once a year, repeat step 3 for both copies of the offline key.
+
+When the release key is lost or stolen, make a new one, build a release with the new
+key, the same offline key and `--retire-ed25519-pub` for the old one, and sign it with
+the offline key. When the offline key is lost, do the same the other way round, signed
+with the release key. Keep that release the newest of its channel until every machine
+runs it: a machine that skipped it does not know the new key. If both keys are lost,
+no installed machine can be updated remotely again.
+
+A machine that was off during such a change, or that later returned to a version from
+before it, trusts only the old keys and cannot check the newest release. The bridging
+release, which is signed with a key it knows and brings the new one, therefore stays at
+a fixed address: `ORIGIN-CHANNEL-bridge/` holds its `update.json` and signature. Arca
+looks there when it does not know the key of the channel's newest release, and offers
+the bridge first. `release-assets.sh` prints the command that puts it there. Replace it
+only with the next change of a key, and never delete the files of a bridging release.
+
+A machine that missed two such changes can know neither key of the last bridge, and Arca
+then reports the error kind `signature`. Put the older bridging release on a web server
+that the machine reaches: `update.json` and `update.json.sig` in `ORIGIN-CHANNEL/`, and
+all its files in `ORIGIN-VERSION/`. In Arca, approve the step `follow` with that server
+as the source, then stage and restart as usual, and follow the default source again
+after the confirmation.
+
+These keys are not the Secure Boot keys, and those matter as much. The build signs the
+boot image, its PCR policy and `/usr` with the key `DB-1-R1` of the CA. The firmware
+accepts a boot image only with a certificate it holds, and the TPM opens the data
+volumes only for the key they were sealed for, which is the one of the first image.
+
+- **Never lose the private key `DB-1-R1`** (`certs/secureboot-DB-1-R1.key`) of the CA
+  that built the first image. The certificates of the CA are not enough. Keep copies of
+  it like those of the offline key. Without it no installed machine with a TPM can be
+  updated remotely again.
+- **`DB-2-R1` is no replacement yet.** The firmware accepts it, but the TPM of an
+  installed machine does not, and `stage` refuses such a release. First a release signed
+  with `DB-1-R1` has to enrol `DB-2-R1` on every machine, as a second TPM entry of each
+  volume that is bound to the PCR 7 value the new certificate will cause, and to bring
+  a helper that accepts the new signer. No build does this today. The TPM side was only
+  tried with a software TPM.
+
+`loader.conf` sets no `default`. systemd-boot 257 never matches a `default`
+pattern against an entry that has tries left, so with one the old version would
+start again after every update. `stage` also removes that line from an ESP that
+still has it.
+
+Arca finds a release at `SOURCE/ORIGIN-CHANNEL/update.json`, with the signature
+beside it, and its files in `SOURCE/ORIGIN-VERSION/`. The slashes of the origin
+are dashes there, such as `arca-os2-tpm2-required-stable`. The default source is
+this repository's release downloads. `release-assets.sh TREE VERSION
+testing|stable OUT` lays out a published version in this way and prints the
+upload commands. It uploads nothing. An image without the Arca release that
+reads this feed has the root step but looks for nothing.
+
+Images built before `os-update` existed cannot take a remote update. They have no
+root step that Arca may run, `/usr` is read-only and signed, and their
+`loader.conf` keeps a new version from starting. Such a machine needs one last
+installation from USB with a newer image, which erases it, so do it before the
+machine holds data.
 
 Run `scripts/arca-os2/test/validate-os2.sh` locally and in the builder. As
 root it also syntax-checks the perimeter with `nft -c` and exercises it in
 throwaway network namespaces with `perimeter-netns.sh`. For
 the boot rehearsal, build versions A and B with `--rehearsal` and a greater
 version C with `--rehearsal-fail`, all using the test CA. Run
-`scripts/arca-os2/vm-test.sh A B C OVMF_CODE.secboot.fd OVMF_VARS.fd` with
-matching OVMF images, QEMU, swtpm, usable KVM and nested virtualization. The
-script uses a sparse disposable 40 GiB disk by default. It requires the
-first boot and B to unlock the TPM volumes, a Firecracker jailer guest to reach
-init on the engine volume, B to be blessed, and C to fail three times before
-B boots again. The harness reports only test checkpoints from the serial log.
+`scripts/arca-os2/vm-test.sh A B C OVMF_CODE.secboot.fd OVMF_VARS.fd UPDATE_KEY.pem`
+with matching OVMF images, QEMU, swtpm, usable KVM and nested virtualization.
+`UPDATE_KEY.pem` is one of the two test Ed25519 keys the three builds trust. The
+script uses a sparse disposable 40 GiB disk by default. It requires each version to
+unlock the TPM volumes and a Firecracker jailer guest to reach init on the engine
+volume. The updates run as the `arca` user through `os-update`. A bad signature, a
+wrong digest, an older version, a cut stream and a second update at once must be
+refused without a change to the disk.
+
+C is staged and then B in its place, without a restart in between. A plain restart must
+start A again. B is then approved, confirmed, rolled back to A and staged again. Before B
+starts for the second time, one health check of A is made to fail, and B must be
+confirmed with the same fault. C fails in two rounds of three tries, each in another way,
+and B must run again after each round:
+
+| Round | Try 1 | Try 2 | Try 3 |
+| --- | --- | --- | --- |
+| 1 | The kernel panics. | A file system does not mount, so the start ends in emergency mode. | The network card does not come up. |
+| 2 | Arca does not answer. | The start never finishes. | No paired machine connects. |
+
+At every boot the owner's files and the data partitions must be what they were.
+The harness reports only test checkpoints from the serial log.
 
 For authorized production work later, supply `--ca prod --prod-fingerprints
 FILE` with an independently trusted pin file. The injector runs from a

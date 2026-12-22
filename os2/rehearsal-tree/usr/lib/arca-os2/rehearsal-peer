@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Stand in for a paired machine that connects over Arca Link every few seconds, in the file where Arca records it.
+set -eu
+umask 077
+
+id=ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6
+file=/var/lib/arca/peers.json
+while :; do
+    printf '[{"id":"%s","name":"rehearsal","paired":1,"seen":%s000}]\n' "$id" "$(date +%s)" >"$file.rehearsal"
+    chown arca:arca "$file.rehearsal"
+    mv "$file.rehearsal" "$file"
+    sleep 5
+done

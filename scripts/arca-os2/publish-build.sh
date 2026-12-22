@@ -26,6 +26,7 @@ ca=$(sed -n 's/^ca_mode=//p' "$build/ca.info")
 profile=$(sed -n 's/^profile=//p' "$build/ca.info")
 version=$(sed -n 's/^image_version=//p' "$build/ca.info")
 valid_version "$version" || die 'build metadata has no valid version'
+publishable_version "$version" || die "version $version is later than now in UTC, and machines that ran it would take no real release"
 [[ $profile == bare-metal ]] || die 'rehearsal images cannot be published'
 case "$ca" in
     test) bundle=${ARCA_TEST_CA_DIR:-/srv/arca-test-ca} ;;
@@ -37,8 +38,9 @@ key=$bundle/certs/update-E1.key
 cert=$bundle/certs/update-E1.crt
 [[ $(cert_hash "$chain") == "$(sed -n 's/^update_ca_sha256=//p' "$build/ca.info")" ]] ||
     die 'publishing CA does not match the image update trust'
-[[ $(openssl pkey -in "$edkey" -pubout -outform DER | sha256sum | awk '{print $1}') == \
-   "$(sed -n 's/^update_ed25519_sha256=//p' "$build/ca.info")" ]] ||
+# Machines run the version before this one, so its signer must be a key of that image too. See "Update keys" in the README.
+signer=$(openssl pkey -in "$edkey" -pubout -outform DER | sha256sum | cut -d' ' -f1)
+grep -qxE "update_(offline_)?ed25519_sha256=$signer" "$build/ca.info" ||
     die 'Ed25519 signer does not match the image update trust'
 (cd "$build" && sha256sum -c --quiet SHA256SUMS)
 # crun in the image is GPL, so its source is published with every version.
@@ -81,7 +83,9 @@ done
 
 publisher=$work/image-publisher
 (cd "$repo/incus-osd" && go build -o "$publisher" ./cmd/image-publisher)
-export SIG_KEY=$key SIG_CERTIFICATE=$cert SIG_CHAIN=$chain UPDATE_CHANNEL=$channel UPDATE_ORIGIN=arca-os
+export SIG_KEY=$key SIG_CERTIFICATE=$cert SIG_CHAIN=$chain UPDATE_CHANNEL=$channel
+# A machine takes updates only from the origin that names its own profiles.
+export UPDATE_ORIGIN=arca-os2/$encryption/$secure
 
 check_published() {
     local metadata=$tree/$version/update.json file name expected

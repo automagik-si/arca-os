@@ -40,7 +40,8 @@ if [ -d /sys/firmware/efi ] && ! findmnt -n -t efivarfs -M "$efivars" >/dev/null
     findmnt -n -t efivarfs -M "$efivars" >/dev/null || die 'EFI variable store unavailable'
 fi
 
-esp_from_usrhash() {
+# The signed boot image says which /usr it starts.
+usr_from_cmdline() {
     hash=$(tr '[:space:]' '\n' </proc/cmdline | sed -n '/^usrhash=/p' | tr 'A-F' 'a-f')
     hash=${hash#usrhash=}
     [ "${#hash}" -eq 64 ] && printf '%s\n' "$hash" | grep -Eq '^[0-9a-f]{64}$' || die 'no UEFI boot disk'
@@ -48,6 +49,8 @@ esp_from_usrhash() {
     usr_link=/dev/disk/by-partuuid/$usr_uuid
     udevadm wait --timeout=90 "$usr_link" || die 'no block partition matches UKI usrhash'
     udevadm settle --timeout=30 || die 'could not settle boot disk discovery'
+}
+esp_from_usrhash() {
     inventory=$(lsblk -lnpo NAME,TYPE,PARTUUID) || die 'cannot enumerate boot disk candidates'
     matches=$(printf '%s\n' "$inventory" |
         sed -nE "s/^([^[:space:]]+)[[:blank:]]+part[[:blank:]]+${usr_uuid}[[:blank:]]*$/\\1/Ip")
@@ -66,31 +69,40 @@ esp_from_usrhash() {
     esp=$(printf '%s\n' "$candidates" | sed -nE 's/^([^[:space:]]+)[[:blank:]]+1[[:blank:]]*$/\1/p')
 }
 
+is_esp() {
+    [ -b "$esp" ] || return 1
+    number=$(lsblk -ndro PARTN "$esp") && label=$(lsblk -ndro PARTLABEL "$esp") && type=$(lsblk -ndro PARTTYPE "$esp") || return 1
+    [ "$number" = 1 ] && [ "$label" = esp ] &&
+        [ "$(printf '%s\n' "$type" | tr 'A-F' 'a-f')" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b ]
+}
+
 var=$efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
-loader=
+loader=absent
+disk=
 if [ -e "$var" ]; then
-    loader=$(decode_loader_uuid "$var" 2>/dev/null) || die 'invalid ESP identity'
-    uuid=$(printf '%s\n' "$loader" | tr 'A-F' 'a-f')
+    uuid=$(decode_loader_uuid "$var" 2>/dev/null) || die 'invalid ESP identity'
+    uuid=$(printf '%s\n' "$uuid" | tr 'A-F' 'a-f')
     valid_uuid "$uuid" || die 'invalid ESP identity'
     esp=/dev/disk/by-partuuid/$uuid
-    udevadm wait --timeout=90 "$esp" || die 'could not find the UEFI boot partition'
-    disk=$(lsblk -dnpo PKNAME "$esp") || die 'cannot resolve the ESP parent disk'
-    [ -b "$disk" ] || die 'ESP has no parent block device'
-else
-    esp_from_usrhash
+    if udevadm wait --timeout=90 "$esp" && is_esp; then
+        disk=$(lsblk -dnpo PKNAME "$esp") || die 'cannot resolve the ESP parent disk'
+    fi
 fi
-[ -b "$esp" ] || die 'unexpected ESP partition'
-esp_number=$(lsblk -ndro PARTN "$esp") || die 'unexpected ESP partition'
-esp_label=$(lsblk -ndro PARTLABEL "$esp") || die 'unexpected ESP partition'
-esp_type=$(lsblk -ndro PARTTYPE "$esp") || die 'unexpected ESP partition'
-esp_type=$(printf '%s\n' "$esp_type" | tr 'A-F' 'a-f')
-[ "$esp_number" = 1 ] && [ "$esp_label" = esp ] &&
-    [ "$esp_type" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b ] || die 'unexpected ESP partition'
-if [ -z "$loader" ]; then
+usr_from_cmdline
+if [ -e "$var" ]; then
+    # systemd-boot keeps the name that a loader before it left there, so it counts only on the disk with this /usr.
+    loader='names another disk'
+    if [ -b "$disk" ] && lsblk -nro PARTUUID "$disk" | grep -Fixq "$usr_uuid"; then
+        loader=
+    fi
+fi
+if [ -n "$loader" ]; then
+    esp_from_usrhash
+    is_esp || die 'unexpected ESP partition'
     uuid=$(lsblk -dnro PARTUUID "$esp") || die 'invalid ESP identity'
     uuid=$(printf '%s\n' "$uuid" | tr 'A-F' 'a-f')
     valid_uuid "$uuid" || die 'invalid ESP identity'
-    boot_message 'Arca OS 2: LoaderDevicePartUUID absent; resolved boot disk from signed UKI usrhash'
+    boot_message "Arca OS 2: LoaderDevicePartUUID $loader; resolved boot disk from signed UKI usrhash"
 fi
 
 # Refuses unless Secure Boot is enforcing or the image explicitly opted out of it.

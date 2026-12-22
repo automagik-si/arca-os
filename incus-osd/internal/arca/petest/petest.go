@@ -16,8 +16,19 @@ import (
 	"github.com/foxboron/go-uefi/authenticode"
 )
 
+// Section is a named part of an image.
+type Section struct {
+	Name    string
+	Content string
+}
+
 // Unsigned returns a minimal PE32+ image: headers and one 0x200-byte .text section.
 func Unsigned() []byte {
+	return Image(Section{Name: ".text", Content: "\xc3 arca test"})
+}
+
+// Image returns a minimal PE32+ image with up to four sections of at most 0x200 bytes each.
+func Image(sections ...Section) []byte {
 	const (
 		lfanew      = 0x40
 		optSize     = 240
@@ -25,7 +36,7 @@ func Unsigned() []byte {
 		headersSize = 0x200
 	)
 
-	b := make([]byte, headersSize+fileAlign)
+	b := make([]byte, headersSize+fileAlign*len(sections))
 	copy(b, "MZ")
 	binary.LittleEndian.PutUint32(b[0x3c:], lfanew)
 
@@ -34,8 +45,8 @@ func Unsigned() []byte {
 	p += 4
 
 	// COFF header.
-	binary.LittleEndian.PutUint16(b[p:], 0x8664) // Machine: amd64.
-	binary.LittleEndian.PutUint16(b[p+2:], 1)    // NumberOfSections.
+	binary.LittleEndian.PutUint16(b[p:], 0x8664)                  // Machine: amd64.
+	binary.LittleEndian.PutUint16(b[p+2:], uint16(len(sections))) //nolint:gosec // NumberOfSections.
 	binary.LittleEndian.PutUint16(b[p+16:], optSize)
 	binary.LittleEndian.PutUint16(b[p+18:], 0x22) // Executable, large address aware.
 	p += 20
@@ -47,22 +58,25 @@ func Unsigned() []byte {
 	binary.LittleEndian.PutUint64(b[o+24:], 0x140000000) // ImageBase.
 	binary.LittleEndian.PutUint32(b[o+32:], 0x1000)      // SectionAlignment.
 	binary.LittleEndian.PutUint32(b[o+36:], fileAlign)
-	binary.LittleEndian.PutUint32(b[o+56:], 0x2000) // SizeOfImage.
+	binary.LittleEndian.PutUint32(b[o+56:], uint32(0x1000*(len(sections)+1))) //nolint:gosec // SizeOfImage.
 	binary.LittleEndian.PutUint32(b[o+60:], headersSize)
 	binary.LittleEndian.PutUint16(b[o+68:], 10)  // Subsystem: EFI application.
 	binary.LittleEndian.PutUint32(b[o+108:], 16) // NumberOfRvaAndSizes.
 
 	p += optSize
 
-	// Section header.
-	copy(b[p:], ".text")
-	binary.LittleEndian.PutUint32(b[p+8:], 0x10)         // VirtualSize.
-	binary.LittleEndian.PutUint32(b[p+12:], 0x1000)      // VirtualAddress.
-	binary.LittleEndian.PutUint32(b[p+16:], fileAlign)   // SizeOfRawData.
-	binary.LittleEndian.PutUint32(b[p+20:], headersSize) // PointerToRawData.
-	binary.LittleEndian.PutUint32(b[p+36:], 0x60000020)  // Code, execute, read.
+	for i, section := range sections {
+		h := p + 40*i
+		offset := headersSize + fileAlign*i
 
-	copy(b[headersSize:], "\xc3 arca test")
+		copy(b[h:], section.Name)
+		binary.LittleEndian.PutUint32(b[h+8:], uint32(len(section.Content))) //nolint:gosec // VirtualSize.
+		binary.LittleEndian.PutUint32(b[h+12:], uint32(0x1000*(i+1)))        //nolint:gosec // VirtualAddress.
+		binary.LittleEndian.PutUint32(b[h+16:], fileAlign)                   // SizeOfRawData.
+		binary.LittleEndian.PutUint32(b[h+20:], uint32(offset))              //nolint:gosec // PointerToRawData.
+		binary.LittleEndian.PutUint32(b[h+36:], 0x60000020)                  // Code, execute, read.
+		copy(b[offset:offset+fileAlign], section.Content)
+	}
 
 	return b
 }
@@ -102,7 +116,14 @@ func Signed(t *testing.T) ([]byte, *x509.Certificate) {
 
 	key, cert := Signer(t)
 
-	a, err := authenticode.Parse(bytes.NewReader(Unsigned()))
+	return Sign(t, Unsigned(), key, cert), cert
+}
+
+// Sign returns image signed with key.
+func Sign(t *testing.T, image []byte, key *rsa.PrivateKey, cert *x509.Certificate) []byte {
+	t.Helper()
+
+	a, err := authenticode.Parse(bytes.NewReader(image))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +133,7 @@ func Signed(t *testing.T) ([]byte, *x509.Certificate) {
 		t.Fatal(err)
 	}
 
-	return a.Bytes(), cert
+	return a.Bytes()
 }
 
 // CertificateTable returns the image's certificate table file offset and size.

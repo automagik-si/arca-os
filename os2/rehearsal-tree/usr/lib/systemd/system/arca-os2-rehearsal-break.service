@@ -1,0 +1,13 @@
+[Unit]
+Description=Break this version in another way at each try
+DefaultDependencies=no
+Wants=systemd-udev-trigger.service
+After=systemd-udev-trigger.service
+Before=local-fs.target network-pre.target
+ConditionVirtualization=kvm
+ConditionPathExists=/usr/lib/arca-os2/force-unhealthy
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/arca-os2/rehearsal-break
