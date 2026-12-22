@@ -48,7 +48,7 @@ node() {
     for name in storage-pools drives; do
         sed -E -e "s,/dev/(disk|mapper|console|tty0),$dev/\1,g; s,/run/arca-os,$tmp/run/arca-os,g" \
             -e "s|/var/lib/arca-os2|$tmp/state|g; s|/etc/arca-os|$tmp/etc|g; s|=/usr/lib/arca-os2|=$lib|" \
-            -e "s,/usr/lib/systemd/systemd-cryptsetup,systemd-cryptsetup,; s,\[ -b ,[ -e ,g; s,/usr/lib/os-release,$tmp/os-release,; s,/sys/firmware/efi/efivars,$tmp/efivars,; s/header=16777216/header=0/" \
+            -e "s,/usr/lib/systemd/systemd-cryptsetup,systemd-cryptsetup,; s,\[ -b ,[ -e ,g; s,/usr/lib/os-release,$tmp/os-release,; s,/sys/firmware/efi/efivars,$tmp/efivars,; s/header=16777216/header=1048576/" \
             "$lib/$name" >"$tmp/lib/$name"
     done
     # Every storage-pools process reads this file first, so these are exactly the processes a simulated power loss ends.
@@ -209,6 +209,8 @@ elif tool == "lvm":
         devices = [d for d in drives | parts if d not in world["maps"].values()] + list(world["maps"])
     found = {d: vg_on(d) for d in devices if vg_on(d)}
     name = args[-1].split("/")[0]
+    if verb == "vgchange" and not re.fullmatch(r"[a-zA-Z0-9+_.-]+", name):
+        sys.exit(3)
     mine = [d for d in found if found[d][0] == name]
     if verb == "pvcreate":
         if found and (found[devices[0]][0] not in ("-", "[unknown]") or "-ff" not in args):
@@ -304,6 +306,12 @@ def middle(device, at):
     with open(device, "r+b") as f:
         f.seek(at)
         f.write(b"x" * 100)
+def vmfs(device):
+    "Its signature is at 2 MiB, which no other check of a partition of this size reads."
+    with open(device, "wb") as f:
+        f.truncate(200 << 20)
+        f.seek(2 << 20)
+        f.write(b"\x5e\xf1\xab\x2f")
 exec(sys.argv[2])
 path.write_text(json.dumps(world))
 PY
@@ -856,6 +864,7 @@ CASES
 |lvcreate vg_nvme1|vg_nvme1/thin1 is unhealthy: thin-pool|world["health"] = {data + "p1": "failed"}
 |after-repart|holds data this node did not write|Path(data + "p1").write_bytes(b"\0" * 4096 + b"x" + b"\0" * ((4 << 20) - 4097))
 |after-repart|holds data this node did not write|Path(data + "p1").write_bytes(b"\0" * ((4 << 20) - 1) + b"x")
+|after-repart|holds data this node did not write|vmfs(data + "p1")
 luks2-tpm2|after-repart|holds data this node did not write|Path(data + "p1").write_bytes(b"x".ljust(4 << 20, b"\0"))
 luks2-tpm2|vgcreate vg_nvme1|the pool is not encrypted but the system volumes are|parts[data + "p1"]["luks"] = False
 CASES
