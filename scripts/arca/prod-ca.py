@@ -27,6 +27,7 @@ X509 = UUID("a5c059a1-94e4-4aa7-87b5-ab155c2bf072").bytes_le
 ESL_HEADER = struct.Struct("<16sIII")
 AUTH_HEADER = struct.Struct("<16sIHH16s")
 SIGNED_DATA_OID = bytes.fromhex("06092a864886f70d010702")
+ENCRYPTED_KEY = re.compile(rb"^(-----BEGIN ENCRYPTED|Proc-Type:.*ENCRYPTED)", flags=re.MULTILINE)
 PEM_CERTIFICATE = re.compile(rb"\s*-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----\s*")
 
 
@@ -213,6 +214,9 @@ def check_bundle(bundle, certs, db_names, fingerprints, skis, expected_pin):
             *(files / f"{name}.crt" for name in (PK, *KEKS, *DB_KEYS)))
 
     key = bundle / "certs" / f"{DB_KEYS[0]}.key"
+    if ENCRYPTED_KEY.search(key.read_bytes()):
+        raise ValueError(f"certs/{key.name} has a passphrase, and a build cannot type one. "
+                         "Store it without a passphrase: see doc/reference/arca-secure-boot.md")
     if openssl("pkey", "-in", key, "-passin", "pass:", "-pubout") != openssl(
             "x509", "-in", files / f"{DB_KEYS[0]}.crt", "-pubkey", "-noout"):
         raise ValueError("Secure Boot DB-1 private key does not match its certificate")

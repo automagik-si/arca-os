@@ -104,6 +104,7 @@ subjectKeyIdentifier = hash
 authorityKeyIdentifier = keyid:always
 basicConstraints = critical, CA:false
 keyUsage = critical, digitalSignature
+[v3_plain]
 EOF
 
 issue() {
@@ -150,6 +151,9 @@ make_ca secureboot-E1 'Secure Boot E1'
 make_ca update-E1 'Update E1'
 make_ca hotfix-E1 'Hotfix E1'
 make_ca support-E1 'Support E1'
+# publish-build.sh signs the update index with this one.
+openssl ecparam -name secp384r1 -genkey -noout -out "$keys/update-E1.key"
+issue update-signing 'Update Signing E1' "$keys/update-E1.key" update-E1 v3_plain -sha384 "$keys/update-E1.crt"
 make_uefi_cert PK-R1 'PK R1' "$files"
 make_uefi_cert KEK-R1 'KEK R1' "$files"
 make_uefi_cert KEK-R2 'KEK R2' "$files"

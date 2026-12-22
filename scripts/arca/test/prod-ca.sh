@@ -94,13 +94,30 @@ cmp DBX.esl "$revocations"
 pass 'production tree, permissions, SKIs and EFI variables'
 
 mapfile -t issued < <(find "$ca" -name '*.crt' ! -name 'ms-uefi-*' ! -name 'extra-db-*')
-[ "${#issued[@]}" = 11 ] || fail "expected 11 issued certificates, found ${#issued[@]}"
+[ "${#issued[@]}" = 12 ] || fail "expected 12 issued certificates, found ${#issued[@]}"
 for cert in "${issued[@]}"; do
 	[ "$(openssl x509 -in "$cert" -noout -enddate -dateopt iso_8601)" = 'notAfter=2049-12-31 23:59:59Z' ] \
 		|| fail "wrong end date: $cert"
 	[ "$(openssl asn1parse -in "$cert" | grep -c UTCTIME)" = 2 ] || fail "a date is not in the two-digit form: $cert"
 done
-pass 'every certificate ends on 2049-12-31'
+update=$ca/certs/update-E1
+openssl x509 -in "$update.crt" -noout -subject -nameopt utf8 | grep -Fq 'CN=Arca + São / Lab - Update Signing E1'
+openssl pkey -in "$update.key" -noout -text 2>/dev/null | grep -Fq 'NIST CURVE: P-384' || fail 'update signing key type'
+cmp <(openssl pkey -in "$update.key" -pubout) <(openssl x509 -in "$update.crt" -noout -pubkey)
+runs openssl verify -trusted "$ca/files/root-E1.crt" -untrusted "$ca/files/update-E1.crt" "$update.crt"
+echo '{}' > index.json
+openssl smime -text -sign -signer "$update.crt" -inkey "$update.key" -certfile "$ca/files/update-E1.crt" -in index.json -out index.sjson
+runs openssl smime -verify -text -partial_chain -CAfile "$ca/files/update-E1.crt" -in index.sjson
+pass 'every certificate ends on 2049-12-31, and the Update CA has its signing certificate'
+
+key=$ca/certs/secureboot-DB-1-R1.key
+mv "$key" plain.key
+for form in '' -traditional; do
+	openssl pkey -in plain.key -aes-256-cbc -passout pass:fixture $form -out "$key"
+	refused 'secureboot-DB-1-R1.key has a passphrase' "$inject" --check --expect-fingerprints "$pin"
+done
+mv plain.key "$key"
+pass 'a DB-1 key with a passphrase stops with a clear sentence'
 
 # A CA of the past, and two on either side of the day the warning starts.
 dated_ca() {
