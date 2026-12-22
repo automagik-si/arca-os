@@ -111,7 +111,7 @@ tr -d '\r' <"$work/serial.log" | sed -n \
 cat "$work/proof"
 for version in "$a" "$b"; do
     grep -qxF "$unlock $version" "$work/proof"
-    grep -qxF "POOLS $version" "$work/proof"
+    grep -qxF "POOLS $version vg_nvme0 vg_nvme1" "$work/proof"
 done
 grep -qxF "JAILER_BOOT $a" "$work/proof"
 grep -qxF "BLESS $b" "$work/proof"

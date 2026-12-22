@@ -524,10 +524,12 @@ What happens to a named drive that this system has no record of:
 | anything else, or a pool that does not open or is damaged | refused, nothing is changed | erased, new pool |
 | anything that is mounted or otherwise in use | refused, nothing is changed | refused, nothing is changed |
 
-**`erase` is valid for one boot.** The first boot that reads it removes it from the
-file, also when it was not needed or the drive was missing or refused. An erase
-cut short by a power loss is finished on the next boot, but never repeated. A pool
-that this system has finished is never erased, with or without the line.
+**`erase` is valid for one boot.** The first boot that looks for the drive removes the
+line from the file, also when it was not needed, the drive was missing or refused, or
+the preparation failed. Only a power loss during the preparation lets it count for one
+more boot. After that the drive is judged as in the table, so data written to it later
+is never erased without a new line. A pool that this system has finished is never
+erased, with or without the line.
 
 `arca-os2-storage-pools.service` prepares and activates the pools on every boot
 before Arca starts, one after the other with a time limit each. It records its
@@ -546,7 +548,8 @@ stays as it is. Its recovery key, printed when it was created, still opens it fr
 rescue Linux. A new system with the other encryption setting refuses it too.
 
 If the **data drive** fails, power off, swap it, name the new serial in
-`storage.conf` and reboot. The new drive follows the table above. While the old
+`storage.conf` and reboot. This also works when the drive died while its pool was
+being created. The new drive follows the table above. While the old
 drive is still attached the change is refused, as are two drives with the same
 serial or the same pool partition.
 
@@ -647,9 +650,11 @@ transfers write the inactive data, hash and signature partitions first, then
 install a three-try UKI on the ESP. Boot assessment requires a responsive
 Arca socket, a read-only Firecracker helper probe through the Arca user,
 accessible KVM when advertised, a correctly mounted engine, and every storage
-pool that the previous version opened last. A pool whose drive is gone, or that had already
-failed under the previous version, does not count, because going back would not
-bring it back. A failed
+pool that the previous version opened last. This also holds when the drive is not
+there, because the new version may lack its driver. If the previous version cannot
+open the pool either after the fallback, the pool is at fault and no longer counts.
+A dead drive therefore costs one fallback, and the refused version must then be
+installed again. A failed
 health check reboots an unblessed entry so systemd-boot can try again and fall
 back after three failures. Blessing and the health-triggered reboot require
 the loader's `LoaderBootCountPath` EFI variable. Without it, systemd treats

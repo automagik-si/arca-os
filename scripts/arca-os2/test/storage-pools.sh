@@ -141,6 +141,8 @@ if tool == "lsblk":
 elif tool == "systemd-repart":
     crash("before-repart")
     drive = args[-1]
+    if world.get("repart") == "fails":
+        sys.exit(1)
     definitions = re.search(r"--definitions=(\S+)", line)[1]
     text = "".join(Path(p).read_text() for p in sorted(glob.glob(definitions + "/**/*.conf", recursive=True)))
     import subprocess
@@ -208,6 +210,7 @@ elif tool == "lvm":
     elif "/" in args[-1] and found[mine[0]][2] == "0":
         sys.exit(5)
     elif verb == "lvchange" and "-ay" in args:
+        crash("activate " + name)
         world["active"][f"{dev}/mapper/{name}-pool"] = mine[0]
         save()
     elif verb == "vgchange" and world.get("busy") == name:
@@ -270,11 +273,11 @@ boot() {
     : >"$tmp/calls"
     WORLD=$tmp PATH="$stub:$PATH" "$tmp/lib/storage-pools" >"$tmp/log" 2>&1
 }
-# Every boot that ends leaves a report and has used up the consent, whether or not it erased anything.
+# Every boot that ends leaves a report and no consent, in storage.conf or in the record, whether or not it erased anything.
 start() {
     boot && [[ ! -e $tmp/refused ]] || { cat "$tmp/log" >&2; exit 1; }
     [[ $(stat -c %a "$tmp/run/arca-os/storage-pools.json") == 644 ]]
-    if grep -s '^erase=' "$tmp/etc/storage.conf"; then printf 'the consent outlived its boot\n' >&2; cat "$tmp/log" >&2; exit 1; fi
+    if grep -s '^erase=' "$tmp/etc/storage.conf" "$tmp/state/storage/pool1"; then printf 'the consent outlived its boot\n' >&2; cat "$tmp/log" >&2; exit 1; fi
 }
 # power_loss POINT: the boot ends there; false if it never came to that point.
 power_loss() {
@@ -332,7 +335,84 @@ interrupted() {
     start
     expect "$good0 and $good1"
     [[ $(wc -l <"$tmp/erased") == 1 ]]
-    if grep '^erase=' "$tmp/state/storage/pool1"; then exit 1; fi
+}
+# later KIND: the drive gained data after a preparation that never made a partition.
+later() {
+    case $1 in
+        known) cp "$top/used" "$data" ;;
+        volume) printf 'LVM2 new 00 1 ' | dd of="$data" conv=notrunc status=none ;;
+        unknown) printf 'x' | dd of="$data" bs=1 seek=4096 conv=notrunc status=none ;;
+    esac
+}
+# A preparation that failed leaves nothing behind that could erase the drive later, with or without a consent.
+unprepared() {
+    fresh
+    [[ -z $1 ]] || cp "$top/used" "$data"
+    seed data=DATA0001 $1
+    world 'world["repart"] = "fails"'
+    start
+    expect "$good0 and (.pools[1].error | contains(\"systemd-repart failed\"))"
+    world 'world["repart"] = ""'
+    later "$2"
+    for _ in 1 2; do
+        reboot
+        refused 'add erase=DATA0001'
+    done
+    [[ ! -e $tmp/erased ]]
+    # The owner can still give the consent, or name another drive.
+    if [[ $2 == known ]]; then
+        world 'del drives[data]'
+        seed data=SPARE001
+        start
+        expect "$good0 and (.pools[1] | .serial == \"SPARE001\" and (has(\"error\") | not))"
+    else
+        seed data=DATA0001 erase=DATA0001
+        start
+        expect "$good0 and $good1"
+    fi
+}
+# After a power loss the consent counts for the next boot only, wherever that one ends, unless the owner gives it again.
+once_more() {
+    fresh
+    cp "$top/used" "$data"
+    seed data=DATA0001 erase=DATA0001
+    power_loss before-repart
+    reboot
+    if [[ $2 == again ]]; then seed data=DATA0001 erase=DATA0001; fi
+    power_loss "$1"
+    reboot
+    if [[ $2 == again ]]; then
+        start
+        expect "$good0 and $good1"
+    else
+        refused 'add erase=DATA0001'
+    fi
+}
+# A new pool that is still attached is not given up for another drive.
+attached() {
+    fresh
+    seed data=DATA0001
+    power_loss after-repart
+    reboot
+    seed data=SPARE001
+    refused 'the pool partition is not on drive SPARE001'
+}
+# A drive that dies during its preparation does not block its replacement, and its consent does not pass on.
+died() {
+    fresh
+    cp "$top/used" "$data"
+    [[ -z $1 ]] || cp "$top/used" "$spare"
+    seed data=DATA0001 erase=DATA0001
+    power_loss "$2"
+    world 'del drives[data]; parts.pop(data + "p1", None)'
+    reboot
+    seed data=SPARE001
+    if [[ -n $1 ]]; then
+        refused 'add erase=SPARE001'
+    else
+        start
+        expect "$good0 and (.pools[1] | .serial == \"SPARE001\" and (has(\"error\") | not))"
+    fi
 }
 # The erase is over once the partition exists: a drive that comes back with other content is judged as a new one.
 changed() {
@@ -446,20 +526,33 @@ fails() {
 versions() {
     finished
     blamed
+    # The drive dies. The next version is blamed once; then the old one fails too, and the pool is at fault.
     fails 'world["dead"] = data + "p1"'
-    # The pool had already failed under the old version, so the new one is not blamed.
+    version 202601010002
+    fails '' pool1
+    fails '' pool1
+    version 202601010001
+    fails ''
     version 202601010002
     fails ''
     world 'world["dead"] = ""'
     start
     blamed
     reboot
-    # The next version is, at every try, until it opens the pool once itself.
+    # A version is blamed at every try until it opens the pool once itself, also when it does not see the drive.
     version 202601010003
     fails 'world["hang"] = data + "p1"; world["p11"] = parts.pop(system + "p11")' pool0 pool1
-    fails 'world["hang"] = ""; world["dead"] = data + "p1"; parts[system + "p11"] = world.pop("p11")' pool1
-    fails 'world["dead"] = ""; world["away"] = drives.pop(data), parts.pop(data + "p1")'
-    fails 'drives[data], parts[data + "p1"] = world.pop("away"); world["dead"] = data + "p1"' pool1
+    fails 'world["hang"] = ""; parts[system + "p11"] = world.pop("p11"); world["away"] = drives.pop(data), parts.pop(data + "p1")' pool1
+    # The old version opens it again, and then fails once in passing: that does not clear the new one.
+    version 202601010002
+    world 'drives[data], parts[data + "p1"] = world.pop("away")'
+    start
+    expect "$good0 and $good1"
+    blamed
+    reboot
+    fails 'world["dead"] = data + "p1"'
+    version 202601010003
+    fails '' pool1
     world 'world["dead"] = ""'
     start
     expect "$good0 and $good1"
@@ -490,7 +583,17 @@ groups() {
     done
     # Each record and each change of storage.conf syncs twice: the first 4 are for pool0, and pool1 makes 8.
     for n in {5..12}; do aside interrupted "sync-$n" erase=DATA0001; done
-    for consent in '' erase=DATA0001; do aside changed "$consent"; done
+    for consent in '' erase=DATA0001; do
+        aside changed "$consent"
+        for content in known volume unknown; do aside unprepared "$consent" "$content"; done
+    done
+    for point in before-repart 'activate vg_nvme0'; do
+        for word in '' again; do aside once_more "$point" "$word"; done
+    done
+    aside attached
+    for point in before-repart after-repart 'vgcreate vg_nvme1'; do
+        for content in '' used; do aside died "$content" "$point"; done
+    done
     aside spent
     for transport in sata sas ''; do aside fits "$transport"; done
     aside kept
@@ -646,7 +749,7 @@ seed data=DATA0001
 power_loss before-repart
 cp "$top/used" "$data"
 reboot
-refused 'changed since its preparation was interrupted'
+refused 'add erase=DATA0001'
 
 finished
 world "world['dead'] = '${data}p1'"

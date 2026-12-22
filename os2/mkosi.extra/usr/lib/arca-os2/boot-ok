@@ -26,7 +26,7 @@ if grep -Eq '^(flags|Features)[[:space:]]*:.*[[:space:]](vmx|svm)([[:space:]]|$)
 fi
 
 systemctl is-active --quiet arca-fc-images.service || die 'the microVM boot files do not match this image'
-# storage-pools marks a pool that another version opened and this one cannot, unless its drive is gone.
+# storage-pools marks a pool that another version opened and this one cannot.
 systemctl is-active --quiet arca-os2-storage-pools.service || die 'the storage pools were not checked'
 for pool in pool0 pool1; do
     [ ! -e "/run/arca-os2/pools/$pool/regression" ] || die "this version cannot open the storage pool arca-$pool"

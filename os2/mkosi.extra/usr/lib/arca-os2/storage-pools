@@ -49,23 +49,37 @@ names_no_drive() {
     [ -f "$config" ] && check_drive_config "$config" data && [ -z "$named" ]
 }
 
-# erase= counts for one boot, whatever became of it, so that it never meets a drive that comes back later.
+# withdraw_consent FILE MODE: erase= counts for one boot, whatever became of it, so that it never meets a drive that
+# comes back later.
 withdraw_consent() {
-    [ ! -L "$config" ] && [ -f "$config" ] && grep -q '^erase=' "$config" || return 0
-    sed '/^erase=/d' "$config" >"$config.tmp" && chmod 0644 "$config.tmp" && sync "$config.tmp" &&
-        mv -fT "$config.tmp" "$config" && sync "${config%/*}"
+    [ ! -L "$1" ] && [ -f "$1" ] && grep -q '^erase=' "$1" || return 0
+    sed '/^erase=/d' "$1" >"$1.tmp" && chmod "$2" "$1.tmp" && sync "$1.tmp" && mv -fT "$1.tmp" "$1" && sync "${1%/*}"
 }
 
-# boot-ok refuses a version that cannot open a pool which another version opened last, if the drive is still there.
-# When the version that opened it fails too, the pool is at fault, and going back to that version would not help.
+# Only a power loss leaves a consent in the record. It counts for this boot, and is on no drive any more if this boot
+# is cut short too.
+inherit_consent() {
+    inherited=$(sed -n 's/^erase=//p' "$state/pool1" 2>/dev/null) || return 0
+    withdraw_consent "$state/pool1" 0600 && printf '%s\n' "$inherited" >"$results/pool1/consent"
+}
+
+# boot-ok refuses a version that cannot open a pool which another version opened last, also when the drive is missing:
+# this version may lack its driver. When the version that opened it fails too after that, the pool is at fault, and
+# going back once more would not help.
 compare_versions() {
     opened=$state/opened-$1
+    refused=$state/refused-$1
     version=$(sed -n 's/^IMAGE_VERSION=//p' /usr/lib/os-release)
     if [ ! -e "$results/$1/error" ]; then
+        rm -f "$refused"
         [ "$(cat "$opened" 2>/dev/null)" = "$version" ] || printf '%s\n' "$version" >"$opened"
-    elif [ -s "$opened" ] && grep -qsx phase=ready "$state/$1" &&
-        { [ "$1" = pool0 ] || lsblk -dnro SERIAL | grep -qxF "$(sed -n 's/^serial=//p' "$state/$1")"; }; then
-        if [ "$(cat "$opened")" = "$version" ]; then rm -f "$opened"; else : >"$results/$1/regression"; fi
+    elif [ -s "$opened" ] && grep -qsx phase=ready "$state/$1"; then
+        if [ "$(cat "$opened")" != "$version" ]; then
+            : >"$results/$1/regression"
+            : >"$refused"
+        elif [ -e "$refused" ]; then
+            rm -f "$opened" "$refused"
+        fi
     fi
 }
 
@@ -84,13 +98,15 @@ if [ $# -eq 0 ]; then
         [ ! -d "$results/$pool" ] || printf 'preparation did not finish\n' >"$results/$pool/error"
     done
     write_report
+    inherit_consent || boot_message 'arca-os2-storage-pools: cannot withdraw the erase consent from the pool record'
     for pool in pool0 pool1; do
         [ -d "$results/$pool" ] || continue
         status=0
         timeout --kill-after=10 180 "$0" "$pool" || status=$?
         [ "$status" -ne 0 ] || rm -f "${results:?}/${pool:?}/error"
         compare_versions "$pool" || boot_message "arca-os2-storage-pools: cannot record which version opened $pool"
-        [ "$pool" = pool0 ] || withdraw_consent || boot_message 'arca-os2-storage-pools: cannot withdraw the erase consent'
+        [ "$pool" = pool0 ] || { withdraw_consent "$config" 0644 && withdraw_consent "$state/pool1" 0600; } ||
+            boot_message 'arca-os2-storage-pools: cannot withdraw the erase consent'
         write_report
     done
     exit 0
@@ -115,7 +131,7 @@ note() { printf '%s\n' "$2" >"$result/$1"; }
 recorded() { sed -n "s/^$1=//p" "$record"; }
 uuid_pattern='[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 
-# The record outlives a power loss in one piece: it is the only proof that a pool may be created or erased.
+# The record outlives a power loss in one piece. It proves that a partition is ours to fill, not that a drive is.
 save_record() {
     { printf '%s\n' "$@" >"$record.tmp" && sync "$record.tmp" && mv -fT "$record.tmp" "$record" && sync "$state"; } ||
         die 'cannot record the pool state'
@@ -217,7 +233,6 @@ locate_data_pool() {
         note size ''
         load_record
     fi
-    [ -z "$known" ] || [ "$known" = "$serial" ] || die "the pool was started on drive $known, not on $serial"
     known=$serial
     note serial "$serial"
     if [ -n "$partition" ]; then
@@ -230,32 +245,27 @@ locate_data_pool() {
     case "$(lsblk -dnro RM,TRAN "$drive")" in
         '0 usb' | [!0]* | '') die "drive $serial is a USB or removable drive" ;;
     esac
-    consent=$(config_value "$config" erase)
-    [ -z "$consent" ] || [ "$consent" = "$serial" ] || die "erase= names $consent but the data drive is $serial"
-    # The partition existed once, so nothing was interrupted that may be repeated: judge the drive as a new one.
-    if [ "$phase" = creating ] && [ -n "$(recorded partitioned)" ]; then phase=; fi
-    if [ -z "$phase$consent" ] && find_lost_pool; then
+    given=$(config_value "$config" erase)
+    [ -z "$given" ] || [ "$given" = "$serial" ] || die "erase= names $given but the data drive is $serial"
+    consent=$given
+    [ "$(cat "$result/consent" 2>/dev/null)" != "$serial" ] || consent=$serial
+    # Without its partition an unfinished record says nothing about the drive, so it is judged as a new one.
+    phase=creating
+    if [ -z "$consent" ] && find_lost_pool; then
         phase=found
         advice="; nothing was changed; add erase=$serial to storage.conf to erase it"
         return 0
     fi
-    if [ "$phase" = creating ]; then
-        # A consent given before the interruption still stands; without one the drive must not have gained a table.
-        [ -n "$consent" ] || consent=$(recorded erase)
-        [ -n "$consent" ] || [ -z "$(wipefs --noheadings -O TYPE "$drive")" ] ||
-            die "drive $serial changed since its preparation was interrupted; add erase=$serial to erase it"
-    elif [ -z "$consent" ]; then
+    if [ -n "$consent" ]; then
+        release_old_volumes
+    else
         drive_empty "$drive" || die "$problem; add erase=$serial to storage.conf to erase it"
     fi
-    [ -z "$consent" ] || release_old_volumes
     drive_idle "$drive" || die "$problem"
-    if [ -z "$phase" ]; then
-        partuuid=$(cat /proc/sys/kernel/random/uuid)
-        save_record phase=creating "partuuid=$partuuid" "serial=$serial" "name=$named" "erase=$consent"
-        phase=creating
-    fi
-    # The record carries the consent from here on, so an erase that was begun is finished but never repeated.
-    withdraw_consent || die 'cannot withdraw the erase consent'
+    partuuid=$(cat /proc/sys/kernel/random/uuid)
+    # The record carries a consent given at this boot over a power loss, but not one that it has carried already.
+    save_record phase=creating "partuuid=$partuuid" "serial=$serial" "name=$named" ${given:+"erase=$given"}
+    withdraw_consent "$config" 0644 || die 'cannot withdraw the erase consent'
     partition_drive
 }
 
@@ -355,7 +365,7 @@ if [ "$pool" = pool0 ]; then
 else
     locate_data_pool
     # The erase is done once the partition exists, so the record gives up the consent.
-    [ "$phase" != creating ] || save_record phase=creating "partuuid=$partuuid" "serial=$known" "name=$named" partitioned=yes
+    [ "$phase" != creating ] || save_record phase=creating "partuuid=$partuuid" "serial=$known" "name=$named"
 fi
 open_partition
 if [ "$pool" = pool0 ] && [ -z "$phase" ]; then

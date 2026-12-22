@@ -447,6 +447,8 @@ printf '%s\n' '#!/bin/sh' \
     "echo 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal'" \
     "echo 'arca-os2-provision: installer target SERIAL01: /dev/nvme0n1 already carries LVM2_member; add erase=SERIAL01 to arca-installer to erase it'" \
     "echo 'arca-os2-provision: invalid storage.conf: repeated key; nothing was written'" \
+    "echo 'arca-boot-ok: the storage pools were not checked'" \
+    "echo 'arca-boot-ok: this version cannot open the storage pool arca-pool1'" \
     "echo 'PrivateKey=synthetic-fixture'" >"$diag/bin/journalctl"
 chmod +x "$diag/bin/"*
 touch "$diag/tty0" "$diag/ttyS0"
@@ -461,6 +463,10 @@ for tree in initrd-tree mkosi.extra; do
         grep -Fxq 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal' "$output"
         grep -Fxq 'arca-os2-provision: installer target SERIAL01: /dev/nvme0n1 already carries LVM2_member; add erase=SERIAL01 to arca-installer to erase it' "$output"
         grep -Fxq 'arca-os2-provision: invalid storage.conf: repeated key; nothing was written' "$output"
+        if [[ $tree == mkosi.extra ]]; then
+            grep -Fxq 'arca-boot-ok: the storage pools were not checked' "$output"
+            grep -Fxq 'arca-boot-ok: this version cannot open the storage pool arca-pool1' "$output"
+        fi
         grep -Fq 'LoaderFixture' "$output"
         if grep -Eq 'synthetic-(fixture|efi-content)|awk: not found' "$output"; then
             printf '%s\n' 'emergency diagnostics replayed sensitive input or used awk' >&2
