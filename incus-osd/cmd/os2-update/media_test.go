@@ -7,12 +7,13 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/binary"
+	"fmt"
 	"io"
+	mathrand "math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,9 @@ import (
 
 	"github.com/lxc/incus-os/incus-osd/internal/arca/petest"
 )
+
+// randomVolumes is how many damaged boot partitions the random test tries.
+const randomVolumes = 150
 
 var bootSigner = sync.OnceValues(func() (*rsa.PrivateKey, *x509.Certificate) { return petest.Signer(&testing.T{}) })
 
@@ -47,6 +51,8 @@ type mediaFixture struct {
 	release  *release
 	medium   string
 	policy   string
+	// opened says for each time that the boot partition was opened whether it was for writing.
+	opened []bool
 }
 
 func newMediaFixture(t *testing.T) *mediaFixture {
@@ -64,6 +70,7 @@ func newMediaFixture(t *testing.T) *mediaFixture {
 	require.NoError(t, os.Rename(path("disk.img"), disk))
 	f.put(f.disk, disk+"\n")
 	f.put(path("sys/block/vda/size"), "81920\n")
+	f.putBytes(f.node(), espHeader())
 
 	f.boot(versionA)
 	f.machine.boot, f.esp, f.loader = path("volume"), path("volume/EFI/Linux"), path("volume/loader/loader.conf")
@@ -79,7 +86,7 @@ func newMediaFixture(t *testing.T) *mediaFixture {
 	f.script(path("image/security-mode"), "echo tpm2 true")
 	f.script(path("image/secure-boot-mode"), "echo required true")
 	f.script(path("veritysetup"), `echo "$*" >>`+path("verified"))
-	f.script(path("fsck"), `printf '%s\n' "$1" >>`+path("repairs"))
+	f.checks("")
 	f.script(path("udevadm"), "exit 0")
 	f.writer("")
 
@@ -118,13 +125,24 @@ func (f *mediaFixture) putBytes(path string, content []byte) {
 }
 
 // mount shows the folder that stands for a volume.
-func (f *mediaFixture) mount(kind string, source string, target string, _ bool) error {
-	folder := map[string]string{"stick": "medium", f.image() + "1": "volume", f.image() + "2": "usr-a", "tmpfs": "tmp"}[source]
-	if folder == "" || (kind == "erofs") != (folder == "usr-a") {
+func (f *mediaFixture) mount(kind string, source string, target string, write bool) error {
+	folder := map[string]string{
+		"stick": "medium", f.node(): "volume", f.image() + "2": "usr-a", "tmpfs": "tmp-" + filepath.Base(target), filepath.Join(f.dir, "run/copy/esp"): "copied",
+	}[source]
+	if folder == "" || (kind == "erofs") != (folder == "usr-a") || (kind == "loop") != (folder == "copied") {
 		return os.ErrInvalid
 	}
 
-	err := os.MkdirAll(filepath.Join(f.dir, folder), 0o700)
+	if folder == "volume" {
+		f.opened = append(f.opened, write)
+	}
+
+	_, err := os.Stat(filepath.Join(f.dir, folder))
+	if folder == "copied" && err != nil {
+		folder = "volume"
+	}
+
+	err = os.MkdirAll(filepath.Join(f.dir, folder), 0o700)
 	if err != nil {
 		return err
 	}
@@ -132,6 +150,57 @@ func (f *mediaFixture) mount(kind string, source string, target string, _ bool) 
 	_ = os.Remove(target)
 
 	return os.Symlink(filepath.Join(f.dir, folder), target)
+}
+
+func (f *mediaFixture) node() string { return f.image() + "1" }
+
+// espHeader starts the small volume that stands for the boot partition. Its header is the first sector.
+func espHeader() []byte {
+	volume := make([]byte, 4096)
+	binary.LittleEndian.PutUint16(volume[11:], 512)
+	binary.LittleEndian.PutUint16(volume[14:], 1)
+
+	return volume
+}
+
+// spoil damages the boot partition at one place. The checker finds an x, and a repair sets it to zero.
+func (f *mediaFixture) spoil(place int) {
+	f.t.Helper()
+
+	volume := espHeader()
+	volume[place] = 'x'
+	f.putBytes(f.node(), volume)
+}
+
+// offer puts another release on the medium.
+func (f *mediaFixture) offer(r *release) {
+	f.release, f.settings["digest"] = r, r.digest()
+	f.putBytes(f.medium, r.stream(f.key))
+}
+
+// checks is a stand-in for fsck.fat that keeps a list of its calls. It repairs with zeros, and then runs more.
+func (f *mediaFixture) checks(more string) {
+	f.script(filepath.Join(f.dir, "fsck"), `echo "$1 ${2##*/}" >>`+filepath.Join(f.dir, "repairs")+`
+case $1 in
+-a) [ ! -e `+filepath.Join(f.dir, "run/esp/EFI")+` ] || [ "${2##*/}" = esp ] || exit 8
+    tr x '\0' <"$2" >"$2.new"; cat "$2.new" >"$2"; rm "$2.new"
+    `+more+`
+    exit 1 ;;
+*) ! grep -q x "$2" || exit 1 ;;
+esac`)
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+
+	return err == nil
+}
+
+func (f *mediaFixture) checked() string {
+	calls, _ := os.ReadFile(filepath.Join(f.dir, "repairs"))
+	_ = os.Remove(filepath.Join(f.dir, "repairs"))
+
+	return strings.ReplaceAll(strings.TrimSpace(string(calls)), "\n", ", ")
 }
 
 // newRelease is a release whose boot image can be read.
@@ -208,7 +277,7 @@ func TestMediaUpgradesAndKeepsTheRest(t *testing.T) {
 	// The new version has no record of its own of what started it.
 	trial, err := os.ReadFile(filepath.Join(f.dir, "volume/arca-os2-trial.json"))
 	require.NoError(t, err)
-	require.JSONEq(t, `{"version":"`+versionB+`","digest":"`+f.release.digest()+`","probes":[{"kind":"network"}]}`, string(trial))
+	require.JSONEq(t, `{"version":"`+versionB+`","digest":"`+f.release.digest()+`","probes":[{"kind":"network"}],"faults":["unlisted"]}`, string(trial))
 
 	verified, err := os.ReadFile(filepath.Join(f.dir, "verified"))
 	require.NoError(t, err)
@@ -227,13 +296,16 @@ func TestMediaUpgradesAndKeepsTheRest(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "[Transfer]\nProtectVersion="+versionA+"\n[Source]\nPath="+f.dir+"/run/staging\n[Target]\nPath="+f.image()+"\n", string(usr))
 
-	checks, err := os.ReadFile(filepath.Join(f.dir, "repairs"))
-	require.NoError(t, err)
-	require.Equal(t, "-n\n", string(checks))
+	require.Equal(t, "-n vda1", f.checked())
+	// The promise at the end needs what the disk holds, not what the kernel remembers.
+	require.Equal(t, []bool{false, true, false}, f.opened)
 
 	require.Contains(t, f.screen.String(), "version "+versionA)
 	require.Contains(t, f.screen.String(), "arca-engine")
 	require.False(t, f.media.again)
+
+	action, _ := f.media.finish(nil)
+	require.Equal(t, "reboot", action)
 
 	// Firmware may start the medium again before the new version had its chance, or while it is on trial.
 	before, images := f.digests(), f.images()
@@ -246,12 +318,34 @@ func TestMediaUpgradesAndKeepsTheRest(t *testing.T) {
 		f.keeps(before)
 		require.Equal(t, images, f.images())
 		require.True(t, f.media.again)
+
+		action, _ = f.media.finish(nil)
+		require.Equal(t, "poweroff", action)
 	}
 
 	// A check changes nothing, so it ends as it was told to.
 	f.media.again, f.settings["start"] = false, "check"
 	require.NoError(t, f.upgrade())
 	require.False(t, f.media.again)
+}
+
+// The media cannot run the health checks of the installed version, so a fault it may have had is no reason to go back.
+func TestMediaDoNotBlameTheNewVersionForAnOldFault(t *testing.T) {
+	t.Parallel()
+
+	f := newMediaFixture(t)
+	require.NoError(t, f.upgrade(), f.screen)
+	f.start(versionB, 3)
+
+	known := func() error {
+		_, err := f.run(nil, "known", "microvm-files")
+
+		return err
+	}
+	require.NoError(t, known())
+
+	f.put(filepath.Join(f.dir, "volume/arca-os2-trial.json"), `{"version":"`+versionB+`","digest":"`+f.release.digest()+`","probes":[]}`)
+	f.refused(kindState, known())
 }
 
 func TestMediaTriesAFailedVersionOnlyWhenTold(t *testing.T) {
@@ -274,7 +368,7 @@ func TestMediaTriesAFailedVersionOnlyWhenTold(t *testing.T) {
 
 	trial, err := os.ReadFile(filepath.Join(f.dir, "volume/arca-os2-trial.json"))
 	require.NoError(t, err)
-	require.JSONEq(t, `{"version":"`+versionB+`","digest":"`+f.release.digest()+`","probes":[]}`, string(trial))
+	require.JSONEq(t, `{"version":"`+versionB+`","digest":"`+f.release.digest()+`","probes":[],"faults":["unlisted"]}`, string(trial))
 }
 
 func TestMediaRefusesBeforeTheFirstWrite(t *testing.T) {
@@ -290,6 +384,23 @@ func TestMediaRefusesBeforeTheFirstWrite(t *testing.T) {
 	}
 	set := func(key string, value string) func(f *mediaFixture) {
 		return func(f *mediaFixture) { f.settings[key] = value }
+	}
+
+	// The copy lost a file of the damaged partition, or has other content in it.
+	lossy := func(name string, content string) func(f *mediaFixture) {
+		return func(f *mediaFixture) {
+			whole, other := filepath.Join(f.dir, "volume"), filepath.Join(f.dir, "volume/EFI/tools/drivers/disk.efi")
+			require.NoError(f.t, os.MkdirAll(filepath.Dir(other), 0o700))
+			f.put(other, "a driver")
+			require.NoError(f.t, os.CopyFS(filepath.Join(f.dir, "copied"), os.DirFS(whole)))
+			require.NoError(f.t, os.Remove(filepath.Join(f.dir, "copied", name)))
+
+			if content != "" {
+				f.put(filepath.Join(f.dir, "copied", name), content)
+			}
+
+			f.spoil(2000)
+		}
 	}
 
 	for name, test := range map[string]struct {
@@ -311,12 +422,22 @@ func TestMediaRefusesBeforeTheFirstWrite(t *testing.T) {
 		"Secure Boot is off":              {"TPM or Secure Boot", script("image/secure-boot-mode", "exit 1")},
 		"the installed version is broken": {"damaged", script("veritysetup", "exit 1")},
 		"the ESP cannot be checked":       {"boot partition", script("fsck", "exit 4")},
-		"a damaged ESP under the installed version": {"way back", script("fsck",
-			`[ "$1" = -n ] || exit 9; printf '/EFI/Linux/ArcaOS_`+versionA+`.efi\n  Contains a free cluster (5). Assuming EOF.\n'; exit 1`)},
-		"a damaged ESP under the boot loader": {"way back", script("fsck",
-			`[ "$1" = -n ] || exit 9; printf '/EFI/BOOT/BOOTX64.EFI  and\n/EFI/Linux/x.efi\n  share clusters.\n'; exit 1`)},
-		"a damaged folder on the ESP": {"way back", script("fsck",
-			`[ "$1" = -n ] || exit 9; printf '/EFI/Linux\n  Has a large number of bad entries. (4/8)\n'; exit 1`)},
+		"an ESP that stays damaged after a repair": {"cannot be repaired", func(f *mediaFixture) {
+			f.spoil(2000)
+			f.checks(`printf x >>"$2"`)
+		}},
+		"an ESP that nothing can repair": {"cannot be repaired", func(f *mediaFixture) {
+			f.spoil(2000)
+			f.checks("exit 4")
+		}},
+		"no memory for a copy of the ESP": {"free memory", func(f *mediaFixture) {
+			f.spoil(2000)
+			require.NoError(f.t, os.MkdirAll(filepath.Join(f.dir, "tmp-copy"), 0o700))
+			require.NoError(f.t, os.Symlink("/dev/full", filepath.Join(f.dir, "tmp-copy/esp")))
+		}},
+		"a repair that costs the boot image":        {"on a copy", lossy("EFI/Linux/ArcaOS_"+versionA+".efi", "")},
+		"a repair that damages the boot loader":     {"on a copy", lossy("EFI/BOOT/BOOTX64.EFI", "MZ")},
+		"a repair that damages another boot loader": {"on a copy", lossy("EFI/tools/drivers/disk.efi", "MZ")},
 		"a damaged kernel in the installed boot image": {"way back", func(f *mediaFixture) {
 			// The end of a section, which nothing but the signature covers.
 			image := signed(f.t, uki(versionA, f.policy))
@@ -353,9 +474,7 @@ func TestMediaRefusesBeforeTheFirstWrite(t *testing.T) {
 		"a data volume without encryption": {"arca-engine", func(f *mediaFixture) { f.overwrite(10, make([]byte, 16384)) }},
 		"a data volume for another key":    {"arca-state", func(f *mediaFixture) { f.seal(9, policyKey(f.t)) }},
 		"a release with another policy key": {"another key", func(f *mediaFixture) {
-			f.release = f.newRelease(versionB, policyKey(f.t))
-			f.settings["digest"] = f.release.digest()
-			f.putBytes(f.medium, f.release.stream(f.key))
+			f.offer(f.newRelease(versionB, policyKey(f.t)))
 		}},
 		"a full ESP": {"no room", func(f *mediaFixture) {
 			f.media.free = func(path string) (int64, error) {
@@ -405,9 +524,17 @@ func TestMediaRefusesBeforeTheFirstWrite(t *testing.T) {
 			whole, err := os.ReadFile(f.image())
 			require.NoError(t, err)
 
+			node, err := os.ReadFile(f.node())
+			require.NoError(t, err)
+
 			err = f.upgrade()
 			require.Error(t, err)
 			require.Contains(t, err.Error(), test.words)
+			require.NotContains(t, f.checked(), "-a vda1")
+
+			untouched, err := os.ReadFile(f.node())
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(node, untouched), "the boot partition changed")
 
 			after, err := os.ReadFile(f.image())
 			require.NoError(t, err)
@@ -594,197 +721,381 @@ func (c closer) Close() error {
 	return nil
 }
 
-// An owner of a remote server may never see the screen, so its text is also on the boot partition.
-// The old image never repairs its boot partition, so after a power cut the media do, but only once nothing else can stop them.
-func TestMediaRepairsOnlyAroundTheInstalledVersion(t *testing.T) {
+// An image before this one never repairs its boot partition, so the media do, but only where a write needs it, only after
+// every other check, and only after a look at the result on a copy.
+func TestMediaRepairOnlyWhatAWriteNeeds(t *testing.T) {
 	t.Parallel()
 
-	f := newMediaFixture(t)
-	repairs := filepath.Join(f.dir, "repairs")
-	f.script(filepath.Join(f.dir, "fsck"), `printf '%s\n' "$1" >>`+repairs+`
-printf 'Dirty bit is set.\n/EFI/Linux/.#ArcaOS_`+versionB+`.efi\n  File size is 20971520 bytes, cluster chain length is 0 bytes.\n'; exit 1`)
+	for name, test := range map[string]struct {
+		place  int
+		repair bool
+	}{
+		"not closed":            {65, false},
+		"the end of the header": {511, false},
+		"the start of a table":  {512, true},
+		"the end of the volume": {4095, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	f.settings["start"] = "check"
-	require.NoError(t, f.upgrade(), f.screen)
-	fitting := f.release
-	f.settings["start"], f.release = "auto", f.newRelease(versionB, policyKey(t))
-	f.settings["digest"] = f.release.digest()
-	f.putBytes(f.medium, f.release.stream(f.key))
-	require.ErrorContains(t, f.upgrade(), "another key", f.screen)
+			f := newMediaFixture(t)
+			f.spoil(test.place)
 
-	done, err := os.ReadFile(repairs)
-	require.NoError(t, err)
-	require.Equal(t, "-n\n-n\n", string(done))
+			f.settings["start"] = "check"
+			require.NoError(t, f.upgrade(), f.screen)
+			require.Equal(t, test.repair, strings.Contains(f.screen.String(), "The boot partition is damaged"))
 
-	f.release, f.settings["digest"] = fitting, fitting.digest()
-	f.putBytes(f.medium, f.release.stream(f.key))
-	require.NoError(t, f.upgrade(), f.screen)
+			// Nothing at all is written to a partition that needs a repair.
+			report := filepath.Join(f.dir, "volume/arca-upgrade.txt")
+			f.media.report()
+			require.Equal(t, test.repair, !exists(report))
 
-	done, err = os.ReadFile(repairs)
-	require.NoError(t, err)
-	require.Equal(t, "-n\n-n\n-n\n-a\n", string(done))
-	require.Equal(t, []string{versionA + ".efi", versionB + "+3-0.efi"}, f.images())
+			fitting := f.release
+			f.settings["start"] = "auto"
+			f.offer(f.newRelease(versionB, policyKey(t)))
+			require.ErrorContains(t, f.upgrade(), "another key")
+			require.Equal(t, "-n vda1, -a esp, -n esp, -n vda1, -a esp, -n esp", f.checked())
+
+			f.offer(fitting)
+			require.NoError(t, f.upgrade(), f.screen)
+			require.Equal(t, []string{versionA + ".efi", versionB + "+3-0.efi"}, f.images())
+
+			calls := "-n vda1, -a esp, -n esp"
+			if test.repair {
+				calls += ", -a vda1, -n vda1"
+			}
+
+			require.Equal(t, calls, f.checked())
+
+			_ = os.Remove(report)
+
+			f.media.report()
+			require.FileExists(t, report)
+		})
+	}
 }
 
-// The real checker on a real boot partition, also after a power cut at any sector of a repair.
-func TestMediaKnowWhatARepairTouches(t *testing.T) {
+// A repair or a write that changes a boot file must never be followed by the promise that the old version starts again.
+func TestMediaPromiseOnlyWhatTheyReadBack(t *testing.T) {
 	t.Parallel()
 
-	const (
-		installed = "/EFI/Linux/ArcaOS_" + versionA + ".efi"
-		loader    = "/EFI/BOOT/BOOTX64.EFI"
-		written   = "/EFI/Linux/ArcaOS_" + versionB + "+0-0.efi"
-	)
+	for _, name := range []string{"EFI/Linux/ArcaOS_" + versionA + ".efi", "EFI/BOOT/BOOTX64.EFI"} {
+		f := newMediaFixture(t)
+		damage := "printf x | dd of=" + filepath.Join(f.dir, "volume", name) + " bs=1 seek=1100 conv=notrunc status=none"
+
+		// The copy came out right, and the disk did not.
+		f.spoil(2000)
+		f.checks(`[ "${2##*/}" = esp ] || ` + damage)
+		require.ErrorContains(t, f.upgrade(), "not what they were")
+		require.NoFileExists(t, f.calls)
+		require.Equal(t, []string{versionA + ".efi"}, f.images())
+
+		f = newMediaFixture(t)
+		f.writer("printf x | dd of=" + filepath.Join(f.dir, "volume", name) + " bs=1 seek=1100 conv=notrunc status=none")
+		require.ErrorContains(t, f.upgrade(), "no way back")
+		require.NotContains(t, f.screen.String(), "DONE")
+		require.Equal(t, []string{versionA + ".efi", versionB + "+3-0.efi"}, f.images())
+	}
+
+	// A repair that brings back a boot image that the checks did not see.
+	f := newMediaFixture(t)
+	f.spoil(2000)
+	f.checks(`[ "${2##*/}" = esp ] || cp ` + f.file(versionA+".efi") + " " + f.file("202512010000.efi"))
+	require.ErrorContains(t, f.upgrade(), "the disk changed during the checks")
+	require.NoFileExists(t, f.calls)
+}
+
+// espVolume is a real boot partition with the files of an installed machine, for the real fsck.fat.
+type espVolume struct {
+	*media
+
+	t        *testing.T
+	contents map[string][]byte
+	// moments are the volume before a new boot image, and at each step of an update.
+	moments  [][]byte
+	clusters map[string]int
+	folders  []int
+	table    int
+	size     int
+	used     int
+}
+
+const (
+	espInstalled = "EFI/Linux/ArcaOS_" + versionA + ".efi"
+	espWritten   = "EFI/Linux/ArcaOS_" + versionB + "+0-0.efi"
+	espLoader    = "EFI/BOOT/BOOTX64.EFI"
+	espSystemd   = "EFI/systemd/systemd-bootx64.efi"
+	espSort      = "loader/entries.srel"
+)
+
+func (v *espVolume) run(name string, args ...string) {
+	v.t.Helper()
+
+	out, err := command(name, args...).CombinedOutput()
+	require.NoError(v.t, err, string(out))
+}
+
+func newESPVolume(t *testing.T) *espVolume {
+	t.Helper()
 
 	dir := t.TempDir()
-	image := filepath.Join(dir, "esp")
-	run := func(name string, args ...string) {
-		out, err := command(name, args...).CombinedOutput()
-		require.NoError(t, err, string(out))
+	v := &espVolume{t: t, contents: map[string][]byte{}, clusters: map[string]int{}}
+	v.media = &media{
+		fsck: "/usr/sbin/fsck.fat", run: filepath.Join(dir, "run"), node: filepath.Join(dir, "esp"), screen: io.Discard, unmount: os.RemoveAll,
+		mount: func(kind string, source string, target string, _ bool) error {
+			for _, name := range []string{espInstalled, espLoader, espSystemd} {
+				path := filepath.Join(target, name)
+				if kind == "tmpfs" || os.MkdirAll(filepath.Dir(path), 0o700) != nil {
+					continue
+				}
+
+				// Damage can lead in circles, or end in half a file.
+				if command("timeout", "5", "mcopy", "-n", "-i", source, "::/"+name, path).Run() != nil {
+					_ = os.Remove(path)
+				}
+			}
+
+			return nil
+		},
 	}
+	v.boot = filepath.Join(v.media.run, "esp")
 
-	require.NoError(t, os.WriteFile(image, nil, 0o600))
-	require.NoError(t, os.Truncate(image, 40<<20))
-	run("/usr/sbin/mkfs.fat", "-F", "32", "-s", "1", image)
-	run("mmd", "-i", image, "::/EFI", "::/EFI/Linux", "::/EFI/BOOT")
+	v.store(nil)
+	v.run("/usr/sbin/mkfs.fat", "-F", "32", "-s", "1", v.node)
+	v.run("mmd", "-i", v.node, "::/EFI", "::/EFI/Linux", "::/EFI/BOOT", "::/EFI/systemd", "::/loader")
 
-	contents, clusters := map[string][]byte{}, map[string]int{}
-
-	for _, name := range []string{installed, loader, written} {
-		contents[name] = make([]byte, 20<<10)
-		_, err := rand.Read(contents[name])
+	write := func(name string, size int) {
+		v.contents[name] = make([]byte, size)
+		_, err := rand.Read(v.contents[name])
 		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "file"), contents[name], 0o600))
-		run("mcopy", "-i", image, filepath.Join(dir, "file"), "::"+name)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "file"), v.contents[name], 0o600))
+		v.run("mcopy", "-i", v.node, filepath.Join(dir, "file"), "::/"+name)
+		v.moments = append(v.moments, v.load())
 	}
 
-	// The volume is empty after its first MiB.
-	load := func() []byte {
-		file, err := os.Open(image)
-		require.NoError(t, err)
+	write(espSort, 6)
+	write(espLoader, 9<<10)
+	write(espSystemd, 9<<10)
+	write(espInstalled, 20<<10)
 
-		defer func() { _ = file.Close() }()
+	v.moments = v.moments[len(v.moments)-1:]
 
-		volume, err := io.ReadAll(io.LimitReader(file, 1<<20))
-		require.NoError(t, err)
+	write(espWritten, 20<<10)
+	v.run("mren", "-i", v.node, "::/"+espWritten, "::/EFI/Linux/ArcaOS_"+versionB+"+3-0.efi")
+	v.moments = append(v.moments, v.load())
 
-		return volume
+	volume := v.moments[1]
+	v.table = int(binary.LittleEndian.Uint16(volume[14:])) * 512
+	v.size = int(binary.LittleEndian.Uint32(volume[36:])) * 512
+	data := v.table + 2*v.size
+
+	for name, content := range v.contents {
+		v.clusters[name] = 2 + (bytes.Index(volume, content)-data)/512
+		v.used = max(v.used, v.clusters[name]+len(content)/512)
 	}
 
-	intact, err := load(), error(nil)
-	table := int(binary.LittleEndian.Uint16(intact[14:])) * 512
-	size := int(binary.LittleEndian.Uint32(intact[36:])) * 512
+	v.folders = []int{data}
 
-	for name, content := range contents {
-		clusters[name] = 2 + (bytes.Index(intact, content[:512])-table-2*size)/512
-	}
-
-	// Each file lies in one piece, so its third block follows its second one.
-	link := func(volume []byte, cluster int, next int) {
-		for _, start := range []int{table, table + size} {
-			binary.LittleEndian.PutUint32(volume[start+4*cluster:], uint32(next)) //nolint:gosec
+	for place := data; place < data+512*v.used; place += 512 {
+		if bytes.HasPrefix(volume[place:], []byte(".          ")) {
+			v.folders = append(v.folders, place)
 		}
 	}
-	m := &media{fsck: "/usr/sbin/fsck.fat"}
-	examine := func(volume []byte) bool {
-		require.NoError(t, os.WriteFile(image, volume, 0o600))
-		require.NoError(t, os.Truncate(image, 40<<20))
 
-		m.damage, err = m.examine(image)
-		require.NoError(t, err)
+	return v
+}
 
-		return m.repairTouches([]string{installed, loader})
+// store writes the start of the volume, which has everything on it. load reads it.
+func (v *espVolume) store(volume []byte) {
+	require.NoError(v.t, os.WriteFile(v.node, volume, 0o600))
+	require.NoError(v.t, os.Truncate(v.node, 40<<20))
+}
+
+func (v *espVolume) load() []byte {
+	file, err := os.Open(v.node)
+	require.NoError(v.t, err)
+
+	defer func() { _ = file.Close() }()
+
+	volume, err := io.ReadAll(io.LimitReader(file, 1<<20))
+	require.NoError(v.t, err)
+
+	return volume
+}
+
+// link gives a block another next one. The files lie in one piece each.
+func (v *espVolume) link(volume []byte, cluster int, next int, tables ...int) {
+	for _, table := range tables {
+		binary.LittleEndian.PutUint32(volume[v.table+table*v.size+4*cluster:], uint32(next)) //nolint:gosec
 	}
-	repaired := func() []byte {
-		_ = command(m.fsck, "-a", image).Run()
+}
 
-		m.damage, err = m.examine(image)
-		require.NoError(t, err)
-		require.Empty(t, m.damage)
+// whole says whether every boot file reads back.
+func (v *espVolume) whole() bool {
+	require.NoError(v.t, v.attach("vfat", v.node, v.boot, false))
 
-		for _, name := range []string{installed, loader} {
-			content, err := command("mcopy", "-i", image, "::"+name, "-").Output()
-			require.NoError(t, err)
-			require.True(t, bytes.Equal(contents[name], content), name)
+	defer func() { require.NoError(v.t, v.detach(v.boot)) }()
+
+	v.kept = v.bootFiles(v.boot, versionA)
+
+	for _, name := range []string{espInstalled, espLoader, espSystemd} {
+		content, _ := os.ReadFile(filepath.Join(v.boot, name))
+		if !bytes.Equal(content, v.contents[name]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// decide returns what the media do about a volume, and proves that no boot file is lost by it, now or at the next start.
+func (v *espVolume) decide(volume []byte, name string) string {
+	v.t.Helper()
+	v.store(volume)
+
+	if !v.whole() {
+		return "lost before"
+	}
+
+	var err error
+
+	v.broken, err = v.examine(v.node)
+	if err != nil {
+		return "refused"
+	}
+
+	found := v.broken
+	err = v.rehearse(&state{version: versionA})
+	require.Empty(v.t, v.mounted)
+	require.True(v.t, bytes.Equal(volume, v.load()), "%s: the check changed the partition", name)
+
+	switch {
+	case err != nil:
+		return "refused"
+	case !found:
+		return "clean"
+	case !v.broken:
+		// The writer adds a boot image, and the new version repairs the partition when it starts.
+		v.run("mcopy", "-D", "o", "-i", v.node, filepath.Join(filepath.Dir(v.node), "file"), "::/EFI/Linux/new.efi")
+		require.True(v.t, v.whole(), "%s: a write without a repair costs a boot file", name)
+		require.NoError(v.t, v.mend(v.node))
+		require.True(v.t, v.whole(), "%s: the next start costs a boot file", name)
+
+		return "written"
+	default:
+		require.NoError(v.t, v.mend(v.node))
+		require.True(v.t, v.whole(), "%s: the repair costs a boot file", name)
+
+		return "repaired"
+	}
+}
+
+// cut returns the volume after a power cut in a repair: only some of the changed sectors are on the disk.
+func cut(before []byte, after []byte, stored func(sector int) bool) []byte {
+	volume := bytes.Clone(before)
+
+	for sector := range len(volume) / 512 {
+		if stored(sector) {
+			copy(volume[sector*512:(sector+1)*512], after[sector*512:])
+		}
+	}
+
+	return volume
+}
+
+func TestMediaRepairLosesNoBootFile(t *testing.T) {
+	t.Parallel()
+
+	v := newESPVolume(t)
+	require.Equal(t, "clean", v.decide(v.moments[1], "intact"))
+
+	for name, test := range map[string]struct {
+		want string
+		harm func(volume []byte)
+	}{
+		// fsck.fat names only the small file here, and frees the blocks of the other one.
+		"a small file runs into the boot loader":    {"refused", func(volume []byte) { v.link(volume, v.clusters[espSort], v.clusters[espLoader]+3, 0, 1) }},
+		"a small file runs into systemd-boot":       {"refused", func(volume []byte) { v.link(volume, v.clusters[espSort], v.clusters[espSystemd]+3, 0, 1) }},
+		"a small file runs into the installed one":  {"refused", func(volume []byte) { v.link(volume, v.clusters[espSort], v.clusters[espInstalled]+3, 0, 1) }},
+		"a small file runs into the new boot image": {"repaired", func(volume []byte) { v.link(volume, v.clusters[espSort], v.clusters[espWritten]+3, 0, 1) }},
+		"a cut chain":             {"lost before", func(volume []byte) { v.link(volume, v.clusters[espInstalled]+1, 0x0fffffff, 0, 1) }},
+		"a folder that is none":   {"lost before", func(volume []byte) { volume[bytes.Index(volume, []byte("LINUX      \x10"))+11] = 0x20 }},
+		"a chain into a stranger": {"lost before", func(volume []byte) { v.link(volume, v.clusters[espLoader]+1, v.clusters[espWritten]+2, 0, 1) }},
+		"not closed":              {"written", func(volume []byte) { volume[65] |= 1 }},
+		"blocks of no file":       {"repaired", func(volume []byte) { v.link(volume, v.used+9, 0x0fffffff, 0, 1) }},
+		"a half file":             {"repaired", func(volume []byte) { v.link(volume, v.clusters[espWritten]+1, 0x0fffffff, 0, 1) }},
+		"a free block":            {"repaired", func(volume []byte) { v.link(volume, v.clusters[espWritten]+1, 0, 0, 1) }},
+		"a lost second table":     {"repaired", func(volume []byte) { v.link(volume, v.clusters[espWritten], 0, 1) }},
+	} {
+		volume := bytes.Clone(v.moments[1])
+		test.harm(volume)
+		require.Equal(t, test.want, v.decide(volume, name), name)
+
+		if test.want != "repaired" {
+			continue
 		}
 
-		return load()
-	}
-
-	require.False(t, examine(intact))
-	require.Empty(t, m.damage)
-
-	for name, harm := range map[string]func(volume []byte){
-		"a cut chain":             func(volume []byte) { link(volume, clusters[installed]+1, 0x0fffffff) },
-		"a free block":            func(volume []byte) { link(volume, clusters[loader]+1, 0) },
-		"a block of two files":    func(volume []byte) { link(volume, clusters[written]+1, clusters[installed]+2) },
-		"a folder that is none":   func(volume []byte) { volume[bytes.Index(volume, []byte("LINUX      \x10"))+11] = 0x20 },
-		"a chain into a stranger": func(volume []byte) { link(volume, clusters[loader]+1, clusters[written]+2) },
-	} {
-		volume := bytes.Clone(intact)
-		harm(volume)
-		require.True(t, examine(volume), "%s: %s", name, m.damage)
-	}
-
-	for name, harm := range map[string]func(volume []byte){
-		"not closed":          func(volume []byte) { volume[65] |= 1 },
-		"a half file":         func(volume []byte) { link(volume, clusters[written]+1, 0x0fffffff) },
-		"a free block":        func(volume []byte) { link(volume, clusters[written]+1, 0) },
-		"a lost second table": func(volume []byte) { binary.LittleEndian.PutUint32(volume[table+size+4*clusters[written]:], 0) },
-	} {
-		volume := bytes.Clone(intact)
-		volume[65] |= 1
-		harm(volume)
-		require.False(t, examine(volume), "%s: %s", name, m.damage)
-		require.NotEmpty(t, m.damage, name)
-
-		after := repaired()
-		sectors := []int{}
+		// A power cut after any sector of the repair, in both orders. The media start again and come to an end.
+		after := v.load()
 
 		for sector := range len(volume) / 512 {
-			if !bytes.Equal(volume[sector*512:(sector+1)*512], after[sector*512:(sector+1)*512]) {
-				sectors = append(sectors, sector)
-			}
-		}
-
-		require.NotEmpty(t, sectors, name)
-
-		// Whatever the order in which the disk stored them.
-		for range 2 {
-			cut := bytes.Clone(volume)
-
-			for _, sector := range sectors {
-				copy(cut[sector*512:], after[sector*512:(sector+1)*512])
-				require.False(t, examine(cut), "%s, cut at sector %d: %s", name, sector, m.damage)
-				repaired()
+			if bytes.Equal(volume[sector*512:(sector+1)*512], after[sector*512:(sector+1)*512]) {
+				continue
 			}
 
-			slices.Reverse(sectors)
+			for _, half := range [][]byte{
+				cut(volume, after, func(s int) bool { return s <= sector }), cut(volume, after, func(s int) bool { return s >= sector }),
+			} {
+				require.Contains(t, []string{"clean", "written", "repaired"}, v.decide(half, name), "%s, cut at sector %d", name, sector)
+			}
 		}
 	}
 }
 
-// A repair or a write that changes the installed boot image must never be followed by the promise that it starts again.
-func TestMediaPromisesOnlyWhatTheyReadBack(t *testing.T) {
+// Damage that nobody thought of.
+func TestMediaRepairLosesNoBootFileAtRandom(t *testing.T) {
 	t.Parallel()
 
-	damage := func(f *mediaFixture) string {
-		return "printf x | dd of=" + f.file(versionA+".efi") + " bs=1 seek=1100 conv=notrunc status=none"
+	v := newESPVolume(t)
+	seedNano := time.Now().UnixNano()
+	random := mathrand.New(mathrand.NewPCG(uint64(seedNano), 0)) //nolint:gosec
+	count := map[string]int{}
+
+	for round := range randomVolumes {
+		volume := bytes.Clone(v.moments[random.IntN(len(v.moments))])
+
+		for range 1 + random.IntN(2) {
+			tables := [][]int{{0}, {1}, {0, 1}, {0, 1}}[random.IntN(4)]
+
+			switch random.IntN(5) {
+			case 0:
+				volume[v.table+tables[0]*v.size+random.IntN(4*v.used)] = byte(random.IntN(256)) //nolint:gosec
+			case 1:
+				next := []int{0, 1, 0x0ffffff7, 0x0fffffff, 2 + random.IntN(v.used), 2 + random.IntN(v.used), 0x0abcdef0}[random.IntN(7)]
+				strangers := []int{v.clusters[espSort], v.clusters[espWritten] + random.IntN(40), random.IntN(v.used + 2)}
+				v.link(volume, strangers[random.IntN(3)], next, tables...)
+			case 2:
+				volume[v.folders[random.IntN(len(v.folders))]+random.IntN(512)] = byte(random.IntN(256)) //nolint:gosec
+			case 3:
+				clear(volume[v.folders[random.IntN(len(v.folders))]:][:512])
+			default:
+				// Sectors of another moment, as after a power cut.
+				volume = cut(volume, v.moments[random.IntN(len(v.moments))], func(int) bool { return random.IntN(2) == 0 })
+			}
+		}
+
+		name := fmt.Sprintf("round %d of seed %d", round, seedNano)
+		result := v.decide(volume, name)
+		count[result]++
+
+		if result == "repaired" {
+			v.store(cut(volume, v.load(), func(int) bool { return random.IntN(2) == 0 }))
+			require.True(t, v.whole(), "%s: a cut in the repair costs a boot file", name)
+		}
 	}
 
-	f := newMediaFixture(t)
-	f.script(filepath.Join(f.dir, "fsck"), `[ "$1" = -n ] && { echo 'Dirty bit is set.'; exit 1; }; `+damage(f))
-	f.refused(kindState, f.upgrade())
-	require.NoFileExists(t, f.calls)
-	require.Equal(t, []string{versionA + ".efi"}, f.images())
-
-	f = newMediaFixture(t)
-	f.writer(damage(f))
-
-	err := f.upgrade()
-	require.ErrorContains(t, err, "no way back")
-	require.NotContains(t, f.screen.String(), "DONE")
-	require.Equal(t, []string{versionA + ".efi", versionB + "+3-0.efi"}, f.images())
+	t.Log(seedNano, count)
+	require.Greater(t, count["repaired"], randomVolumes/20)
 }
 
 // The TPM can open a volume without looking at the policy key of a version.
@@ -811,6 +1122,7 @@ func TestMediaTakesTestKeysOnlyWhenAsked(t *testing.T) {
 	require.Contains(t, f.screen.String(), "TEST KEYS")
 }
 
+// An owner of a remote server may never see the screen, so its text is also on the boot partition.
 func TestMediaLeavesItsReport(t *testing.T) {
 	t.Parallel()
 
@@ -838,7 +1150,7 @@ func TestMediaLeavesItsReport(t *testing.T) {
 
 	// A damaged volume is not written to.
 	require.NoError(t, os.Remove(report))
-	f.script(f.media.fsck, `printf '/EFI/Linux/old.efi\n  Contains a free cluster (5).\n'; exit 1`)
+	f.spoil(2000)
 
 	f.settings["start"], f.settings["channel"] = "check", "stable"
 	require.NoError(t, f.upgrade(), f.screen)

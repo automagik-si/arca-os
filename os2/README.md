@@ -554,9 +554,9 @@ They are never written and never unlocked. The whole release is read into memory
 checked before the first write, and the medium is not needed any more from then on.
 
 The installed version is the way back, so the media prove that it can still start before
-they write anything: they read its boot image and the boot loader in full and compare them
+they write anything: they read its boot image and the boot loaders in full and compare them
 with their signatures, and check every block of its system. After the last write they read
-that boot image from the disk again. Only then do they say that it starts again if the new
+these files from the disk again. Only then do they say that it starts again if the new
 version fails.
 
 Make a backup of the virtual machines first, as before every change to a server. A version
@@ -574,7 +574,8 @@ restart with every try.
    server as a virtual CD.
 2. Choose the medium for the next start only, in the boot menu of the server. With
    `start=check` it says what it found and what it would do, and writes only its report.
-   It repairs nothing.
+   It repairs nothing. When the boot partition needs a repair, it says so on the screen
+   only, and leaves no report.
    The virtual machines are off during this time. Step 3 checks the same things again, so
    leave this one out where every restart counts.
 3. Make the media again with `start=auto`, or without `start` if somebody is at the screen
@@ -615,7 +616,7 @@ expected:
 - the partitions, their names or their types are not those of Arca OS 2,
 - the installed version or the boot loader is damaged, or the version was never confirmed, so
   there would be no way back,
-- the boot partition needs a repair that would touch them,
+- the boot partition needs a repair that would cost one of them,
 - the profile is another one: TPM or not, Secure Boot or not,
 - the TPM would not open the data for this release, because another key signed it,
 - the release is damaged, not signed by a key of the image, or older than the installed one,
@@ -624,14 +625,27 @@ expected:
 
 A power cut at any point leaves the old version startable. Start the media again to go on.
 
-Such a cut can leave a half file on the boot partition, and an older image never repairs it.
-So the media do, under this rule:
+Such a cut can also leave damage on the boot partition, and an older image never repairs
+it. The media treat it by this rule:
 
 1. They first only look, with `fsck.fat -n`.
-2. If a repair would touch the installed boot image, the boot loader or one of their folders,
-   they stop and change nothing.
-3. Otherwise they repair last, after every other check has passed, and then compare the
-   installed boot image byte for byte with what they read before. Only then do they write.
+2. If that finds anything, they copy the boot partition into memory and repair the copy.
+   Then they compare every file there that can start the machine byte for byte with the
+   partition: all boot loaders and the installed boot image. If one is missing or differs,
+   if damage remains, or if there is no memory for the copy, they stop and change nothing.
+   What `fsck.fat` says is not enough to decide this, since it does not name every file that
+   a repair harms.
+3. If the repair changed only marks in the header of the copy, such as "not closed", the
+   partition itself is not repaired. Every other damage has to be repaired before a write,
+   because a file with a wrong chain can share its blocks with the new boot image.
+4. The partition itself is repaired last, after every other check has passed. The same files
+   are compared again after that, and once more after the last write.
+
+An installed version checks the boot partition at each start too, so damage that the media
+left alone would be repaired there without this comparison.
+
+If the media stop because the installed boot image is damaged, and the machine still starts
+from its disk, update it through Arca instead. That writes a new boot image.
 
 The media need no boot entry in the firmware and make none.
 
@@ -766,7 +780,10 @@ perimeter, the Firecracker helper and the microVM boot files: right before the r
 fault that is on this list. Otherwise a machine with such a fault could never take the
 version that repairs it. A name keeps its meaning in every later version. If the list is
 not finished in 30 seconds, it ends with `unlisted`, which stands for every fault. A
-record without a list, such as one from rescue media, excuses nothing.
+record without a list excuses nothing. The rescue media cannot run the checks of the
+installed version, so they write `unlisted`: a machine with an old fault takes its repair,
+and only Arca and the network decide whether the new version stays. Look at the health of
+the machine after such an upgrade.
 
 Arca's socket is the exception. It is always asked for, even where Arca did not answer
 before the restart, because it is the only way to the next update. If Arca answered

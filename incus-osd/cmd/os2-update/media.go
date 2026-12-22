@@ -52,9 +52,9 @@ type media struct {
 	// node is the boot partition of the disk, once it was recognized. told is what the screen has shown.
 	node string
 	told bytes.Buffer
-	// damage is what a check of the boot partition found, and kept the digest of the installed version's boot image.
-	damage string
-	kept   string
+	// broken is set while the boot partition needs a repair, and kept has the digest of each file that starts this machine.
+	broken bool
+	kept   map[string]string
 	// again is set when the disk already had this version, so a restart could lead back here for ever.
 	again bool
 }
@@ -100,8 +100,7 @@ func quiet() {
 
 // report leaves what the screen shows on the boot partition too, for an owner who was not there to see it.
 func (m *media) report() {
-	// Nothing is written to a partition with a damaged file, unless an upgrade has repaired it.
-	if m.node == "" || len(m.broken()) > 0 {
+	if m.node == "" || m.broken {
 		return
 	}
 
@@ -132,14 +131,29 @@ func (m *media) start() int {
 	quiet()
 	m.sayf("\nARCA OS 2 UPGRADE\nNothing on the disks changes before all checks have passed.\n")
 
+	action, wait := m.finish(m.upgrade())
+	m.report()
+	m.eject()
+	m.sayf("Remove the medium. The machine does a %s in %s.", action, wait)
+	time.Sleep(wait)
+
+	err = command(m.systemctl, "--no-block", action).Run()
+	if err != nil {
+		_ = command(m.systemctl, "--force", "--force", action).Run()
+	}
+
+	return 0
+}
+
+// finish says how the start of the medium ended, and what the machine does after which time.
+func (m *media) finish(err error) (string, time.Duration) {
 	action, wait := "reboot", 30*time.Second
 
-	want, err := m.readSettings()
-	if err == nil && want.powerOff {
+	want, unread := m.readSettings()
+	if unread == nil && want.powerOff {
 		action = "poweroff"
 	}
 
-	err = m.upgrade()
 	if err != nil {
 		m.sayf("\nSTOPPED: %v.", err)
 
@@ -153,17 +167,7 @@ func (m *media) start() int {
 		m.sayf("The machine would start from this medium again and again, so it switches off. Remove the medium and switch it on.")
 	}
 
-	m.report()
-	m.eject()
-	m.sayf("Remove the medium. The machine does a %s in %s.", action, wait)
-	time.Sleep(wait)
-
-	err = command(m.systemctl, "--no-block", action).Run()
-	if err != nil {
-		_ = command(m.systemctl, "--force", "--force", action).Run()
-	}
-
-	return 0
+	return action, wait
 }
 
 func listen(path string, answers chan<- string) {
@@ -440,8 +444,8 @@ func (m *media) fits(before *state, want mediaRequest, image string) error {
 		return err
 	}
 
-	if !m.unchanged(before) {
-		return fail(kindState, "the boot image of the installed version %s is not what it was during the checks", before.version)
+	if !m.unchanged(m.boot, before) {
+		return fail(kindState, "the boot files of the installed version %s are not what they were during the checks", before.version)
 	}
 
 	now, err := m.read()
@@ -477,7 +481,8 @@ func (m *media) arm(before *state, want mediaRequest) error {
 		probes = append(probes, probe{Kind: "network"})
 	}
 
-	record, err := json.Marshal(trial{attempt: attempt{Version: want.version, Digest: want.digest}, Probes: probes})
+	// The health checks of the installed version cannot run here, so nobody knows which of them fail already.
+	record, err := json.Marshal(trial{attempt: attempt{Version: want.version, Digest: want.digest}, Probes: probes, Faults: []string{unlisted}})
 	if err != nil {
 		return err
 	}
@@ -499,8 +504,8 @@ func (m *media) arm(before *state, want mediaRequest) error {
 		return err
 	}
 
-	if !m.unchanged(before) {
-		return fail(kindInternal, "version %s is written and starts next, but the boot image of version %s was damaged on the way: there is no way back", want.version, before.version)
+	if !m.unchanged(m.boot, before) {
+		return fail(kindInternal, "version %s is written and starts next, but the boot files of version %s were damaged on the way: there may be no way back", want.version, before.version)
 	}
 
 	m.sayf("\nDONE. Version %s starts next. If it does not work after %d starts, version %s starts again.", want.version, tries, before.version)

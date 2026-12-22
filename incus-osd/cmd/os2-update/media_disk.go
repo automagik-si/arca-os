@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/foxboron/go-uefi/authenticode"
+	"golang.org/x/sys/unix"
 
 	"github.com/lxc/incus-os/incus-osd/internal/util"
 )
@@ -221,7 +224,7 @@ func (m *media) open(disk string) (*state, error) {
 	m.records = filepath.Join(m.run, "records")
 	m.disk, m.cmdline, m.osRelease = filepath.Join(m.run, "disk"), filepath.Join(m.run, "cmdline"), filepath.Join(m.run, "os-release")
 
-	m.damage, err = m.examine(table[0].Node)
+	m.broken, err = m.examine(table[0].Node)
 	if err != nil {
 		return nil, err
 	}
@@ -347,72 +350,78 @@ var bootLoaders = []string{"EFI/BOOT/BOOTX64.EFI", "EFI/systemd/systemd-bootx64.
 func (m *media) startable(s *state) error {
 	const lost = ", so there would be no way back"
 
-	image := filepath.Join(m.esp, s.entry(s.version).file)
+	m.kept = m.bootFiles(m.boot, s.version)
 
-	err := undamaged(image)
-	if err != nil {
-		return fail(kindState, "the boot image of the installed version %s is damaged"+lost, s.version)
+	image := s.entry(s.version).file
+	if undamaged(filepath.Join(m.esp, image)) != nil || m.kept["EFI/Linux/"+image] == "" {
+		return fail(kindState, "the boot image of the installed version %s is damaged"+lost+
+			". If the machine still starts from its disk, update it through Arca instead, which writes a new one", s.version)
 	}
 
-	m.kept, err = digestOf(image)
-	if err != nil {
-		return err
-	}
-
-	needed := []string{"/EFI/Linux/" + filepath.Base(image)}
+	loaders := 0
 
 	for _, name := range bootLoaders {
 		loader := filepath.Join(m.boot, name)
 
-		_, err = os.Stat(loader)
+		_, err := os.Stat(loader)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 
-		err = undamaged(loader)
-		if err != nil {
+		if undamaged(loader) != nil || m.kept[name] == "" {
 			return fail(kindState, "the boot loader %s on the disk is damaged"+lost, name)
 		}
 
-		needed = append(needed, "/"+name)
+		loaders++
 	}
 
-	if len(needed) == 1 {
+	if loaders == 0 {
 		return fail(kindState, "the disk has no boot loader"+lost)
 	}
 
-	if m.repairTouches(needed) {
-		return fail(kindState, "the boot partition is damaged where it holds the installed version %s, and a repair could cost the way back", s.version)
-	}
-
-	err = m.intact(s.running)
+	err := m.intact(s.running)
 	if err != nil {
 		return fail(kindState, "the installed version %s is damaged"+lost, s.version)
 	}
 
-	return nil
+	return m.rehearse(s)
 }
 
-// broken lists the files and folders, in lower case, that a repair of the boot partition would change. fsck.fat starts the
-// line of each with its path, and joins two that share a block with "and".
-func (m *media) broken() []string {
-	names := []string{}
+// bootFiles returns the digest of each file that can start this machine: every boot loader, wherever it lies, and the boot
+// image of the installed version. The media replace the other boot images.
+func (*media) bootFiles(root string, version string) map[string]string {
+	files := map[string]string{}
 
-	for line := range strings.Lines(m.damage) {
-		name := strings.TrimSpace(line)
-		if strings.HasPrefix(name, "/") {
-			names = append(names, strings.TrimSuffix(strings.ToLower(strings.TrimSpace(strings.TrimSuffix(name, " and"))), "/"))
+	for _, pattern := range []string{"EFI/*/*", "EFI/*/*/*"} {
+		found, _ := filepath.Glob(filepath.Join(root, pattern))
+
+		for _, path := range found {
+			name := strings.TrimPrefix(path, root+"/")
+			if strings.HasPrefix(name, "EFI/Linux/") && name != "EFI/Linux/ArcaOS_"+version+".efi" {
+				continue
+			}
+
+			digest, err := digestOf(path)
+			if err == nil {
+				files[name] = digest
+			}
 		}
 	}
 
-	return names
+	return files
 }
 
-// repairTouches says whether a repair would change one of these files or a folder that leads to it.
-func (m *media) repairTouches(files []string) bool {
-	return slices.ContainsFunc(m.broken(), func(name string) bool {
-		return slices.ContainsFunc(files, func(file string) bool { return strings.HasPrefix(strings.ToLower(file)+"/", name+"/") })
-	})
+// unchanged says whether each file that can start this machine is byte for byte what it was before the first write.
+func (m *media) unchanged(root string, s *state) bool {
+	now := m.bootFiles(root, s.version)
+
+	for name, digest := range m.kept {
+		if now[name] != digest {
+			return false
+		}
+	}
+
+	return len(m.kept) > 0
 }
 
 // undamaged proves that a boot file is as it was signed. The certificate comes from the file itself, so this finds damage
@@ -452,13 +461,6 @@ func undamaged(path string) error {
 	return fmt.Errorf("no signature of %s fits its content", filepath.Base(path))
 }
 
-// unchanged says whether the boot image of the installed version is byte for byte what it was before the first write.
-func (m *media) unchanged(s *state) bool {
-	now, err := digestOf(filepath.Join(m.esp, "ArcaOS_"+s.version+".efi"))
-
-	return err == nil && now == m.kept
-}
-
 // intact compares every block of a slot with the root hash in its partition IDs.
 func (m *media) intact(s slot) error {
 	hash := strings.ReplaceAll(s.data.UUID+s.verity.UUID, "-", "")
@@ -471,25 +473,184 @@ func (m *media) intact(s slot) error {
 	return command(m.veritysetup, "verify", s.data.Node, s.verity.Node, hash).Run()
 }
 
-// examine returns what fsck.fat finds on the boot partition, without changing it. Nothing is an intact one.
-func (m *media) examine(node string) (string, error) {
-	out, err := command(m.fsck, "-n", node).Output()
+// examine says whether fsck.fat finds anything on a boot partition, without changing it.
+func (m *media) examine(node string) (bool, error) {
+	err := command(m.fsck, "-n", node).Run()
 
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
-		return string(out), nil
+		return true, nil
 	}
 
 	if err != nil {
-		return "", fail(kindState, "the boot partition cannot be checked")
+		return true, fail(kindState, "the boot partition cannot be checked")
 	}
 
-	return "", nil
+	return false, nil
 }
 
-// repair mends what examine found. An image before this one never does it, so a power cut would lock the media out.
+// mend repairs a boot partition until the check finds nothing: what one pass frees can be missing in a file before it.
+func (m *media) mend(node string) error {
+	for range 5 {
+		err := command(m.fsck, "-a", node).Run()
+
+		var exit *exec.ExitError
+		if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) {
+			break
+		}
+
+		found, err := m.examine(node)
+		if err == nil && !found {
+			return nil
+		}
+	}
+
+	return fail(kindState, "the boot partition is damaged and cannot be repaired")
+}
+
+// rehearse makes the repair on a copy in memory first and looks at the result. What fsck.fat says does not name every file
+// that it harms: when the chain of one file runs on into another, it frees the blocks behind it, whoever owns them.
+// A version that is installed repairs the partition at its start, so damage that is left alone gets there as well.
+func (m *media) rehearse(s *state) (err error) {
+	if !m.broken {
+		return nil
+	}
+
+	memory, result := filepath.Join(m.run, "copy"), filepath.Join(m.run, "repaired")
+
+	err = m.attach("tmpfs", "tmpfs", memory, true)
+	if err != nil {
+		return err
+	}
+
+	defer func() { err = errors.Join(err, m.detach(memory)) }()
+
+	volume := filepath.Join(memory, "esp")
+
+	err = copyVolume(m.node, volume)
+	if errors.Is(err, unix.ENOSPC) {
+		return fail(kindState, "the boot partition is damaged, and this machine has too little free memory to try the repair on a copy first")
+	}
+
+	if err != nil {
+		return fail(kindState, "the boot partition cannot be read")
+	}
+
+	err = m.mend(volume)
+	if err != nil {
+		return err
+	}
+
+	m.broken, err = mustRepair(m.node, volume)
+	if err != nil || !m.broken {
+		return err
+	}
+
+	err = m.attach("loop", volume, result, false)
+	if err != nil {
+		return err
+	}
+
+	defer func() { err = errors.Join(err, m.detach(result)) }()
+
+	if !m.unchanged(result, s) {
+		return fail(kindState, "the boot partition is damaged, and on a copy the repair destroyed a file that the installed version %s needs to start", s.version)
+	}
+
+	m.sayf("The boot partition is damaged. On a copy in memory the repair kept every file that starts this machine.")
+
+	return nil
+}
+
+// copyVolume copies a partition into a file, without the blocks that hold only zeros.
+func copyVolume(from string, to string) error {
+	source, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = source.Close() }()
+
+	target, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = target.Close() }()
+
+	block, empty := make([]byte, 64<<10), make([]byte, 64<<10)
+
+	for offset := int64(0); ; {
+		n, err := io.ReadFull(source, block)
+		if n > 0 && !bytes.Equal(block[:n], empty[:n]) {
+			_, failed := target.WriteAt(block[:n], offset)
+			if failed != nil {
+				return failed
+			}
+		}
+
+		offset += int64(n)
+
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return target.Truncate(offset)
+		}
+
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// mustRepair compares a volume with its repaired copy. Marks in the header, such as "not closed", need no repair before a
+// write. Everything behind it does: a wrong chain can share its blocks with the next file, and the kernel stops writing when
+// it meets one.
+func mustRepair(before string, after string) (bool, error) {
+	was, err := os.Open(before)
+	if err != nil {
+		return true, err
+	}
+
+	defer func() { _ = was.Close() }()
+
+	is, err := os.Open(after)
+	if err != nil {
+		return true, err
+	}
+
+	defer func() { _ = is.Close() }()
+
+	start := make([]byte, 512)
+
+	_, err = was.ReadAt(start, 0)
+	if err != nil {
+		return true, err
+	}
+
+	header := int64(binary.LittleEndian.Uint16(start[11:])) * int64(binary.LittleEndian.Uint16(start[14:]))
+	old, repaired := make([]byte, 64<<10), make([]byte, 64<<10)
+
+	for offset := header; ; {
+		n, err := was.ReadAt(old, offset)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return true, err
+		}
+
+		if n == 0 {
+			return false, nil
+		}
+
+		_, err = is.ReadAt(repaired[:n], offset)
+		if err != nil || !bytes.Equal(old[:n], repaired[:n]) {
+			return true, err
+		}
+
+		offset += int64(n)
+	}
+}
+
+// repair does on the disk what the copy has shown to be harmless.
 func (m *media) repair() error {
-	if m.damage == "" {
+	if !m.broken {
 		return nil
 	}
 
@@ -498,16 +659,14 @@ func (m *media) repair() error {
 		return err
 	}
 
-	m.sayf("Repairing the boot partition, which was not closed properly.")
+	m.sayf("Repairing the boot partition.")
 
-	var exit *exec.ExitError
-
-	err = command(m.fsck, "-a", m.node).Run()
-	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) {
-		return fail(kindState, "the boot partition cannot be repaired")
+	err = m.mend(m.node)
+	if err != nil {
+		return err
 	}
 
-	m.damage = ""
+	m.broken = false
 
 	return nil
 }
@@ -570,8 +729,12 @@ func mountVolume(kind string, source string, target string, write bool) error {
 		options = "rw,nosuid,nodev,noexec"
 	}
 
-	if kind == "tmpfs" {
+	switch kind {
+	case "tmpfs":
 		options += ",mode=0700,size=80%"
+	case "loop":
+		kind, options = "vfat", options+",loop"
+	default:
 	}
 
 	out, err := command("mount", "-t", kind, "-o", options, source, target).CombinedOutput()

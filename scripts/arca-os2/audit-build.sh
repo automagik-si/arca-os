@@ -47,6 +47,8 @@ objcopy -O binary --only-section=.initrd "$build/$prefix.efi" "$audit_tmp/uki-in
 python3 "$here/audit-artifacts.py" initrd "$audit_tmp/uki-initrd" "$build/$prefix.initrd" "$initrd" "$modules_initrd"
 zstd -dc "$modules_initrd" | cpio --quiet -it |
     sed -nE 's|.*/([^/]+)\.ko(\..*)?$|\1|p' | tr '-' '_' | sort -u >"$build/initrd-modules.txt"
+# Rescue media look at a repaired copy of the boot partition before they repair it.
+grep -qx loop "$build/initrd-modules.txt" || die 'missing initrd module loop'
 mkdir "$audit_tmp/modules"
 zstd -dc "$modules_initrd" | (cd "$audit_tmp/modules" && cpio --quiet -idm --no-absolute-filenames)
 : >"$build/enterprise-drivers.txt"
