@@ -93,6 +93,49 @@ for var in PK KEK DB DBX; do extract_esl "$ca/files/$var.auth" "$tmp/$var.esl"; 
 cmp DBX.esl "$revocations"
 pass 'production tree, permissions, SKIs and EFI variables'
 
+mapfile -t issued < <(find "$ca" -name '*.crt' ! -name 'ms-uefi-*' ! -name 'extra-db-*')
+[ "${#issued[@]}" = 11 ] || fail "expected 11 issued certificates, found ${#issued[@]}"
+for cert in "${issued[@]}"; do
+	[ "$(openssl x509 -in "$cert" -noout -enddate -dateopt iso_8601)" = 'notAfter=2049-12-31 23:59:59Z' ] \
+		|| fail "wrong end date: $cert"
+	[ "$(openssl asn1parse -in "$cert" | grep -c UTCTIME)" = 2 ] || fail "a date is not in the two-digit form: $cert"
+done
+pass 'every certificate ends on 2049-12-31'
+
+# A CA of the past, and two on either side of the day the warning starts.
+dated_ca() {
+	local dir=$1 from=$2 until=$3
+	sed "s/-not_after \"\$end\"/-not_before $from -not_after $until/" "$provision" > "${provision%.sh}-dated.sh"
+	chmod +x "${provision%.sh}-dated.sh"
+	runs "${provision%.sh}-dated.sh" --ca-dir "$dir" --dbx-esl "$revocations"
+	cp "$dir/FINGERPRINTS" "$dir.pin"
+}
+dated_check() { "$inject" --check --ca-dir "$1" --expect-fingerprints "$1.pin"; }
+warning='WARNING: the certificates of the production CA end'
+dated_ca "$tmp/past" 20200101000000Z 20240131235959Z
+runs dated_check "$tmp/past"
+grep -Fq "${warning}ed on 2024-01-31" "$tmp/output" || fail 'no warning after the end'
+dated_ca "$tmp/soon" 20200101000000Z "$(date -u -d '+729 days' +%Y%m%d%H%M%SZ)"
+runs dated_check "$tmp/soon"
+grep -Fq "$warning on $(date -u -d '+729 days' +%Y-%m-%d)" "$tmp/output" || fail 'no warning two years before the end'
+dated_ca "$tmp/later" 20200101000000Z "$(date -u -d '+733 days' +%Y%m%d%H%M%SZ)"
+runs dated_check "$tmp/later"
+! grep -Fq WARNING "$tmp/output" || fail 'a warning more than two years before the end'
+
+# Every other check stays strict after the end.
+refused 'trusted FINGERPRINTS does not match' "$inject" --check --ca-dir "$tmp/past" --expect-fingerprints "$tmp/soon.pin"
+mv "$tmp/past/certs/secureboot-DB-1-R1.key" plain.key
+cp "$tmp/soon/certs/secureboot-DB-1-R1.key" "$tmp/past/certs/"
+refused 'private key does not match its certificate' dated_check "$tmp/past"
+mv plain.key "$tmp/past/certs/secureboot-DB-1-R1.key"
+# The same key and name from another Root CA. No pin holds the Hotfix CA, so only its chain gives it away.
+printf '%s\n' 'subjectKeyIdentifier = hash' 'basicConstraints = critical, CA:true' > strange.conf
+openssl req -new -key "$tmp/past/certs/cas/hotfix-E1.key" -subj '/CN=Arca OS - Hotfix E1/O=Arca OS' -out strange.csr
+openssl x509 -req -in strange.csr -extfile strange.conf -CA "$tmp/soon/files/root-E1.crt" -CAkey "$tmp/soon/certs/cas/root-E1.key" \
+	-set_serial 7 -not_after 20491231235959Z -out "$tmp/past/files/hotfix-E1.crt" 2>/dev/null
+refused 'verify failed' dated_check "$tmp/past"
+pass 'the end date warns and never stops a build, and every other check stays strict after it'
+
 for cert in "$ca/files/secureboot-DB-1-R1.crt" "$ca/files/secureboot-DB-2-R1.crt" "$ms_2011" "$ms_2023" "$extra"; do
 	openssl x509 -in "$cert" -outform DER -out "$tmp/cert.der"
 	python3 -c 'from pathlib import Path; assert Path("cert.der").read_bytes() in Path("DB.esl").read_bytes()'

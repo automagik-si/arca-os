@@ -2,6 +2,7 @@
 """Validate the certificate inventory and UEFI variables used by the production CA."""
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import hashlib
 from pathlib import Path
 import re
@@ -174,6 +175,23 @@ def dbx_metadata(esl):
     return b"" if esl else b"dbx_mode=empty_opt_in\n"
 
 
+def warn_before_end(files):
+    """Warn from two years before the first certificate ends. Arca OS 2 never checks the date, so it stops no build."""
+    ends = [openssl("x509", "-in", files / f"{name}.crt", "-noout", "-enddate", "-dateopt", "iso_8601").decode()
+            for name in ARCA_CERTS]
+    end = min(datetime.fromisoformat(line.strip().removeprefix("notAfter=")) for line in ends)
+    now = datetime.now(timezone.utc)
+    if end - now > timedelta(days=731):
+        return
+    stars = "*" * 78
+    print(f"""{stars}
+WARNING: the certificates of the production CA {"end" if end > now else "ended"} on {end:%Y-%m-%d}.
+The build goes on. Machines with Arca OS 2 do not check this date, so they still
+start and take updates. Do not give them a new CA because of it: they would refuse
+the next update. See "The end date" in doc/reference/arca-secure-boot.md.
+{stars}""", file=sys.stderr)
+
+
 def check_bundle(bundle, certs, db_names, fingerprints, skis, expected_pin):
     files = bundle / "files"
     if skis != (files / "production-cert-subject-key-ids.txt").read_bytes():
@@ -190,8 +208,8 @@ def check_bundle(bundle, certs, db_names, fingerprints, skis, expected_pin):
 
     root = files / "root-E1.crt"
     secureboot = files / "secureboot-E1.crt"
-    openssl("verify", "-trusted", root, *(files / f"{name}.crt" for name in CAS))
-    openssl("verify", "-trusted", root, "-untrusted", secureboot, "-purpose", "sslserver",
+    openssl("verify", "-no_check_time", "-trusted", root, *(files / f"{name}.crt" for name in CAS))
+    openssl("verify", "-no_check_time", "-trusted", root, "-untrusted", secureboot, "-purpose", "sslserver",
             *(files / f"{name}.crt" for name in (PK, *KEKS, *DB_KEYS)))
 
     key = bundle / "certs" / f"{DB_KEYS[0]}.key"
@@ -216,6 +234,7 @@ def check_bundle(bundle, certs, db_names, fingerprints, skis, expected_pin):
         raise ValueError("FINGERPRINTS does not match the production certificate inventory and DBX mode")
     if expected_pin is not None and fingerprints != expected_pin.read_bytes():
         raise ValueError("trusted FINGERPRINTS does not match the production CA and DBX mode")
+    warn_before_end(files)
 
 
 def prepare_bundle(bundle, certs, db_names, fingerprints, skis, source, allow_empty_dbx):

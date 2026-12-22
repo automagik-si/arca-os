@@ -13,6 +13,8 @@ allow_empty_dbx=false
 extra_db=()
 force=false
 owner=433f8160-9ab6-4407-8e38-12d70e1d54e5
+# The last year that X.509 writes with two digits, which every firmware reads.
+end=20491231235959Z
 
 usage() {
 	cat <<'EOF'
@@ -62,6 +64,8 @@ for tool in openssl python3 cert-to-efi-sig-list sign-efi-sig-list; do
 	command -v "$tool" >/dev/null || die "$tool is not on PATH (EFI tools are provided by efitools)"
 done
 
+[[ $(openssl req -help 2>&1) == *-not_after* ]] || die "OpenSSL 3.4 or newer is required (Debian 13 has it)"
+
 [[ $org != *[[:cntrl:]]* ]] || die "organization contains a control character"
 subject_org=${org//\\/\\\\}
 subject_org=${subject_org//\//\\/}
@@ -108,13 +112,13 @@ issue() {
 	local subject="/CN=$subject_org - $label/O=$subject_org"
 	if [ "$name" = "$issuer" ]; then
 		openssl req -new -x509 -config "$config" -extensions "$extensions" -subj "$subject" \
-			"$digest" -key "$key" -days 3650 -set_serial "0x$serial" -out "$out"
+			"$digest" -key "$key" -not_after "$end" -set_serial "0x$serial" -out "$out"
 	else
 		openssl req -new -config "$config" "$digest" -key "$key" -subj "$subject" -out "$stage/request.csr"
 		issuer_key=$keys/cas/$issuer.key
 		openssl x509 -req -in "$stage/request.csr" -extfile "$config" -extensions "$extensions" \
 			"$digest" -CA "$files/$issuer.crt" -CAkey "$issuer_key" \
-			-days 3650 -set_serial "0x$serial" -out "$out"
+			-not_after "$end" -set_serial "0x$serial" -out "$out"
 	fi
 }
 
