@@ -9,6 +9,8 @@ minimum_gib=288
 say() { printf '%s\n' "$@"; }
 
 stop() {
+    umount /esp 2>/dev/null
+    [ -z "${loop:-}" ] || losetup -d "$loop" 2>/dev/null
     say '' "STOPPED: $*"
     say 'Press Enter to start over, or reset the server to leave.'
     read -r _
@@ -55,17 +57,47 @@ fixed_drives() {
 }
 
 holds_arca() { grep -qsE '^PARTNAME=(ArcaOS_[0-9]{12}|usr-[ab]|arca-engine)$' "/sys/block/$1/$1"*/uevent; }
+holds_pool() { grep -qsx 'PARTNAME=arca-pool1' "/sys/block/$1/$1"*/uevent; }
 
+# Both ends of a drive hold its partition tables, and the RAID or DRBD data that no tool lists.
+edge=16777216
+ends_of() { echo 0 $(($(cat "/sys/block/$1/size") * 512 - edge)); }
+
+# True only if both ends read back as zeros; a short or failed read counts as data.
+blank() {
+    for offset in $(ends_of "$1"); do
+        [ "$(dd if="/dev/$1" bs=1M count=16 skip="$offset" iflag=fullblock,skip_bytes 2>/dev/null | tr -dc '\000' | wc -c)" = "$edge" ] ||
+            return 1
+    done
+}
+
+wipe() {
+    for offset in $(ends_of "$1"); do
+        dd if=/dev/zero of="/dev/$1" bs=1M count=16 seek="$offset" oflag=seek_bytes conv=notrunc,fsync 2>/dev/null || return 1
+    done
+    echo 3 >/proc/sys/vm/drop_caches
+    blank "$1" || return 1
+    blockdev --rereadpt "/dev/$1"
+}
+
+# "blank" only when nothing suggests otherwise; a drive that cannot be read is never called blank.
 content_of() {
     count=0
-    for part in "/sys/block/$1/$1"*; do [ ! -e "$part/partition" ] || count=$((count + 1)); done
-    kinds=$(blkid "/dev/$1"* 2>/dev/null | sed -n 's/.* TYPE="\([^"]*\)".*/\1/p' | sort -u | tr '\n' ' ')
+    kinds=$(wipefs --noheadings -O TYPE "/dev/$1" 2>/dev/null) || kinds=unreadable
+    for part in "/sys/block/$1/$1"*; do
+        [ -e "$part/partition" ] || continue
+        count=$((count + 1))
+        kinds="$kinds $(wipefs --noheadings -O TYPE "/dev/${part##*/}" 2>/dev/null)"
+    done
+    kinds=$(printf '%s' "$kinds" | tr -s ' ' '\n' | sort -u | xargs)
     if holds_arca "$1"; then
         echo 'HOLDS ARCA OS'
-    elif [ "$count" = 0 ] && [ -z "$kinds" ]; then
-        echo 'no partitions'
+    elif holds_pool "$1"; then
+        echo 'HOLDS AN ARCA STORAGE POOL'
+    elif [ "$count" = 0 ] && [ -z "$kinds" ] && blank "$1"; then
+        echo 'blank'
     else
-        echo "HAS DATA: $count partition(s) $kinds"
+        echo "HAS DATA: $count partition(s), ${kinds:-unknown content}"
     fi
 }
 
@@ -178,6 +210,10 @@ ask_network() {
 
 confirm_erase() {
     say '' "This erases ALL data on $1 ($(gib_of "$1") GiB, serial $(serial_of "$1"))." "  $(content_of "$1")"
+    if holds_arca "$1"; then
+        say '  Its VMs, apps and settings would be lost. The installer cannot keep them.' \
+            '  To get a new version and keep them, stop here and start this server from Arca OS upgrade media.'
+    fi
     ask 'Type ERASE to confirm' ''
     [ "$answer" = ERASE ] || stop 'not confirmed; no drive was written'
 }
@@ -191,15 +227,16 @@ write_seed() {
             "$mac" "$address" "$gateway" "$dns" >"$seed/network/10-uplink.network" || return 1
     fi
     if [ -n "$data" ]; then
-        printf 'data=%s\nerase=%s\n' "$data_serial" "$data_serial" >"$seed/storage.conf" || return 1
+        printf 'data=%s\n' "$data_serial" >"$seed/storage.conf" || return 1
+        # Without this line the first start keeps the pool it finds.
+        [ -z "$erase" ] || printf 'erase=%s\n' "$data_serial" >>"$seed/storage.conf" || return 1
     fi
     if [ -d "/payload/tokens/$host" ]; then
         mkdir "$seed/tokens" && cp "/payload/tokens/$host/"*.hash "$seed/tokens/" || return 1
     fi
-    # A link makes the console show a pairing code; without it a new node answers only itself.
-    fleet=
-    [ -z "$cluster" ] || fleet=",\"fleet\":{\"enabled\":true,\"clusterId\":\"$cluster\"}"
-    sed "s/^}\$/  ,\"link\":{\"name\":\"$host\"}$fleet\n}/" /payload/node.json >"$seed/node.json"
+    settings=/payload/node.json
+    [ -z "$cluster" ] || settings=/payload/node-cluster.json
+    sed "s/@ARCA_SERVER@/$host/; s/@ARCA_CLUSTER@/$cluster/" "$settings" >"$seed/node.json"
 }
 
 add_boot_entry() {
@@ -218,7 +255,7 @@ if [ "${1:-}" != again ]; then
     mount -t devtmpfs devtmpfs /dev
     exec </dev/console >/dev/console 2>&1
     find /sys/devices -name modalias -exec cat {} + 2>/dev/null | sort -u | xargs -n 1 modprobe -q 2>/dev/null
-    for module in nvme ahci sd_mod usb_storage efivarfs vfat nls_cp437 nls_ascii nls_iso8859_1; do modprobe -q "$module"; done
+    for module in nvme ahci sd_mod usb_storage efivarfs loop vfat nls_cp437 nls_ascii nls_iso8859_1; do modprobe -q "$module"; done
     mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null
     say 'Looking for drives and network links...'
     sleep 5
@@ -241,6 +278,15 @@ if grep -qw 'arca.report=1' /proc/cmdline; then
     while :; do sleep 3600; done
 fi
 
+# Only the network build carries this checksum; it proves the image, but nothing here can prove the installer.
+if [ -f /image.sha256 ]; then
+    say '' 'NETWORK INSTALLER: nothing has checked this program on its way to this server.' \
+        'Anyone who could change it on the network would control the server from now on.' \
+        'Go on only if the network is isolated or trusted, or if the firmware loaded this over HTTPS with your own CA.'
+    ask 'Type TRUSTED to confirm' ''
+    [ "$answer" = TRUSTED ] || stop 'the network was not confirmed; no drive was written'
+fi
+
 drives=$(fixed_drives)
 [ -n "$drives" ] || stop 'no fixed drive was found'
 say '' 'Nothing is written before you type ERASE. Drives you do not choose are left as they are.'
@@ -248,8 +294,10 @@ ask 'Number of the drive for Arca OS' ''
 pick "$drives" || stop 'no such drive'
 system=$picked
 [ "$(gib_of "$system")" -ge "$minimum_gib" ] || stop "Arca OS needs a drive of at least $minimum_gib GiB"
+# The partition table of the image is valid only at its own sector size.
+[ "$(cat "/sys/block/$system/queue/logical_block_size")" = 512 ] || stop "$system does not use 512-byte sectors; choose another drive or reformat it"
 ask 'Number of a second drive for workload data, or Enter for none' ''
-data='' data_serial=''
+data='' data_serial='' erase=''
 if [ -n "$answer" ]; then
     pick "$drives" || stop 'no such drive'
     data=$picked data_serial=$(serial_of "$picked")
@@ -258,6 +306,15 @@ if [ -n "$answer" ]; then
     for name in $drives; do
         [ "$name" = "$data" ] || [ "$(serial_of "$name")" != "$data_serial" ] || stop "$name and $data report the same serial number"
     done
+    erase=yes
+    if holds_pool "$data"; then
+        say "$data holds an Arca storage pool with workload data."
+        while :; do
+            ask 'Keep the pool or erase it (keep/erase)' keep
+            case "$answer" in keep) erase=''; break ;; erase) break ;; esac
+            say 'Type keep or erase.'
+        done
+    fi
 fi
 while :; do
     ask 'Name of this server' arca
@@ -274,41 +331,63 @@ done
 address='' gateway='' dns=''
 ask_network
 fetch_image
+drive_plan=${data:-none}
+[ -z "$data" ] || [ -n "$erase" ] || drive_plan="$data, its storage pool is kept"
 access='setup code on this screen'
 [ ! -d "/payload/tokens/$host" ] || access="tokens prepared for $host"
 
-say '' 'SUMMARY' "  Arca OS on   $system" "  data drive   ${data:-none}" "  name         $host" "  cluster      ${cluster:-none}" \
+say '' 'SUMMARY' "  Arca OS on   $system" "  data drive   $drive_plan" "  name         $host" "  cluster      ${cluster:-none}" \
     "  owner access $access" \
     "  network      $method ${address:+$address via $gateway }on $mac"
-for name in $drives; do
-    if [ "$name" != "$system" ] && [ "$name" != "$data" ] && holds_arca "$name"; then
+# Every other drive counts here, also the ones that are never offered.
+for block in /sys/block/*; do
+    name=${block##*/}
+    if [ "$name" != "$system" ] && [ "$name" != "${erase:+$data}" ] && holds_arca "$name"; then
         say '' "WARNING: $name (serial $(serial_of "$name")) also holds Arca OS and stays as it is." \
             '  With two such drives this server can stop at boot or start the wrong one.' \
             '  Remove or erase that drive before the first start.'
     fi
 done
 confirm_erase "$system"
-[ -z "$data" ] || confirm_erase "$data"
+[ -z "$erase" ] || confirm_erase "$data"
 
 say '' 'Checking the image...'
 (cd /payload && sha256sum -c -s image.zst.sha256) || stop 'the image on this medium is damaged; no drive was written'
 bytes=$(cat /payload/raw.bytes)
+# The data drive comes first: an old Arca OS on it must never start beside the new one.
+if [ -n "$erase" ]; then
+    say "Erasing $data..."
+    wipe "$data" || stop "$data could not be erased; Arca OS was not installed"
+fi
 say "Writing $system..."
+wipe "$system" || stop "$system could not be erased; Arca OS was not installed"
 blkdiscard "/dev/$system" 2>/dev/null
-zstd -dcq /payload/image.zst | dd of="/dev/$system" bs=4M iflag=fullblock conv=fsync 2>/dev/null
+# The first MiB holds the partition table. It is written last, so a power cut leaves a drive that does not boot.
+zstd -dcq /payload/image.zst | {
+    dd of=/first-mib bs=1M count=1 iflag=fullblock
+    dd of="/dev/$system" bs=1M seek=1 iflag=fullblock conv=notrunc,fsync
+} 2>/dev/null
 say 'Reading it back...'
 echo 3 >/proc/sys/vm/drop_caches
-[ "$(dd if="/dev/$system" bs=1M count="$bytes" iflag=count_bytes 2>/dev/null | sha256sum | cut -d' ' -f1)" = "$(cat /payload/raw.sha256)" ] ||
-    stop "$system does not hold the image; it is not bootable"
-blockdev --rereadpt "/dev/$system"
-sleep 3
-case "$system" in nvme*) esp=/dev/${system}p1 ;; *) esp=/dev/${system}1 ;; esac
+[ "$({ cat /first-mib; dd if="/dev/$system" bs=1M skip=1 count=$((bytes - 1048576)) iflag=count_bytes 2>/dev/null; } |
+    sha256sum | cut -d' ' -f1)" = "$(cat /payload/raw.sha256)" ] || stop "$system does not hold the image; it is not bootable"
+# The kernel sees no partitions yet, so a loop device opens the boot partition.
 mkdir -p /esp
-mount -t vfat "$esp" /esp || stop 'cannot open the new boot partition'
+loop=$(losetup -f) && losetup -o "$(cat /payload/esp.offset)" "$loop" "/dev/$system" && mount -t vfat "$loop" /esp ||
+    stop 'cannot open the new boot partition'
 [ -f /esp/EFI/BOOT/BOOTX64.EFI ] && [ ! -e /esp/arca-seed ] || stop 'the new boot partition is not as expected'
 write_seed /esp || stop 'cannot write the settings'
-umount /esp || stop 'cannot finish writing the settings'
+umount /esp && losetup -d "$loop" || stop 'cannot finish writing the settings'
+loop=
 sync
+# One write of the first 4 KiB completes the drive.
+dd if=/first-mib of="/dev/$system" bs=4k skip=1 seek=1 conv=notrunc,fsync 2>/dev/null &&
+    dd if=/first-mib of="/dev/$system" bs=4k count=1 conv=notrunc,fsync 2>/dev/null ||
+    stop "cannot complete $system; install again"
+echo 3 >/proc/sys/vm/drop_caches
+dd if="/dev/$system" bs=1M count=1 2>/dev/null | cmp -s - /first-mib || stop "$system did not keep its partition table; install again"
+blockdev --rereadpt "/dev/$system"
+sleep 3
 add_boot_entry || say 'The firmware took no boot entry: choose the drive in its boot menu.'
 
 say '' "INSTALLED: Arca OS $version on $system." \

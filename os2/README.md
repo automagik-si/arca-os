@@ -241,6 +241,69 @@ creating it passes to the next hook or the TPM 2.0 unlock. A non-zero exit,
 or a hook that maps an unencrypted device, stops the boot. Today's images
 ship no hooks. A network-bound witness unlock will use this point.
 
+## Interactive installer
+
+`installer-iso.sh` wraps a bare-metal build in a UEFI installer that asks its
+questions on the screen or the serial console. It runs from RAM and needs the
+image directory of the build and the kernel package that image uses:
+
+```sh
+scripts/arca-os2/installer-iso.sh "$image_dir" "$kernel_deb" arca-installer.iso
+scripts/arca-os2/installer-iso.sh "$image_dir" "$kernel_deb" arca-net.iso net
+```
+
+The first form is one file for optical, virtual and USB media. The `net` form
+is small enough for a network start: `NEW_ISO` or, for firmware that takes no
+ISO over HTTP, `NEW_ISO.efi`. It asks for the web address of `NEW_ISO.image`.
+
+Turn Secure Boot off before starting the installer, because the ISO and the EFI
+program are not signed. This is needed only while installing. The signatures of
+the installed system stay the same, so an image with the `required` profile
+starts only after Secure Boot is set up again as described above.
+
+The installer offers fixed drives only, never USB, removable or read-only ones,
+and says what each one holds. A drive is called `blank` only if it has no
+partitions, no signature `wipefs` knows and zeros in its first and last 16 MiB.
+It writes only to drives confirmed with `ERASE`, after the last question and a
+check of the image:
+
+- **Data drive:** both ends are cleared, so an old Arca OS on it cannot start,
+  and the seed gets `erase=`. If the drive has an Arca storage pool, the
+  installer asks whether to keep it, which is the default. It then writes
+  nothing to that drive, and the seed only names it with `data=`.
+- **System drive:** the partition table is written last, after the image was
+  read back and the seed is in place. After a power cut the drive does not start.
+  Install again.
+
+The installer always starts from nothing: it cannot update an installed Arca OS
+and keep its VMs. Upgrade media do that (`upgrade-media.sh`). If a drive holds
+Arca OS, the installer says so before it asks for `ERASE`.
+
+A drive that keeps an old Arca OS gets a warning. Remove or erase it before the
+first start.
+
+`ARCA_INSTALLER_SEED` names a folder with settings for the new servers: an
+optional `node.json` and token hashes in `tokens/SERVER_NAME/ID.hash`. The build
+refuses any other file, and any line that is not part of a token hash, so a
+token cannot get in by mistake. `link` and `fleet` in `node.json` keep their
+other settings, but the server and cluster names typed during the installation
+replace `link.name` and `fleet.clusterId`. Without a cluster name, `fleet` is
+turned off. **Anyone with a copy of the installer can read the server names,
+`node.json` and the token hashes.** The hashes do not reveal the tokens. Do not
+publish an installer built with a seed.
+
+### Network start
+
+The `net` installer accepts only the image it was built for, so that download
+needs no HTTPS. Nothing checks the installer itself. Anyone who can change
+`NEW_ISO` or `NEW_ISO.efi` on its way to the server controls the server, and no
+check inside the installer could show that. Use one of these:
+
+- firmware HTTPS boot, with the CA of your web server enrolled in the firmware
+- an isolated network that holds only the web server and the new servers
+
+The installer says so and goes on only after `TRUSTED` is typed.
+
 ## First-boot commissioning seed
 
 A host with static addressing and no DHCP can be commissioned from rescue

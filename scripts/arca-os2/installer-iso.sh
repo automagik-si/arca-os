@@ -18,7 +18,7 @@ os2=$here/../../os2
 image=$(realpath -e "$1") kernel=$(realpath -e "$2") iso=$(realpath -m "$3")
 net=${4:-}
 [[ ! -e $iso && ! -e $iso.image && ! -e $iso.efi ]] || die 'use a new ISO path'
-for tool in busybox cpio depmod dpkg-deb efibootmgr genisoimage grub-mkimage grub-mkstandalone isoinfo jq ldd mcopy mformat mmd sfdisk zstd; do
+for tool in busybox cpio depmod dpkg-deb efibootmgr genisoimage grub-mkimage grub-mkstandalone isoinfo jq ldd mcopy mformat mmd sfdisk wipefs zstd; do
     command -v "$tool" >/dev/null || die "missing tool $tool"
 done
 grep -qxF 'profile=bare-metal' "$image/ca.info" || die 'use a bare-metal build'
@@ -31,6 +31,34 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 root=$work/root payload=$work/payload/payload tree=$work/iso/arca
 mkdir -p "$root"/{bin,dev,etc,proc,sys,tmp,lib,payload} "$payload" "$tree" "$work/kernel" "$work/iso/EFI/BOOT"
+
+# The installer opens the ESP by its offset; the first MiB, which it writes last, must hold only the partition table.
+sfdisk --json "$raw" | jq -e '.partitiontable | select(.label == "gpt" and .sectorsize == 512) | .partitions[0] |
+    select(.type == "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" and .start >= 2048) | .start * 512' >"$payload/esp.offset" ||
+    die 'the image does not start with a boot partition'
+node=$os2/mkosi.extra/usr/lib/arca-os2/node.json
+# The lines that Arca's token reader knows, each at most once; no value can hold a token by mistake.
+token_hash='test("\\Ascope=(viewer|doctor|operator|admin)\nsha256=[0-9a-f]{64}\n((tools=[a-z0-9_,]+|services=[a-z0-9,/-]+|" +
+    "tenant=[a-z2-7]{8}|expires=[0-9T:-]{19}Z|by=[a-z0-9-]{1,64})\n)*\\z") and
+    (split("\n") | map(split("=")[0]) | length == (unique | length))'
+if [[ ${ARCA_INSTALLER_SEED:-} ]]; then
+    seed=$(realpath -e "$ARCA_INSTALLER_SEED")
+    while read -r entry; do
+        [[ $entry == node.json || $entry =~ ^tokens/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/[a-z0-9][a-z0-9-]{0,63}\.hash$ ]] ||
+            die "unexpected file in the seed folder: $entry"
+        [[ $entry == node.json ]] ||
+            jq -Rse "$token_hash" "$seed/$entry" >/dev/null ||
+            die "not a token hash: $entry"
+    done < <(cd "$seed" && find . -mindepth 1 ! -type d -printf '%P\n')
+    [[ ! -e $seed/node.json ]] || node=$seed/node.json
+    [[ ! -d $seed/tokens ]] || cp -R "$seed/tokens" "$payload/tokens"
+fi
+jq -se 'length == 1 and (.[0] | type == "object")' "$node" >/dev/null || die 'node.json is not one JSON object'
+# The installer has no jq and only fills in the names. Without a link a new node shows no pairing code.
+link='.link = (.link // {}) + {name: "@ARCA_SERVER@"}'
+jq "$link | if .fleet then .fleet.enabled = false else . end" "$node" >"$payload/node.json" &&
+    jq "$link | .fleet = (.fleet // {}) + {enabled: true, clusterId: \"@ARCA_CLUSTER@\"}" "$node" >"$payload/node-cluster.json" ||
+    die 'link and fleet in node.json must be JSON objects'
 
 dpkg-deb -x "$kernel" "$work/kernel"
 vmlinuz=("$work"/kernel/boot/vmlinuz-*)
@@ -51,17 +79,18 @@ cp "$(command -v busybox)" "$root/bin/busybox"
 for applet in $("$root/bin/busybox" --list); do
     [[ $applet == busybox ]] || ln -s busybox "$root/bin/$applet"
 done
-for tool in zstd efibootmgr; do
+# Real wipefs, because the busybox tools miss ZFS, DRBD, Ceph and whole-drive LVM.
+for tool in zstd efibootmgr wipefs; do
     rm -f "$root/bin/$tool"
     cp "$(command -v "$tool")" "$root/bin/$tool"
 done
-for binary in busybox zstd efibootmgr; do
+for binary in busybox zstd efibootmgr wipefs; do
     while read -r library; do
         mkdir -p "$root$(dirname "$library")"
         cp -Lu "$library" "$root$library"
     done < <(ldd "$root/bin/$binary" 2>/dev/null | grep -o '/[^ ]*')
 done
-for applet in arping blkdiscard blkid blockdev cpio modprobe ping sha256sum udhcpc wget xargs; do
+for applet in arping blkdiscard blockdev cmp cpio losetup modprobe ping sha256sum udhcpc wget xargs; do
     [[ -L $root/bin/$applet ]] || die "this busybox has no $applet"
 done
 pack() { (cd "$1" && find . -print0 | LC_ALL=C sort -z | cpio --null -o --quiet -H newc -R 0:0); }
@@ -69,22 +98,6 @@ zstd -q -T0 -10 -o "$payload/image.zst" "$raw"
 (cd "$payload" && sha256sum image.zst >image.zst.sha256)
 sha256sum "$raw" | cut -d' ' -f1 >"$payload/raw.sha256"
 stat -c %s "$raw" >"$payload/raw.bytes"
-node=$os2/mkosi.extra/usr/lib/arca-os2/node.json
-if [[ ${ARCA_INSTALLER_SEED:-} ]]; then
-    seed=$(realpath -e "$ARCA_INSTALLER_SEED")
-    while read -r entry; do
-        [[ $entry == node.json || $entry =~ ^tokens/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/[a-z0-9][a-z0-9-]{0,63}\.hash$ ]] ||
-            die "unexpected file in the seed folder: $entry"
-        [[ $entry == node.json ]] ||
-            jq -Rse 'test("\\Ascope=(viewer|doctor|operator|admin)\nsha256=[0-9a-f]{64}\n([a-z]+=[^\n]+\n)*\\z")' "$seed/$entry" >/dev/null ||
-            die "not a token hash: $entry"
-    done < <(cd "$seed" && find . -mindepth 1 ! -type d -printf '%P\n')
-    [[ ! -e $seed/node.json ]] || node=$seed/node.json
-    [[ ! -d $seed/tokens ]] || cp -R "$seed/tokens" "$payload/tokens"
-fi
-jq -e 'type == "object"' "$node" >/dev/null || die 'node.json is not a JSON object'
-cp "$node" "$payload/node.json"
-[[ $(grep -cx '}' "$payload/node.json") == 1 ]] || die 'node.json must end in one closing line'
 cp "$os2/installer/grub.cfg" "$tree/grub.cfg"
 if [[ $net ]]; then
     mkdir -p "$(dirname "$iso")"
