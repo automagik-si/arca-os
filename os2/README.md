@@ -731,9 +731,10 @@ accepts a boot image only with a certificate it holds, and the TPM opens the dat
 volumes only for the key they were sealed for, which is the one of the first image.
 
 - **Never lose the private key `DB-1-R1`** (`certs/secureboot-DB-1-R1.key`) of the CA
-  that built the first image. The certificates of the CA are not enough. Keep copies of
-  it like those of the offline key. Without it no installed machine with a TPM can be
-  updated remotely again.
+  that built the first image. The certificates of the CA are not enough. Keep two
+  offline copies as well as the one on the build machine, which has no passphrase
+  because the build cannot type one. Without the key no installed machine with a TPM can
+  be updated remotely again.
 - **`DB-2-R1` is no replacement yet.** The firmware accepts it, but the TPM of an
   installed machine does not, and `stage` refuses such a release. First a release signed
   with `DB-1-R1` has to enrol `DB-2-R1` on every machine, as a second TPM entry of each
@@ -789,6 +790,15 @@ At every boot the owner's files and the data partitions must be what they were.
 The harness reports only test checkpoints from the serial log.
 
 For authorized production work later, supply `--ca prod --prod-fingerprints
-FILE` with an independently trusted pin file. The injector runs from a
-scratch workspace and the build records the CA mode and Update CA digest in
+FILE` with an independently trusted pin file. The CA is read from
+`ARCA_PROD_CA_DIR`, by default `/srv/arca-prod-ca`:
+
+| File | Needed for |
+| --- | --- |
+| `files/`, `FINGERPRINTS`, `certs/secureboot-DB-1-R1.key` | Every build |
+| `certs/update-E1.key`, `certs/update-E1.crt` | `publish-build.sh` |
+
+The [production Secure Boot guide](../doc/reference/arca-secure-boot.md) explains how to
+make and keep the CA, its end date and the vendor certificates. The injector runs from a
+scratch workspace in memory and the build records the CA mode and Update CA digest in
 `ca.info`, which is included in `SHA256SUMS`.
