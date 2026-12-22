@@ -516,10 +516,10 @@ func TestALostLoaderConfigurationDoesNotEndUpdates(t *testing.T) {
 	require.NoError(t, f.stage(versionB))
 	require.NoFileExists(t, f.loader)
 
-	// A folder in its place is no missing file.
+	// Nor does one that cannot be read, such as a folder in its place.
 	require.NoError(t, os.Remove(f.file(versionB+"+0-0.efi")))
 	require.NoError(t, os.Mkdir(f.loader, 0o700))
-	require.Error(t, f.stage(versionB))
+	require.NoError(t, f.stage(versionB))
 }
 
 // The version before a trial says itself what it lacks, so the next one is not blamed for that and nothing else.
@@ -564,13 +564,29 @@ func TestAFaultThatTheVersionBeforeHadIsKnown(t *testing.T) {
 	f.healthy()
 	f.refused(kindState, known("kvm"))
 
-	// A list that cannot be made excuses nothing.
+	// When the list could not be finished, nobody knows what the version before lacked, so the next one is not blamed.
 	f.script(f.health, "echo kvm; exit 1")
 	require.NoError(t, f.stage(versionC))
 	_, err = f.run(nil, "reboot", versionC)
 	require.NoError(t, err)
 	f.start(versionC, 3)
-	f.refused(kindState, known("kvm"))
+	require.NoError(t, known("kvm"))
+	require.NoError(t, known("engine-mount"))
+}
+
+// A program that a health check started can outlive it and hold its output open.
+func TestALeftOverProgramDoesNotHoldBackTheRestart(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	start := time.Now()
+
+	f.script(f.health, "echo kvm; sleep 30 &")
+	require.Equal(t, []string{"kvm"}, f.faults())
+
+	f.script(f.health, "echo kvm; sleep 30")
+	require.Empty(t, output(100*time.Millisecond, f.health))
+	require.Less(t, time.Since(start), 15*time.Second)
 }
 
 func TestALostBootImageDoesNotEndUpdates(t *testing.T) {

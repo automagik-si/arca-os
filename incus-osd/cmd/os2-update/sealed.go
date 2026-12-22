@@ -114,18 +114,16 @@ func (*machine) luksTokens(disk string, p partition) ([]tpmToken, bool) {
 	return tokens, true
 }
 
-// unlocks says whether the TPM would open a volume for a boot image whose PCR policy is signed with key.
+// unlocks says whether the TPM would open a volume for a boot image whose PCR policy is signed with key. An entry without
+// a policy key, or with one of another form, asks for the same PCR 7 only, which sameSigner compares.
 func (m *machine) unlocks(disk string, p partition, key []byte) error {
 	tokens, _ := m.luksTokens(disk, p)
 
 	for _, token := range tokens {
-		text, err := base64.StdEncoding.DecodeString(token.PolicyKey)
-		if err != nil {
-			continue
-		}
+		text, _ := base64.StdEncoding.DecodeString(token.PolicyKey)
 
 		block, _ := pem.Decode(text)
-		if block != nil && len(key) > 0 && bytes.Equal(block.Bytes, key) {
+		if block == nil || bytes.Equal(block.Bytes, key) {
 			return nil
 		}
 	}
@@ -186,7 +184,8 @@ func signerOf(path string, trusted []*x509.Certificate) (*x509.Certificate, erro
 }
 
 // opens refuses a release that would start and find its data locked. Volumes that the TPM does not open, such as those of
-// a machine without one, ask nothing of a release.
+// a machine without one, ask nothing of a release. Only two keys that were read and differ are a reason to refuse: a machine
+// is installed once, and a version that does not start falls back.
 func (m *machine) opens(s *state, release string) error {
 	sealed := []partition{}
 
@@ -203,23 +202,37 @@ func (m *machine) opens(s *state, release string) error {
 	}
 
 	image, err := readImage(release)
-	if err != nil {
-		return fail(kindMetadata, "the boot image of the release cannot be read")
-	}
-
-	for _, p := range sealed {
-		err = m.unlocks(s.disk, p, image.policyKey)
-		if err != nil {
-			return err
+	if err != nil || len(image.policyKey) == 0 {
+		m.notef("the release does not show its policy key, so only a start can tell whether the TPM opens the data for it")
+	} else {
+		for _, p := range sealed {
+			err = m.unlocks(s.disk, p, image.policyKey)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
-	// Without a boot image or the firmware's keys to compare with, refusing would end all updates. The build signs the
-	// policy and the boot image with one key, so the policy key already tells another signer.
-	current := s.entry(s.version)
-	if current == nil || len(m.keyDatabase("db")) == 0 {
+	if !bytes.Equal(m.variable("SecureBoot", globalVariable), []byte{1}) {
 		return nil
 	}
 
-	return m.sameSigner(filepath.Join(m.esp, current.file), release)
+	// The build signs the policy and the boot image with one key, so the policy key already tells most other signers.
+	current := s.entry(s.version)
+	if current == nil {
+		m.notef("the boot image of the running version is lost, so its Secure Boot key is not compared with the release")
+
+		return nil
+	}
+
+	running := filepath.Join(m.esp, current.file)
+
+	_, err = signerOf(running, certificates(m.keyDatabase("db")))
+	if err != nil {
+		m.notef("the Secure Boot key of the running version is not compared with the release: %v", err)
+
+		return nil
+	}
+
+	return m.sameSigner(running, release)
 }

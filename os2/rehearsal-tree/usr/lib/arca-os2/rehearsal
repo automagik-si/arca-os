@@ -121,6 +121,8 @@ case "$step:$IMAGE_VERSION" in
         wait
         untouched "$layout"
         say "REFUSED $a"
+        # The same slot twice without a restart: what the kernel remembers of the first version must not count.
+        write stage "$c" '2 3 4'
         write stage "$b" '2 3 4'
         # A restart that nobody approved must not start it.
         sync

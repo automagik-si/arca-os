@@ -82,8 +82,8 @@ func testMachine(root string) *machine {
 	return &machine{
 		image: path("image"), osRelease: path("os-release"), cmdline: path("cmdline"), disk: path("disk"), boot: path("boot"), esp: path("esp"),
 		efivars: path("efivars"), loader: path("loader.conf"), staging: path("staging"), lock: path("lock"), sysupdate: path("sysupdate"), systemctl: path("systemctl"), sfdisk: "/usr/sbin/sfdisk",
-		records: path("records"), ip: path("ip"), nft: path("nft"), link: []string{path("link")}, health: path("boot-ok"),
-		free: func(string) (int64, error) { return 1 << 40, nil }, flush: syncVolume, sync: func(string) error { return nil }, started: bootTime, knock: func(string) {}, place: place,
+		records: path("records"), ip: path("ip"), nft: path("nft"), link: []string{path("link")}, health: path("boot-ok"), log: path("log"),
+		free: func(string) (int64, error) { return 1 << 40, nil }, flush: syncVolume, sync: func(string) error { return nil }, forget: dropCache, started: bootTime, knock: func(string) {}, place: place,
 		limit: 20 * time.Millisecond, pause: time.Millisecond,
 	}
 }
@@ -154,6 +154,8 @@ func newFixture(t *testing.T) *fixture {
 	f.put(path("esp/ArcaOS_"+versionA+".efi"), "boot image "+versionA)
 	f.boot(versionA)
 	f.writer("")
+	f.put(f.log, "")
+	f.net("faults", "")
 
 	f.script(f.systemctl, `echo "$*" >>`+f.reboots)
 	// The network tools answer from files the test writes.

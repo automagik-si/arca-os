@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -35,15 +36,28 @@ type route struct {
 }
 
 func output(wait time.Duration, name string, args ...string) []byte {
-	ctx, cancel := context.WithTimeout(context.Background(), wait)
-	defer cancel()
-
-	out, err := exec.CommandContext(ctx, name, args...).Output() //nolint:gosec
+	out, err := capture(wait, name, args...)
 	if err != nil {
 		return nil
 	}
 
 	return out
+}
+
+func capture(wait time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+
+	program := exec.CommandContext(ctx, name, args...) //nolint:gosec
+	// What the program started can hold its output open for longer.
+	program.WaitDelay = time.Second
+
+	out, err := program.Output()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
+
+	return out, err
 }
 
 // routes lists the default routes, one per gateway.
@@ -192,11 +206,21 @@ func (m *machine) observe() []probe {
 	return probes
 }
 
-// faults are the names of the health checks that fail now. Without a list the next version has to pass them all.
-func (m *machine) faults() []string {
-	faults := strings.Split(string(output(30*time.Second, m.health, "faults")), "\n")
+// unlisted stands for every fault: nobody knows what else this version lacks, so the next one is not blamed for it.
+const unlisted = "unlisted"
 
-	return slices.DeleteFunc(faults, func(name string) bool { return !faultPattern.MatchString(name) })
+// faults are the names of the health checks that fail now.
+func (m *machine) faults() []string {
+	out, err := capture(30*time.Second, m.health, "faults")
+	faults := slices.DeleteFunc(strings.Split(string(out), "\n"), func(name string) bool { return !faultPattern.MatchString(name) })
+
+	if err != nil {
+		m.notef("the health checks of this version could not be finished: %v", err)
+
+		return append(faults, unlisted)
+	}
+
+	return faults
 }
 
 // known says whether the version before this one had a fault as well. It does not ask for the trial to go on, so that a
@@ -208,7 +232,7 @@ func (m *machine) known(fault string) error {
 	}
 
 	h := m.history(s)
-	if h.Trial == nil || h.Trial.Version != s.version || !slices.Contains(h.Trial.Faults, fault) {
+	if h.Trial == nil || h.Trial.Version != s.version || !slices.Contains(h.Trial.Faults, fault) && !slices.Contains(h.Trial.Faults, unlisted) {
 		return fail(kindState, "the version before did not have the fault %s", fault)
 	}
 

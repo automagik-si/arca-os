@@ -242,7 +242,22 @@ The opt-in profile never weakens disk encryption. With TPM 2.0 present,
 volumes still seal to PCR 7 and the signed PCR 11 policy. PCR 7 then
 measures the Secure Boot disabled state, so turning Secure Boot on or
 changing its keys later breaks TPM unlock. Unlock with the recorded
-recovery key and re-enroll, or reprovision. `publish-build.sh` records the
+recovery key and re-enroll, or reprovision. To re-enroll, start the machine with
+its final Secure Boot state from media of the same CA, and run in a root shell:
+
+```sh
+for volume in root arca-state arca-engine; do
+    systemd-cryptenroll --wipe-slot=tpm2 --tpm2-device=auto --tpm2-pcrs=7 \
+        --tpm2-public-key=/run/systemd/tpm2-pcr-public-key.pem --tpm2-public-key-pcrs=11 \
+        "/dev/disk/by-partlabel/$volume"
+done
+```
+
+It asks for the recovery key of each volume. Name the public key: without it,
+`systemd-cryptenroll` can write an entry that opens for every boot image with the
+same Secure Boot key, and no longer only for those with a signed policy.
+
+`publish-build.sh` records the
 profile in `.secure-boot-profile`, treats older trees as `required`, and
 refuses to publish the other profile to the same tree.
 
@@ -548,16 +563,25 @@ path that Arca controls. It checks the following, in this order:
 6. The boot image is signed by a certificate that this firmware accepts.
 7. The TPM opens `root`, `arca-state` and `arca-engine` for it: its PCR policy is signed
    with the key they were sealed for, and the boot image with the same Secure Boot key as
-   the running one. Volumes that the TPM does not open, such as those of a machine
-   without one, ask for nothing.
+   the running one. An entry of the TPM that names no policy key asks only for the second.
+   Volumes that the TPM does not open, such as those of a machine without one, ask for
+   nothing.
+
+Check 7 refuses only when it has read both keys and they differ. Where one cannot be
+read, for example because the boot image of the running version is damaged, the helper
+says so in the kernel log and goes on: an update is what repairs such a machine, and a
+version that cannot open the data falls back. The same holds for a `loader.conf` that
+cannot be read. A check of this helper judges every later release on machines that are
+installed once, so one that cannot decide must not refuse. Check 6 is the exception:
+firmware that does not accept a boot image can wait for a person instead of falling back.
 
 Only then does the disk change. The helper finds the running slot by the root
 hash the kernel booted with, removes the boot image of the inactive slot, and
 empties that slot's labels. `systemd-sysupdate` writes the data, hash and
 signature partitions, and installs the boot image on the ESP last. The helper then
 reads the three partitions and the boot image from the disk and compares their SHA-256
-with what it unpacked from the signed files. If one differs, it removes the boot image
-again. A boot image therefore always has a complete slot, and a
+with what it unpacked from the signed files. If one differs or the disk returns an error,
+it removes the boot image again. A boot image therefore always has a complete slot, and a
 power cut at any point leaves the running version bootable. The next attempt
 starts over. The transfers match only the two `/usr` slots, and the helper
 compares the partition table afterwards. A refusal prints
@@ -599,8 +623,9 @@ What did not work before is not asked for. The same holds for the engine, KVM, t
 perimeter, the Firecracker helper and the microVM boot files: right before the restart,
 `boot-ok faults` names what is wrong with them, and the next version is not refused for a
 fault that is on this list. Otherwise a machine with such a fault could never take the
-version that repairs it. A name keeps its meaning in every later version. Without the
-list, such as after rescue media, every check has to pass.
+version that repairs it. A name keeps its meaning in every later version. If the list is
+not finished in 30 seconds, it ends with `unlisted`, which stands for every fault. A
+record without a list, such as one from rescue media, excuses nothing.
 
 Arca's socket is the exception. It is always asked for, even where Arca did not answer
 before the restart, because it is the only way to the next update. If Arca answered
@@ -749,10 +774,11 @@ volume. The updates run as the `arca` user through `os-update`. A bad signature,
 wrong digest, an older version, a cut stream and a second update at once must be
 refused without a change to the disk.
 
-B is staged, and a plain restart must start A again. B is then approved, confirmed,
-rolled back to A and staged again. Before B starts for the second time, one health check
-of A is made to fail, and B must be confirmed with the same fault. C fails in two rounds of three tries, each in
-another way, and B must run again after each round:
+C is staged and then B in its place, without a restart in between. A plain restart must
+start A again. B is then approved, confirmed, rolled back to A and staged again. Before B
+starts for the second time, one health check of A is made to fail, and B must be
+confirmed with the same fault. C fails in two rounds of three tries, each in another way,
+and B must run again after each round:
 
 | Round | Try 1 | Try 2 | Try 3 |
 | --- | --- | --- | --- |
