@@ -327,7 +327,7 @@ func (m *media) upgrade() (err error) {
 		return nil
 	}
 
-	sealed, err := m.inspect(s)
+	err = m.inspect(s)
 	if err != nil {
 		return err
 	}
@@ -354,7 +354,7 @@ func (m *media) upgrade() (err error) {
 		return err
 	}
 
-	err = m.receive(want, func(image string) error { return m.fits(s, want, sealed, image) })
+	err = m.receive(want, func(image string) error { return m.fits(s, want, image) })
 	if err != nil {
 		return err
 	}
@@ -406,7 +406,7 @@ func (m *media) show(s *state, want mediaRequest) {
 }
 
 // fits compares the checked release with this machine, and then opens the boot partition for writing.
-func (m *media) fits(before *state, want mediaRequest, sealed []partition, image string) error {
+func (m *media) fits(before *state, want mediaRequest, image string) error {
 	release, err := readImage(image)
 	if err != nil || release.version != want.version {
 		return fail(kindMetadata, "the boot image of the release cannot be read")
@@ -428,20 +428,6 @@ func (m *media) fits(before *state, want mediaRequest, sealed []partition, image
 
 	if release.hash == "" || release.hash != ids["usr-x86-64"]+ids["usr-x86-64-verity"] {
 		return fail(kindMetadata, "the boot image of the release belongs to another /usr")
-	}
-
-	for _, p := range sealed {
-		err = m.unlocks(before.disk, p, release.policyKey)
-		if err != nil {
-			return err
-		}
-	}
-
-	if len(sealed) > 0 {
-		err = m.sameSigner(filepath.Join(m.esp, before.entry(before.version).file), image)
-		if err != nil {
-			return err
-		}
 	}
 
 	err = m.repair()

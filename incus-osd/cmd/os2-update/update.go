@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -76,15 +75,15 @@ func (m *machine) stage(want request, in io.Reader) error {
 	image := filepath.Join(m.staging, "ArcaOS_"+want.version+".efi")
 
 	err = m.bootable(image)
-	if err == nil && m.ready != nil {
-		err = m.ready(image)
-	}
-
 	if err != nil {
 		return err
 	}
 
 	err = m.opens(s, image)
+	if err == nil && m.ready != nil {
+		err = m.ready(image)
+	}
+
 	if err != nil {
 		return err
 	}
@@ -110,11 +109,17 @@ func digestOf(path string) (string, error) {
 		return "", err
 	}
 
-	return storedDigest(path, 0, info.Size())
+	return storedDigest(path, 0, info.Size(), dropCache)
 }
 
-// storedDigest hashes a part of a file or a disk. It drops what the kernel remembers of it, so the storage has to answer.
-func storedDigest(path string, start int64, size int64) (string, error) {
+// dropCache makes the kernel forget what it read of a disk. The writer goes through the partition, which has a cache of its
+// own, so without this a second release in the same slot is compared with the first until the next restart.
+func dropCache(file *os.File, start int64, size int64) {
+	_ = unix.Fadvise(int(file.Fd()), start, size, unix.FADV_DONTNEED)
+}
+
+// storedDigest hashes a part of a file or a disk. The storage has to answer, not what the kernel remembers of it.
+func storedDigest(path string, start int64, size int64, forget func(*os.File, int64, int64)) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -122,7 +127,7 @@ func storedDigest(path string, start int64, size int64) (string, error) {
 
 	defer func() { _ = file.Close() }()
 
-	_ = unix.Fadvise(int(file.Fd()), start, size, unix.FADV_DONTNEED)
+	forget(file, start, size)
 
 	hash := sha256.New()
 
@@ -154,14 +159,14 @@ func (m *machine) readBack(s *state, artifacts []artifact) error {
 		if ok {
 			// The writer used the partition, whose cache is not the one of the disk.
 			err = m.sync(p.Node)
+			if err != nil {
+				m.notef("%v", err)
+			}
+
 			path, start = s.disk, p.Start*p.sector
 		}
 
-		stored := ""
-		if err == nil {
-			stored, err = storedDigest(path, start, a.unpacked.size)
-		}
-
+		stored, err := storedDigest(path, start, a.unpacked.size, m.forget)
 		if err != nil || stored != a.unpacked.sha256 {
 			dropped := m.dropBootImages(s)
 			if dropped != nil {
@@ -320,15 +325,13 @@ func (m *machine) relabel(s *state) error {
 }
 
 // clearLoaderDefault repairs the loader.conf of older images. systemd-boot 257 never matches its default against a
-// version on trial, so the staged version would not start.
+// version on trial, so the staged version would not start. It cannot read a default either where this cannot.
 func (m *machine) clearLoaderDefault() error {
 	config, err := os.ReadFile(m.loader)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-
 	if err != nil {
-		return err
+		m.notef("%v", err)
+
+		return nil
 	}
 
 	kept := loaderDefault.ReplaceAll(config, nil)

@@ -179,11 +179,42 @@ func TestStageReadsTheDiskAfterTheWriterReachedIt(t *testing.T) {
 	require.NoError(t, f.stage(versionB))
 	require.ElementsMatch(t, []string{table[4].Node, table[5].Node, table[6].Node}, nodes)
 
+	// What the disk holds decides, not whether it could be told to hurry.
 	f.sync = func(string) error { return os.ErrInvalid }
 	require.NoError(t, os.Remove(f.file(versionB+"+0-0.efi")))
-	f.writer("")
-	require.Error(t, f.stage(versionB))
+	f.refused(kindInternal, f.stage(versionB))
 	require.Equal(t, []string{versionA + ".efi"}, f.images())
+	f.writer("")
+	require.NoError(t, f.stage(versionB))
+	// The same slot again, without a restart in between.
+	require.NoError(t, f.stage(versionC))
+	require.Equal(t, versionC, f.status()["pending"])
+}
+
+// The cache of the disk still has the version that was staged before in this slot. A disk of a test is one file and has one
+// cache, so here the old content stays until the helper asks the kernel to forget it.
+func TestStageForgetsWhatTheKernelReadBefore(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	table, err := f.table(f.image())
+	require.NoError(t, err)
+
+	script, err := os.ReadFile(f.sysupdate)
+	require.NoError(t, err)
+	require.NoError(t, f.stage(versionB))
+
+	first := table[4].Start * 512
+	f.put(f.sysupdate, string(script)+fmt.Sprintf("printf X | dd of=%s bs=1 seek=%d conv=notrunc status=none\n", f.image(), first))
+
+	f.forget = func(file *os.File, start int64, size int64) {
+		if file.Name() == f.image() && start == first && size > 0 {
+			f.overwrite(5, []byte("u"))
+		}
+	}
+
+	require.NoError(t, f.stage(versionC))
+	require.Equal(t, versionC, f.status()["pending"])
 }
 
 // A power cut must not find a boot image whose slot is not on the disk, nor lose one that was announced.

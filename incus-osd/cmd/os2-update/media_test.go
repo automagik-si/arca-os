@@ -5,10 +5,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha256"
 	"crypto/x509"
 	"encoding/binary"
-	"encoding/hex"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -25,7 +23,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	apiupdate "github.com/lxc/incus-os/incus-osd/api/images"
 	"github.com/lxc/incus-os/incus-osd/internal/arca/petest"
 )
 
@@ -139,19 +136,7 @@ func (f *mediaFixture) mount(kind string, source string, target string, _ bool) 
 
 // newRelease is a release whose boot image can be read.
 func (*mediaFixture) newRelease(version string, policyKey string) *release {
-	r := newRelease(version)
-
-	for i := range r.update.Files {
-		if r.update.Files[i].Type != apiupdate.UpdateFileTypeUpdateEFI {
-			continue
-		}
-
-		r.files[i] = compressed(uki(version, policyKey))
-		sum := sha256.Sum256(r.files[i])
-		r.update.Files[i].Sha256, r.update.Files[i].Size = hex.EncodeToString(sum[:]), int64(len(r.files[i]))
-	}
-
-	return r
+	return newRelease(version).with(uki(version, policyKey))
 }
 
 // upgrade starts the media once.
@@ -621,19 +606,23 @@ printf 'Dirty bit is set.\n/EFI/Linux/.#ArcaOS_`+versionB+`.efi\n  File size is 
 
 	f.settings["start"] = "check"
 	require.NoError(t, f.upgrade(), f.screen)
-	f.settings["start"], f.settings["network"] = "auto", "maybe"
-	require.Error(t, f.upgrade())
+	fitting := f.release
+	f.settings["start"], f.release = "auto", f.newRelease(versionB, policyKey(t))
+	f.settings["digest"] = f.release.digest()
+	f.putBytes(f.medium, f.release.stream(f.key))
+	require.ErrorContains(t, f.upgrade(), "another key", f.screen)
 
 	done, err := os.ReadFile(repairs)
 	require.NoError(t, err)
-	require.Equal(t, "-n\n", string(done))
+	require.Equal(t, "-n\n-n\n", string(done))
 
-	delete(f.settings, "network")
+	f.release, f.settings["digest"] = fitting, fitting.digest()
+	f.putBytes(f.medium, f.release.stream(f.key))
 	require.NoError(t, f.upgrade(), f.screen)
 
 	done, err = os.ReadFile(repairs)
 	require.NoError(t, err)
-	require.Equal(t, "-n\n-n\n-a\n", string(done))
+	require.Equal(t, "-n\n-n\n-n\n-a\n", string(done))
 	require.Equal(t, []string{versionA + ".efi", versionB + "+3-0.efi"}, f.images())
 }
 
@@ -796,6 +785,20 @@ func TestMediaPromisesOnlyWhatTheyReadBack(t *testing.T) {
 	require.ErrorContains(t, err, "no way back")
 	require.NotContains(t, f.screen.String(), "DONE")
 	require.Equal(t, []string{versionA + ".efi", versionB + "+3-0.efi"}, f.images())
+}
+
+// The TPM can open a volume without looking at the policy key of a version.
+func TestMediaKeepsVolumesWithoutAPolicyKey(t *testing.T) {
+	t.Parallel()
+
+	f := newMediaFixture(t)
+	for number := 8; number <= 10; number++ {
+		f.seal(number, anyKey)
+	}
+
+	before := f.digests()
+	require.NoError(t, f.upgrade(), f.screen)
+	f.keeps(before, 5, 7)
 }
 
 func TestMediaTakesTestKeysOnlyWhenAsked(t *testing.T) {

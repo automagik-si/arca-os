@@ -58,6 +58,20 @@ func fail(kind string, format string, args ...any) error {
 	return &failure{Kind: kind, Message: fmt.Sprintf(format, args...)}
 }
 
+// notef tells what could not be checked. The kernel log keeps it, because Arca reads the answer on stdout only.
+func (m *machine) notef(format string, args ...any) {
+	line := "arca-os2-update: " + fmt.Sprintf(format, args...) + "\n"
+	_, _ = os.Stderr.WriteString(line)
+
+	log, err := os.OpenFile(m.log, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return
+	}
+
+	_, _ = log.WriteString(line)
+	_ = log.Close()
+}
+
 func main() {
 	// The initrd of rescue media calls this verb, never a running system.
 	if len(os.Args) == 2 && os.Args[1] == "media" {

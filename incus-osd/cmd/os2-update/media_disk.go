@@ -272,9 +272,8 @@ func (m *media) open(disk string) (*state, error) {
 	return m.read()
 }
 
-// inspect proves that the installed version works on this machine and that the profile of this medium is the same. It
-// returns the volumes that the TPM unlocks.
-func (m *media) inspect(s *state) ([]partition, error) {
+// inspect proves that the installed version works on this machine and that the profile of this medium is the same.
+func (m *media) inspect(s *state) error {
 	modes := map[string]string{}
 
 	for _, name := range []string{"security-mode", "secure-boot-mode"} {
@@ -282,7 +281,7 @@ func (m *media) inspect(s *state) ([]partition, error) {
 		modes[name] = strings.TrimSpace(string(out))
 
 		if err != nil {
-			return nil, fail(kindState, "the TPM or Secure Boot of this machine is not what this release needs")
+			return fail(kindState, "the TPM or Secure Boot of this machine is not what this release needs")
 		}
 	}
 
@@ -290,11 +289,11 @@ func (m *media) inspect(s *state) ([]partition, error) {
 
 	err := m.attach("erofs", s.running.data.Node, usr, false)
 	if err != nil {
-		return nil, fail(kindState, "the installed version %s cannot be read", s.version)
+		return fail(kindState, "the installed version %s cannot be read", s.version)
 	}
 
 	if versionIn(m.read1(filepath.Join(usr, "lib/os-release"))) != s.version {
-		return nil, fail(kindState, "the boot image of version %s belongs to another version", s.version)
+		return fail(kindState, "the boot image of version %s belongs to another version", s.version)
 	}
 
 	for file, missing := range map[string]string{"encryption-profile": "tpm2", "secure-boot-profile": "required"} {
@@ -304,56 +303,41 @@ func (m *media) inspect(s *state) ([]partition, error) {
 		}
 
 		if installed != m.imageFile(file) {
-			return nil, fail(kindState, "the installed version has the profile %q and this medium %q: use the medium for that profile", installed, m.imageFile(file))
+			return fail(kindState, "the installed version has the profile %q and this medium %q: use the medium for that profile", installed, m.imageFile(file))
 		}
 	}
 
 	err = m.detach(usr)
 	if err != nil {
-		return nil, err
+		return err
+	}
+
+	image, err := readImage(filepath.Join(m.esp, s.entry(s.version).file))
+	if err != nil {
+		return err
 	}
 
 	_, tpm, _ := strings.Cut(modes["security-mode"], " ")
-	sealed := []partition{}
 
 	for _, p := range s.table[7:10] {
 		tokens, encrypted := m.luksTokens(s.disk, p)
 
 		switch {
 		case encrypted && tpm != "true":
-			return nil, fail(kindState, "%s is locked with a TPM that this machine does not have", p.Name)
+			return fail(kindState, "%s is locked with a TPM that this machine does not have", p.Name)
 		case !encrypted && tpm == "true":
-			return nil, fail(kindState, "%s is not encrypted although this machine has a TPM, which no version starts with", p.Name)
+			return fail(kindState, "%s is not encrypted although this machine has a TPM, which no version starts with", p.Name)
 		case encrypted && len(tokens) == 0:
-			return nil, fail(kindState, "%s has no key in the TPM", p.Name)
-		case encrypted:
-			sealed = append(sealed, p)
+			return fail(kindState, "%s has no key in the TPM", p.Name)
+		case encrypted && m.unlocks(s.disk, p, image.policyKey) != nil:
+			return fail(kindState, "the installed version itself cannot unlock %s", p.Name)
 		default:
-		}
-	}
-
-	if len(sealed) > 0 {
-		image, err := readImage(filepath.Join(m.esp, s.entry(s.version).file))
-		if err != nil {
-			return nil, err
-		}
-
-		for _, p := range sealed {
-			err = m.unlocks(s.disk, p, image.policyKey)
-			if err != nil {
-				return nil, fail(kindState, "the installed version itself cannot unlock %s", p.Name)
-			}
 		}
 	}
 
 	m.sayf("Checking the installed version, which must be able to start again.")
 
-	err = m.startable(s)
-	if err != nil {
-		return nil, err
-	}
-
-	return sealed, nil
+	return m.startable(s)
 }
 
 // bootLoaders are the places from which firmware, or another boot loader, starts the one of the disk.
