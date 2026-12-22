@@ -147,14 +147,10 @@ target=SERIAL
 erase=SERIAL
 ```
 
-A stable path also names the disk, and is consent by itself to overwrite it:
-
-```text
-target=/dev/disk/by-id/nvme-EXAMPLE
-```
-
-`/dev/disk/by-path/` works the same way. With `erase=` next to a `by-id` path,
-the serial must match too. Kernel names such as `/dev/sda` are refused because
+`target=` also takes a stable link, `/dev/disk/by-id/NAME` or
+`/dev/disk/by-path/NAME`. However the disk is named, only `erase=` with its
+serial lets the installer overwrite data. A disk with data and no usable serial
+must be erased elsewhere first. Kernel names such as `/dev/sda` are refused because
 they can change between boots. The installer stops before its first write if
 
 - the marker holds anything else, or sits on a disk that is not USB
@@ -168,8 +164,7 @@ they can change between boots. The installer stops before its first write if
 - the USB disk is unplugged during the five-second countdown
 
 If the copy fails or loses power part way, boot the USB disk again to start
-over. A target that was named by path or with `erase=` must still be named that
-way in the marker. Until the last write, the target's first sector holds a copy in progress mark instead of
+over. A target that was given with `erase=` still needs it in the marker. Until the last write, the target's first sector holds a copy in progress mark instead of
 a partition table, so the machine cannot boot from it.
 
 ## Encryption profiles

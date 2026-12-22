@@ -12,10 +12,10 @@ whole_match() {
     [ "$(printf '%s\n' "$1" | wc -l)" = 1 ] && printf '%s\n' "$1" | grep -Eqx "$2"
 }
 
-# A drive is named by serial or by a whole-drive by-id link, never by a kernel name such as nvme0n1.
+# A drive is named by serial or by a whole-drive link of kind by-$2, never by a kernel name such as nvme0n1.
 valid_drive_name() {
     ! printf '%s\n' "$1" | grep -Eqx '.*-part[0-9]+|nvme[0-9]+n[0-9]+|[shv]d[a-z]+' &&
-        whole_match "$1" "($serial_pattern|/dev/disk/by-id/[A-Za-z0-9][A-Za-z0-9._:+-]{3,200})"
+        whole_match "$1" "($serial_pattern|/dev/disk/by-$2/[A-Za-z0-9][A-Za-z0-9._:+-]{3,200})"
 }
 
 # check_drive_config FILE DRIVE_KEY: KEY=VALUE lines and # comments; DRIVE_KEY is required.
@@ -28,13 +28,16 @@ check_drive_config() {
     [ -z "$(sed -n 's/^\([a-z]*\)=.*/\1/p' "$1" | sort | uniq -d)" ] || return 1
     problem="$2= must name a drive by serial or /dev/disk/by-id link"
     named=$(config_value "$1" "$2")
-    valid_drive_name "$named" || return 1
+    # A slot may hold another drive later, so only the one-time installer target may name one.
+    links=id
+    [ "$2" != target ] || links='(id|path)'
+    valid_drive_name "$named" "$links" || return 1
     problem="erase= must repeat the serial of the drive in $2="
     consent=$(config_value "$1" erase)
     if [ -n "$consent" ]; then
         whole_match "$consent" "$serial_pattern" || return 1
         case "$named" in
-            /dev/disk/by-id/*) ;;
+            /dev/disk/by-*) ;;
             "$consent") ;;
             *) return 1 ;;
         esac
@@ -49,7 +52,7 @@ resolve_drive() {
     serial=$1
     link=
     case "$1" in
-        /dev/disk/by-id/*)
+        /dev/disk/by-*)
             link=$(readlink -e "$1") || return 1
             serial=$(printf '%s\n' "$drives" | sed -n "s|^$link disk ||p")
             problem="$1 is not a whole drive with a usable serial"

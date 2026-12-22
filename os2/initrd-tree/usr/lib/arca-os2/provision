@@ -203,8 +203,8 @@ install_from_usb() {
     holders=$(printf '%s\n' "$inventory" | sed -nE "s/^([^[:space:]]+)[[:blank:]]+${uuid}[[:blank:]]*$/\\1/Ip")
     [ "$holders" = "$usb_esp" ] || die 'another disk already holds Arca OS 2; erase or unplug it before installing'
 
-    # A path is consent to overwrite the disk it names; a serial needs erase= for that.
-    named=$target serial='' consent=$erase
+    # Naming a disk is never consent to overwrite it; only erase= is.
+    named=$target serial=''
     case "$named:$erase" in
         :)
             # TRAN comes last because it is empty for some controllers.
@@ -221,7 +221,6 @@ install_from_usb() {
             esac
             ;;
         /*:)
-            consent=$named
             target=$(readlink -f "$target") || die 'cannot resolve the installer target'
             ;;
         *)
@@ -285,18 +284,18 @@ GEOMETRY
             fi
             ;;
     esac
-    if [ -z "$consent" ] && ! $reusable; then
-        [ -z "$serial" ] || drive_empty "$target" ||
-            die "installer target $serial: $problem; add erase=$serial to arca-installer to erase it"
+    if [ -z "$erase" ] && ! $reusable; then
+        [ -z "$named" ] || drive_empty "$target" ||
+            die "installer target ${serial:-$named}: $problem; add erase=${serial:-SERIAL} to arca-installer to erase it"
         both_ends "$target" "$capacity" tr -dc '\0' ||
-            die "internal disk $target is not blank; set target= in arca-installer to overwrite it"
+            die "internal disk $target is not blank; set target= and erase= in arca-installer to overwrite it"
     fi
     boot_message "Arca OS 2 installer: erasing $target ($(lsblk -dno SIZE,MODEL "$target")) in 5 seconds; unplug the USB disk to stop."
     sleep 5
     [ -b "$disk" ] || die 'installation cancelled; nothing was written'
     extend_start || die 'could not extend the installer time limit; nothing was written'
     failed="failed to write Arca OS 2 to $target; boot the USB disk again to retry"
-    printf '%s' "$progress${consent:+, named target}" | write_target "$sector" bs="$sector" conv=sync || die "$failed"
+    printf '%s' "$progress${erase:+, named target}" | write_target "$sector" bs="$sector" conv=sync || die "$failed"
     write_target $((end - 1048576)) if="$disk" bs=4M iflag=fullblock,count_bytes,skip_bytes oflag=seek_bytes \
         skip=1048576 seek=1048576 count=$((end - 1048576)) || die "$failed"
     # The copy has no partition table yet, so map its ESP to remove the marker.

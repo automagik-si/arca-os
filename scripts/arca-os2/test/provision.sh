@@ -378,6 +378,8 @@ truncate -s 8M "$tmp/pristine/disk"
 printf 'label: gpt\n2048,2048\n4096,2048\n6144,2048\n' | sfdisk -q "$tmp/pristine/disk"
 printf 'payload' | dd of="$tmp/pristine/disk" bs=1 seek=$((8192 * 512 - 7)) conv=notrunc status=none
 by_id=$tmp/dev/disk/by-id/fixture-target
+by_path=$tmp/dev/disk/by-path/pci-0000:3b:00.0-nvme-1
+mkdir -p "${by_path%/*}"
 size=67108864
 installer() {
     run 1 2 3 4
@@ -387,6 +389,7 @@ installer() {
     truncate -s "$size" "$tmp/target"
     : >"$tmp/target1"
     ln -sfn "$tmp/target" "$by_id"
+    ln -sfn "$tmp/target" "$by_path"
     ln -sfn "$tmp/part1" "$tmp/dev/disk/by-partuuid/$uuid"
     : >"$tmp/marker"
     echo usb >"$tmp/transport"
@@ -400,6 +403,7 @@ installer() {
     printf '%s disk \n' "$tmp/target" >"$tmp/target-users"
     : >"$tmp/target-signature"
 }
+set_marker() { tr ' ' '\n' <<<"$1" >"$tmp/marker"; }
 put() { printf 'data' | dd of="$tmp/target" bs=1 seek="$1" conv=notrunc status=none; }
 mark() { printf 'arca-os2 copy in progress' | dd of="$tmp/target" conv=notrunc status=none; }
 target_holds_data() { printf 'label: gpt\n2048,2048\n' | sfdisk -q "$tmp/target"; }
@@ -459,7 +463,7 @@ echo count=1 >"$tmp/unreadable"
 leaves_target "cannot read installer target $tmp/target"
 installer
 target_holds_data
-printf '# chosen by hand\r\ntarget=%s\r\n' "$by_id" >"$tmp/marker"
+printf '# chosen by hand\r\ntarget=%s\r\nerase=TARGET.01\r\n' "$by_id" >"$tmp/marker"
 installs
 for bad_marker in "target=$tmp/target" 'target=' "Target=$by_id" /dev/sda; do
     installer
@@ -579,10 +583,10 @@ done
 installer
 echo '1 short' >"$tmp/stop-at"
 leaves_target "failed to write Arca OS 2 to $tmp/target"
-# A disk that was erased by name is never picked up without its name.
+# A disk that was erased by consent is never picked up without it.
 installer
 target_holds_data
-echo "target=$by_id" >"$tmp/marker"
+set_marker "target=$by_id erase=TARGET.01"
 echo '2 error' >"$tmp/stop-at"
 provision
 rm "$tmp"/{stop-at,umounts}
@@ -591,19 +595,25 @@ run 1 2 3 4
 leaves_target "internal disk $tmp/target is not blank"
 rm "$tmp/umounts"
 run 1 2 3 4
-echo "target=$by_id" >"$tmp/marker"
+set_marker "target=$by_id erase=TARGET.01"
 installs
 
 # A serial names the target too. It never overwrites anything without erase=, and every check above still applies.
-set_marker() { tr ' ' '\n' <<<"$1" >"$tmp/marker"; }
 installer
 printf '# spare drive\ntarget=TARGET.01\n' >"$tmp/marker"
 installs
-for consent in 'target=TARGET.01 erase=TARGET.01' "target=$by_id erase=TARGET.01"; do
+for named in TARGET.01 "$by_id" "$by_path"; do
+    installer
+    set_marker "target=$named"
+    installs
     installer
     target_holds_data
-    set_marker "$consent"
+    set_marker "target=$named erase=TARGET.01"
     installs
+    installer
+    target_holds_data
+    set_marker "target=$named"
+    leaves_target "installer target $named: $tmp/target is not blank; add erase="
 done
 while IFS='|' read -r body reason; do
     installer
@@ -618,6 +628,8 @@ target=TARGET.01 target=OTHER0001|invalid installer marker: repeated key
 target=TARGET.01 force=yes|invalid installer marker: unknown key
 target=TARGET.01 erase=TARGET.01 run=2|invalid installer marker: unknown key
 target=TARGET.01 erase=OTHER0001|invalid installer marker: erase= must repeat
+target=$by_path-part1 erase=TARGET.01|invalid installer marker: target= must name a drive
+target=$by_path erase=OTHER0001|erase= names OTHER0001 but the installer target is TARGET.01
 target=$by_id erase=OTHER0001|erase= names OTHER0001 but the installer target is TARGET.01
 target=TARGETX01|installer target: no drive matches TARGETX01
 target=MISSING01|installer target: no drive matches MISSING01
@@ -632,7 +644,7 @@ set_marker 'target=TARGET.01'
 printf '%s disk TARGET.01\n' "$tmp/clone" >>"$tmp/serials"
 leaves_target 'installer target: several drives report the serial TARGET.01'
 # Consent never covers a disk in use, of another sector size or too small.
-for body in 'target=TARGET.01 erase=TARGET.01' "target=$by_id"; do
+for body in 'target=TARGET.01 erase=TARGET.01' "target=$by_path erase=TARGET.01"; do
     installer
     set_marker "$body"
     printf '%s disk \n%s part /mnt\n' "$tmp/target" "$tmp/target1" >"$tmp/target-users"
