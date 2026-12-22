@@ -10,16 +10,31 @@ runuser_cmd=${ARCA_CONSOLE_RUNUSER:-runuser}
 qrencode_cmd=${ARCA_CONSOLE_QRENCODE:-qrencode}
 pair_tries=${ARCA_CONSOLE_PAIR_TRIES:-15}
 pair_delay=${ARCA_CONSOLE_PAIR_DELAY:-1}
+relay_tries=${ARCA_CONSOLE_RELAY_TRIES:-60}
 
-print_link_pair() {
+request_link() {
     result=$("$runuser_cmd" -u arca -- "$arca_cmd" link pair --config "$node_config" 2>/dev/null) || return 1
     link=$(printf '%s\n' "$result" | jq -er '
         select((.name | type == "string") and (.endpointId | type == "string")) |
         .link | select(type == "string" and startswith("arca://pair?"))') || return 1
+}
+
+# The ticket is unpadded base32; before the network is up it names no relay, and other networks cannot use the link.
+has_relay() {
+    ticket=${link##*[?&]t=}
+    ticket=$(printf '%s' "${ticket%%&*}" | sed 's/^endpoint//' | tr a-z A-Z)
+    while [ $((${#ticket} % 8)) -ne 0 ]; do ticket=$ticket=; done
+    printf '%s' "$ticket" | base32 -d 2>/dev/null | grep -aqE 'https?://'
+}
+
+print_link() {
     printf '%s\n' "$result" | jq -er '"Node: " + .name, "Endpoint ID: " + .endpointId' || return 1
     printf 'Pairing link: %s\n' "$link"
     "$qrencode_cmd" -t ANSIUTF8 "$link" || printf '%s\n' 'QR unavailable. Use the pairing link above.'
+    has_relay || printf '%s\n' "No relay reached yet, so this link may fail from other networks. Press 'p' for a new one."
 }
+
+print_link_pair() { request_link && print_link; }
 
 print_setup_code() {
     if result=$("$runuser_cmd" -u arca -- "$arca_cmd" setup-code --config "$node_config" 2>/dev/null); then
@@ -41,7 +56,17 @@ prompt='Press Enter to request the first-passkey setup code.'
 if jq -e '(.link != null) or (.fleet.enabled == true)' "$node_config" >/dev/null 2>&1; then
     prompt=$menu
     while [ "$pair_tries" -gt 0 ]; do
-        if print_link_pair; then break; fi
+        if request_link; then
+            if has_relay || [ "$relay_tries" -le 1 ]; then
+                print_link || printf '%s\n' "$unavailable"
+                break
+            fi
+            [ -n "${waiting:-}" ] || printf '%s\n' 'Waiting for the network before showing the pairing link...'
+            waiting=1
+            relay_tries=$((relay_tries - 1))
+            sleep "$pair_delay"
+            continue
+        fi
         pair_tries=$((pair_tries - 1))
         if [ "$pair_tries" -gt 0 ]; then sleep "$pair_delay"; fi
     done
