@@ -628,18 +628,16 @@ A power cut at any point leaves the old version startable. Start the media again
 Such a cut can also leave damage on the boot partition, and an older image never repairs
 it. The media treat it by this rule:
 
-1. They first only look, with `fsck.fat -n`.
-2. If that finds anything, they copy the boot partition into memory and repair the copy.
-   Then they compare every file there that can start the machine byte for byte with the
-   partition: all boot loaders and the installed boot image. If one is missing or differs,
-   if damage remains, or if there is no memory for the copy, they stop and change nothing.
-   What `fsck.fat` says is not enough to decide this, since it does not name every file that
-   a repair harms.
-3. If the repair changed only marks in the header of the copy, such as "not closed", the
-   partition itself is not repaired. Every other damage has to be repaired before a write,
-   because a file with a wrong chain can share its blocks with the new boot image.
-4. The partition itself is repaired last, after every other check has passed. The same files
-   are compared again after that, and once more after the last write.
+1. They first only look, with `fsck.fat -n`. Marks in the header, such as "not closed", need
+   no repair. Every other damage has to be repaired before a write, because a file with a
+   wrong chain can share its blocks with the new boot image.
+2. For that they copy the boot partition into memory and repair the copy. All boot loaders and
+   the installed boot image must be there with the content that they have on the partition. If
+   something is missing or differs, if damage remains, or if there is no memory for the copy,
+   they stop and change nothing. What `fsck.fat` says is not enough to decide this, since it
+   does not name every file that a repair harms.
+3. The partition itself is repaired last, after every other check has passed. The same content
+   is compared again after that, and once more after the last write.
 
 An installed version checks the boot partition at each start by the same rule, see
 [A damaged boot partition](#a-damaged-boot-partition).
@@ -768,22 +766,17 @@ labels that a cut left half changed.
 
 `arca-os2-esp-check.service` looks at the ESP at each start, before anything opens it. It
 changes nothing when it is intact or has only marks in its header, such as "not closed" after
-a power cut. Otherwise it tries the repair on a copy in `/var/lib/arca-os2`, and compares
-every boot loader and every boot image there with the ESP. Only if they are all the same does
-it repair the ESP itself. If not, if there is no room for the copy, or after one minute, it
-leaves the ESP alone, and the machine starts as before. Arca then says what is wrong and
-takes no update.
+a power cut. Otherwise it tries the repair on a copy in `/var/lib/arca-os2`, and looks there
+for the content of every boot loader and every boot image that can be read today. Only if all
+of it is there does it repair the ESP itself. A power cut in a rename leaves two names for one
+boot image. The repair empties one of them, so the check then leaves the name that counts.
+Whatever a power cut leaves of an update is solved like this by the next start.
 
-To solve it, write the boot partition anew on the running machine, and restart. Keep the
-power on during this time, because in between the machine cannot start:
-
-```sh
-cp -a /boot /var/lib/arca-os2/boot-files && diff -r /boot/EFI /var/lib/arca-os2/boot-files/EFI && sync &&
-    umount /boot && mkfs.fat -F 32 -n ESP /dev/arca-os2-esp && mount /dev/arca-os2-esp /boot &&
-    cp -a /var/lib/arca-os2/boot-files/. /boot/ && sync && diff -r /boot/EFI /var/lib/arca-os2/boot-files/EFI && echo DONE
-```
-
-Restart only after `DONE`. Delete `/var/lib/arca-os2/boot-files` when the machine is back.
+If the repair would lose content, if there is no room for the copy, or after one minute, it
+leaves the ESP alone, and the machine starts as before. Arca then says what is wrong and takes
+no update. A power cut does not do this: it takes a disk that loses or changes data. Nothing in
+Arca can solve it yet. Restart once, in case it was only slow or full. After that the boot
+partition has to be written anew at the machine or its remote console, and the disk checked.
 
 ### The trial
 

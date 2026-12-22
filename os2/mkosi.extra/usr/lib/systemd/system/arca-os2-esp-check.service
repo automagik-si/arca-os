@@ -8,9 +8,8 @@ Before=boot.mount
 
 [Service]
 Type=oneshot
-RemainAfterExit=yes
 # A damaged partition may still start this machine, so nothing here stops the start.
 ExecStart=-/usr/lib/arca-os2/os-update check-boot
-# It gives up by itself after a minute. What it has mounted goes with it.
+# It gives up by itself after a minute. Then nothing of it is left, so that /boot can be mounted.
 TimeoutStartSec=90s
 PrivateMounts=yes

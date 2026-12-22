@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -19,10 +20,11 @@ import (
 // bootVolume is a boot partition and what it takes to check and repair it. The rescue media use it, and each start of an
 // installed version before it opens the partition.
 type bootVolume struct {
-	fsck    string
-	run     string
-	mount   func(kind string, source string, target string, write bool) error
-	unmount func(target string) error
+	fsck     string
+	run      string
+	readCopy func(volume string, found func(name string, digest string)) error
+	mount    func(kind string, source string, target string, write bool) error
+	unmount  func(target string) error
 
 	mounted []string
 	// node is the partition, once it was recognized.
@@ -51,8 +53,8 @@ var harmless = regexp.MustCompile(`^(?:` + strings.Join([]string{
 }, "|") + `)$`)
 
 // examine says whether a boot partition needs a repair, without changing it.
-func (b *bootVolume) examine(node string) (bool, error) {
-	found, err := command(b.fsck, "-n", node).Output()
+func (b *bootVolume) examine(ctx context.Context, node string) (bool, error) {
+	found, err := exec.CommandContext(ctx, b.fsck, "-n", node).Output() //nolint:gosec
 	if err == nil {
 		return false, nil
 	}
@@ -72,16 +74,16 @@ func (b *bootVolume) examine(node string) (bool, error) {
 }
 
 // mend repairs a boot partition until the check finds nothing: what one pass frees can be missing in a file before it.
-func (b *bootVolume) mend(node string) error {
+func (b *bootVolume) mend(ctx context.Context, node string) error {
 	for range 5 {
-		err := command(b.fsck, "-a", node).Run()
+		err := exec.CommandContext(ctx, b.fsck, "-a", node).Run() //nolint:gosec
 
 		var exit *exec.ExitError
 		if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) {
 			break
 		}
 
-		found, err := b.examine(node)
+		found, err := b.examine(ctx, node)
 		if err == nil && !found {
 			return nil
 		}
@@ -100,9 +102,13 @@ func (*bootVolume) bootFiles(root string, version string) map[string]string {
 
 		for _, path := range found {
 			name := strings.TrimPrefix(path, root+"/")
+			if !startsMachine(name, version) {
+				continue
+			}
 
-			match := entryPattern.FindStringSubmatch(filepath.Base(name))
-			if strings.HasPrefix(name, "EFI/Linux/") && (match == nil || version != "" && match[1] != version) {
+			// systemd-boot skips an empty image, which a cut in a rename leaves.
+			info, err := os.Stat(path)
+			if err != nil || info.Size() == 0 {
 				continue
 			}
 
@@ -116,23 +122,52 @@ func (*bootVolume) bootFiles(root string, version string) map[string]string {
 	return files
 }
 
-// unchanged says whether each file that can start this machine is byte for byte what it was before the first write.
-func (b *bootVolume) unchanged(root string, version string) bool {
-	now := b.bootFiles(root, version)
+func startsMachine(name string, version string) bool {
+	folder, base := filepath.Split(name)
+	if !strings.EqualFold(folder, "EFI/Linux/") {
+		return true
+	}
 
-	for name, digest := range b.kept {
-		if now[name] != digest {
+	match := entryPattern.FindStringSubmatch(base)
+
+	return match != nil && (version == "" || match[1] == version)
+}
+
+// keeps says whether these files have all the content in kept. A boot loader has to be where it was. A boot image may have
+// another name of its version, since a cut in a rename leaves two names for one content, and a repair leaves one of them.
+func keeps(files map[string]string, kept map[string]string) bool {
+	content := func(name string, digest string) string {
+		match := entryPattern.FindStringSubmatch(filepath.Base(name))
+		if match != nil {
+			name = filepath.Join(filepath.Dir(name), match[1])
+		}
+
+		return strings.ToLower(name) + " " + digest
+	}
+
+	found := map[string]bool{}
+	for name, digest := range files {
+		found[content(name, digest)] = true
+	}
+
+	for name, digest := range kept {
+		if !found[content(name, digest)] {
 			return false
 		}
 	}
 
-	return len(b.kept) > 0
+	return len(kept) > 0
+}
+
+// unchanged says whether the files that can start this machine have the content that they had before the first write.
+func (b *bootVolume) unchanged(root string, version string) bool {
+	return keeps(b.bootFiles(root, version), b.kept)
 }
 
 // rehearse makes the repair on a copy first and looks at the result. What fsck.fat says does not name every file that it
 // harms: when the chain of one file runs on into another, it frees the blocks behind it, whoever owns them.
-func (b *bootVolume) rehearse(volume string, version string) (err error) {
-	err = copyVolume(b.node, volume)
+func (b *bootVolume) rehearse(ctx context.Context, volume string, version string) error {
+	err := copyVolume(b.node, volume)
 	if errors.Is(err, unix.ENOSPC) {
 		return fail(kindState, "the boot partition is damaged, and this machine has too little free space to try the repair on a copy first")
 	}
@@ -141,21 +176,23 @@ func (b *bootVolume) rehearse(volume string, version string) (err error) {
 		return fail(kindState, "the boot partition cannot be read")
 	}
 
-	err = b.mend(volume)
+	err = b.mend(ctx, volume)
 	if err != nil {
 		return err
 	}
 
-	result := filepath.Join(b.run, "repaired")
+	files := map[string]string{}
 
-	err = b.attach("loop", volume, result, false)
+	err = b.readCopy(volume, func(name string, digest string) {
+		if startsMachine(name, version) {
+			files[name] = digest
+		}
+	})
 	if err != nil {
 		return err
 	}
 
-	defer func() { err = errors.Join(err, b.detach(result)) }()
-
-	if !b.unchanged(result, version) {
+	if !keeps(files, b.kept) {
 		return fail(kindState, "the boot partition is damaged, and on a copy the repair destroyed a file that this machine needs to start")
 	}
 
@@ -203,7 +240,7 @@ func copyVolume(from string, to string) error {
 
 // repair does on the partition what the copy has shown to be harmless, and nothing may have it open.
 func (b *bootVolume) repair() error {
-	err := b.mend(b.node)
+	err := b.mend(context.Background(), b.node)
 	if err != nil {
 		return err
 	}
@@ -213,52 +250,89 @@ func (b *bootVolume) repair() error {
 	return nil
 }
 
-// guard is the check at each start of an installed version. It changes nothing unless a repair leaves every boot file as it
-// is, since the machine starts today, damaged or not.
-func (b *bootVolume) guard(volume string) error {
-	// A check that was cut off has left its copy.
-	_ = os.Remove(volume)
+// twins are the versions with one boot image under two names, and the name that counts.
+func (s *state) twins() map[string]string {
+	seen, twins := map[string]bool{}, map[string]string{}
 
-	broken, err := b.examine(b.node)
-	if err != nil || !broken {
-		return err
+	for _, e := range s.entries {
+		if seen[e.version] {
+			twins[e.version] = s.entry(e.version).file
+		}
+
+		seen[e.version] = true
 	}
 
-	defer func() { _ = os.Remove(volume) }()
+	return twins
+}
 
-	target := filepath.Join(b.run, "esp")
-
-	err = b.attach("vfat", b.node, target, false)
-	if err != nil {
-		return fail(kindState, "the boot partition is damaged and cannot be read")
-	}
-
-	b.kept = b.bootFiles(target, "")
-
-	err = errors.Join(b.rehearse(volume, ""), b.detach(target))
+// untwin gives those images their name back, when the repair has emptied that one, and removes the other.
+func (m *machine) untwin(twins map[string]string) error {
+	entries, err := m.entries()
 	if err != nil {
 		return err
 	}
 
-	err = b.repair()
+	s := &state{entries: entries}
+
+	for version, file := range twins {
+		if s.entry(version) == nil {
+			return fail(kindInternal, "the boot image of version %s is gone", version)
+		}
+
+		err = m.settle(s, version, file)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// tryRepair is the check at each start of an installed version, which starts today, damaged or not. It changes nothing, and
+// says whether the partition needs a repair that loses no boot file.
+func (m *machine) tryRepair(ctx context.Context, b *bootVolume, volume string) (map[string]string, error) {
+	var err error
+
+	b.broken, err = b.examine(ctx, b.node)
+	if err != nil || !b.broken {
+		return nil, err
+	}
+
+	err = b.attach("vfat", b.node, m.boot, false)
+	if err != nil {
+		return nil, fail(kindState, "the boot partition is damaged and cannot be read")
+	}
+
+	b.kept = b.bootFiles(m.boot, "")
+	entries, err := m.entries()
+	s := &state{entries: entries}
+
+	return s.twins(), errors.Join(err, b.detach(m.boot), b.rehearse(ctx, volume, ""))
+}
+
+// repairBoot is what follows a trial that went well.
+func (m *machine) repairBoot(b *bootVolume, twins map[string]string) error {
+	err := b.repair()
 	if err != nil {
 		return err
 	}
 
-	err = b.attach("vfat", b.node, target, false)
+	err = b.attach("vfat", b.node, m.boot, true)
 	if err != nil {
 		return err
 	}
 
-	if !b.unchanged(target, "") {
+	if b.unchanged(m.boot, "") {
+		err = m.untwin(twins)
+	} else {
 		err = fail(kindState, "the repair of the boot partition changed a file that this machine needs to start")
 	}
 
-	return errors.Join(err, b.detach(target))
+	return errors.Join(err, b.detach(m.boot))
 }
 
-// checkBoot runs guard before /boot is mounted, and always lets the machine start. Arca shows what is wrong as the reason why
-// there are no updates.
+// checkBoot looks at the boot partition before /boot is mounted, and always lets the machine start. Arca shows what is wrong as
+// the reason why there are no updates.
 func (m *machine) checkBoot(b *bootVolume, limit time.Duration) error {
 	_ = os.Remove(m.trouble)
 
@@ -276,15 +350,40 @@ func (m *machine) checkBoot(b *bootVolume, limit time.Duration) error {
 		return err
 	}
 
+	copied := filepath.Join(m.records, "boot-copy")
+	_ = os.Remove(copied)
+
+	private := *m
+	private.boot = filepath.Join(b.run, "esp")
+	private.esp = filepath.Join(private.boot, "EFI/Linux")
+
+	// The limit is for the trial, and ends its fsck.fat too. Nothing cuts off a repair of the partition itself.
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+
+	var twins map[string]string
+
 	done := make(chan error, 1)
 
-	go func() { done <- b.guard(filepath.Join(m.records, "boot-copy")) }()
+	go func() {
+		var err error
+
+		twins, err = private.tryRepair(ctx, b, copied)
+		done <- err
+	}()
 
 	select {
 	case err = <-done:
-	case <-time.After(limit):
-		err = fail(kindState, "the check of the boot partition took too long")
+	case <-time.After(limit + 5*time.Second): // The disk does not answer.
 	}
+
+	if ctx.Err() != nil {
+		err = fail(kindState, "the check of the boot partition took too long")
+	} else if err == nil && b.broken {
+		err = private.repairBoot(b, twins)
+	}
+
+	_ = os.Remove(copied)
 
 	if err == nil {
 		return nil
@@ -292,7 +391,7 @@ func (m *machine) checkBoot(b *bootVolume, limit time.Duration) error {
 
 	m.notef("%v", err)
 
-	words := err.Error() + `. There are no updates until this is solved: see "A damaged boot partition" in the README of Arca OS 2`
+	words := err.Error() + `. The machine takes no updates until this is solved: see "A damaged boot partition" in the README of Arca OS 2`
 
 	return errors.Join(os.MkdirAll(filepath.Dir(m.trouble), 0o755), os.WriteFile(m.trouble, []byte(words), 0o644)) //nolint:gosec
 }
@@ -346,8 +445,9 @@ func mountVolume(kind string, source string, target string, write bool) error {
 	switch kind {
 	case "tmpfs":
 		options += ",mode=0700,size=80%"
-	case "loop":
-		kind, options = "vfat", options+",loop"
+	case "vfat":
+		// A new name is on the disk before the old one goes.
+		options += ",dirsync"
 	default:
 	}
 

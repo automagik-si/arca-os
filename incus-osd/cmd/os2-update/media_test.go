@@ -15,6 +15,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -104,7 +106,7 @@ func newMediaFixture(t *testing.T) *mediaFixture {
 	base := *testMachine(f.dir)
 	base.sysupdate = f.sysupdate
 	f.media = &media{
-		machine: base, bootVolume: bootVolume{fsck: path("fsck"), run: path("run"), mount: f.mount, unmount: os.Remove},
+		machine: base, bootVolume: bootVolume{fsck: path("fsck"), run: path("run"), readCopy: f.readCopy, mount: f.mount, unmount: os.Remove},
 		settingsFile: path("arca-upgrade.cred"), sys: path("sys"), dev: path("dev"), transfers: path("transfers"), networks: path("run/network"),
 		veritysetup: path("veritysetup"), udevadm: path("udevadm"), screen: f.screen,
 		answers: make(chan string), volumes: func(string) []string { return []string{"stick"} },
@@ -128,10 +130,9 @@ func (f *mediaFixture) putBytes(path string, content []byte) {
 // mount shows the folder that stands for a volume.
 func (f *mediaFixture) mount(kind string, source string, target string, write bool) error {
 	folder := map[string]string{
-		"stick": "medium", f.node(): "volume", f.image() + "2": "usr-a", "tmpfs": "tmp-" + filepath.Base(target), filepath.Join(f.dir, "run/copy/esp"): "copied",
-		filepath.Join(f.dir, "records/boot-copy"): "copied",
+		"stick": "medium", f.node(): "volume", f.image() + "2": "usr-a", "tmpfs": "tmp-" + filepath.Base(target),
 	}[source]
-	if folder == "" || (kind == "erofs") != (folder == "usr-a") || (kind == "loop") != (folder == "copied") {
+	if folder == "" || (kind == "erofs") != (folder == "usr-a") {
 		return os.ErrInvalid
 	}
 
@@ -139,12 +140,7 @@ func (f *mediaFixture) mount(kind string, source string, target string, write bo
 		f.opened = append(f.opened, write)
 	}
 
-	_, err := os.Stat(filepath.Join(f.dir, folder))
-	if folder == "copied" && err != nil {
-		folder = "volume"
-	}
-
-	err = os.MkdirAll(filepath.Join(f.dir, folder), 0o700)
+	err := os.MkdirAll(filepath.Join(f.dir, folder), 0o700)
 	if err != nil {
 		return err
 	}
@@ -152,6 +148,22 @@ func (f *mediaFixture) mount(kind string, source string, target string, write bo
 	_ = os.Remove(target)
 
 	return os.Symlink(filepath.Join(f.dir, folder), target)
+}
+
+// readCopy finds in a repaired copy what is on the boot partition, or what a test has put into "copied" for it.
+func (f *mediaFixture) readCopy(volume string, found func(name string, digest string)) error {
+	root := filepath.Join(f.dir, "copied")
+	if !exists(root) {
+		root = filepath.Join(f.dir, "volume")
+	}
+
+	for name, digest := range f.media.bootFiles(root, "") {
+		found(name, digest)
+	}
+
+	_, err := os.Stat(volume)
+
+	return err
 }
 
 func (f *mediaFixture) node() string { return f.image() + "1" }
@@ -837,12 +849,46 @@ func TestMediaPromiseOnlyWhatTheyReadBack(t *testing.T) {
 		require.Equal(t, []string{versionA + ".efi", versionB + "+3-0.efi"}, f.images())
 	}
 
-	// A repair that brings back a boot image that the checks did not see.
+	// A cut in a rename left two names, and the repair empties the one that counts.
 	f := newMediaFixture(t)
+	image, err := os.ReadFile(f.file(versionA + ".efi"))
+	require.NoError(t, err)
+	f.putBytes(f.file(versionA+"+2-1.efi"), image)
+	f.spoil(2000)
+	f.checks(`[ "${2##*/}" = esp ] || : >` + f.file(versionA+".efi"))
+	require.NoError(t, f.upgrade(), f.screen)
+	require.Equal(t, []string{versionA + ".efi", versionB + "+3-0.efi"}, f.images())
+	require.Equal(t, int64(len(image)), sizeOf(f.file(versionA+".efi")))
+
+	// A repair that brings back a boot image that the checks did not see.
+	f = newMediaFixture(t)
 	f.spoil(2000)
 	f.checks(`[ "${2##*/}" = esp ] || cp ` + f.file(versionA+".efi") + " " + f.file("202512010000.efi"))
 	require.ErrorContains(t, f.upgrade(), "the disk changed during the checks")
 	require.NoFileExists(t, f.calls)
+}
+
+func TestContentCountsAndNotTheNameOfABootImage(t *testing.T) {
+	t.Parallel()
+
+	kept := map[string]string{espInstalled: "a", espArmed: "b", espWritten: "b", espLoader: "c", espSystemd: "c"}
+
+	for name, test := range map[string]struct {
+		want  bool
+		files map[string]string
+	}{
+		"the same":                       {true, kept},
+		"one of two names":               {true, map[string]string{espInstalled: "a", espWritten: "b", espLoader: "c", espSystemd: "c"}},
+		"a new name":                     {true, map[string]string{espAside: "a", espCounted: "b", espLoader: "c", espSystemd: "c"}},
+		"a lost image":                   {false, map[string]string{espInstalled: "a", espLoader: "c", espSystemd: "c"}},
+		"another content":                {false, map[string]string{espInstalled: "x", espArmed: "b", espLoader: "c", espSystemd: "c"}},
+		"the content of another one":     {false, map[string]string{espInstalled: "b", espArmed: "a", espLoader: "c", espSystemd: "c"}},
+		"a loader only at another place": {false, map[string]string{espInstalled: "a", espArmed: "b", espSystemd: "c"}},
+	} {
+		require.Equal(t, test.want, keeps(test.files, kept), name)
+	}
+
+	require.False(t, keeps(kept, nil), "nothing was read, so nothing is proven")
 }
 
 // A line that nobody knows means a repair, which is tried on a copy first.
@@ -864,7 +910,10 @@ type espVolume struct {
 	*bootVolume
 
 	t        *testing.T
+	machine  *machine
 	contents map[string][]byte
+	// names are the boot files on it when it was opened for writing, with their sizes.
+	names map[string]int64
 	// moments are the volume before a new boot image, and at each step of an update.
 	moments  [][]byte
 	clusters map[string]int
@@ -875,13 +924,19 @@ type espVolume struct {
 }
 
 const (
+	espFolder    = "EFI/Linux/"
 	espInstalled = "EFI/Linux/ArcaOS_" + versionA + ".efi"
 	espWritten   = "EFI/Linux/ArcaOS_" + versionB + "+0-0.efi"
 	espArmed     = "EFI/Linux/ArcaOS_" + versionB + "+3-0.efi"
+	espCounted   = "EFI/Linux/ArcaOS_" + versionB + "+2-1.efi"
+	espConfirmed = "EFI/Linux/ArcaOS_" + versionB + ".efi"
+	espAside     = "EFI/Linux/ArcaOS_" + versionA + "+0.efi"
 	espLoader    = "EFI/BOOT/BOOTX64.EFI"
 	espSystemd   = "EFI/systemd/systemd-bootx64.efi"
 	espSort      = "loader/entries.srel"
 )
+
+var espNames = []string{espInstalled, espWritten, espArmed, espCounted, espConfirmed, espAside, espLoader, espSystemd}
 
 func (v *espVolume) run(name string, args ...string) {
 	v.t.Helper()
@@ -896,22 +951,11 @@ func newESPVolume(t *testing.T) *espVolume {
 	dir := t.TempDir()
 	v := &espVolume{t: t, contents: map[string][]byte{}, clusters: map[string]int{}}
 	v.bootVolume = &bootVolume{
-		fsck: "/usr/sbin/fsck.fat", run: filepath.Join(dir, "run"), node: filepath.Join(dir, "esp"), unmount: os.RemoveAll,
-		mount: func(kind string, source string, target string, _ bool) error {
-			for _, name := range []string{espInstalled, espLoader, espSystemd, espWritten, espArmed} {
-				path := filepath.Join(target, name)
-				if kind == "tmpfs" || os.MkdirAll(filepath.Dir(path), 0o700) != nil {
-					continue
-				}
-
-				// Damage can lead in circles, or end in half a file.
-				if command("timeout", "5", "mcopy", "-n", "-i", source, "::/"+name, path).Run() != nil {
-					_ = os.Remove(path)
-				}
-			}
-
-			return nil
-		},
+		fsck: "/usr/sbin/fsck.fat", run: filepath.Join(dir, "run"), node: filepath.Join(dir, "esp"), readCopy: readFAT, mount: v.mount, unmount: v.unmount,
+	}
+	v.machine = &machine{
+		records: filepath.Join(dir, "records"), trouble: filepath.Join(dir, "trouble"), log: filepath.Join(dir, "log"),
+		flush: func(string) error { return nil }, place: func(string) int { return 0 },
 	}
 	v.store(nil)
 	v.run("/usr/sbin/mkfs.fat", "-F", "32", "-s", "1", v.node)
@@ -956,6 +1000,77 @@ func newESPVolume(t *testing.T) *espVolume {
 	}
 
 	return v
+}
+
+func (v *espVolume) mount(_ string, source string, target string, write bool) error {
+	v.names = map[string]int64{}
+
+	for _, name := range espNames {
+		path := filepath.Join(target, name)
+
+		err := os.MkdirAll(filepath.Dir(path), 0o700)
+		if err != nil {
+			return err
+		}
+
+		// Damage can lead in circles, or end in half a file.
+		if command("timeout", "5", "mcopy", "-n", "-i", source, "::/"+name, path).Run() != nil {
+			_ = os.Remove(path)
+		} else if write {
+			v.names[name] = sizeOf(path)
+		}
+	}
+
+	return nil
+}
+
+func sizeOf(path string) int64 {
+	info, err := os.Stat(path)
+	if err != nil {
+		return -1
+	}
+
+	return info.Size()
+}
+
+// unmount brings the names in the folder to the volume, if it was open for writing. Only a rename makes a new one here.
+func (v *espVolume) unmount(target string) error {
+	var gone, added []string
+
+	for _, name := range espNames {
+		before, was := v.names[name]
+		now := sizeOf(filepath.Join(target, name))
+
+		if len(v.names) == 0 || was && now == before {
+			continue
+		}
+
+		if was {
+			gone = append(gone, name)
+		}
+
+		if now >= 0 {
+			added = append(added, name)
+		}
+	}
+
+	// A name that is on both lists was empty and is taken over.
+	for _, name := range gone {
+		if slices.Contains(added, name) || len(added) == 0 {
+			v.run("mdel", "-i", v.node, "::/"+name)
+		}
+	}
+
+	for _, name := range gone {
+		if len(added) > 0 && !slices.Contains(added, name) {
+			v.run("mren", "-i", v.node, "::/"+name, "::/"+added[0])
+			added = added[1:]
+		}
+	}
+
+	require.Empty(v.t, added)
+
+	return os.RemoveAll(target)
 }
 
 // store writes the start of the volume, which has everything on it. load reads it.
@@ -1013,14 +1128,14 @@ func (v *espVolume) decide(volume []byte, name string) string {
 
 	var err error
 
-	v.broken, err = v.examine(v.node)
+	v.broken, err = v.examine(v.t.Context(), v.node)
 	if err != nil {
 		return "refused"
 	}
 
 	found := v.broken
 	if found {
-		err = v.rehearse(filepath.Join(v.t.TempDir(), "copy"), versionA)
+		err = v.rehearse(v.t.Context(), filepath.Join(v.t.TempDir(), "copy"), versionA)
 	}
 
 	require.Empty(v.t, v.mounted)
@@ -1033,12 +1148,12 @@ func (v *espVolume) decide(volume []byte, name string) string {
 		// The writer adds a boot image, and one day somebody repairs the partition.
 		v.run("mcopy", "-D", "o", "-i", v.node, filepath.Join(filepath.Dir(v.node), "file"), "::/EFI/Linux/new.efi")
 		require.True(v.t, v.whole(), "%s: a write without a repair costs a boot file", name)
-		require.NoError(v.t, v.mend(v.node))
+		require.NoError(v.t, v.mend(v.t.Context(), v.node))
 		require.True(v.t, v.whole(), "%s: a later repair costs a boot file", name)
 
 		return "written"
 	default:
-		require.NoError(v.t, v.mend(v.node))
+		require.NoError(v.t, v.mend(v.t.Context(), v.node))
 		require.True(v.t, v.whole(), "%s: the repair costs a boot file", name)
 
 		return "repaired"
@@ -1064,20 +1179,18 @@ func (v *espVolume) start(volume []byte, name string) bool {
 	v.store(volume)
 
 	before := v.files()
-	err := v.guard(filepath.Join(v.t.TempDir(), "copy"))
+	require.NoError(v.t, v.machine.checkBoot(v.bootVolume, time.Minute))
 	require.Empty(v.t, v.mounted)
 
-	if err != nil {
-		require.True(v.t, bytes.Equal(volume, v.load()), "%s: the partition changed: %v", name, err)
+	alone := exists(v.machine.trouble)
+	if alone {
+		require.True(v.t, bytes.Equal(volume, v.load()), "%s: the partition changed", name)
 	}
 
 	after := v.files()
+	require.True(v.t, len(before) == 0 || keeps(after, before), "%s: the start costs a boot file: %v, %v", name, before, after)
 
-	for file, digest := range before {
-		require.Equal(v.t, digest, after[file], "%s: the start costs %s", name, file)
-	}
-
-	return err != nil
+	return alone
 }
 
 func (v *espVolume) files() map[string]string {
@@ -1087,6 +1200,148 @@ func (v *espVolume) files() map[string]string {
 	defer func() { require.NoError(v.t, v.detach(folder)) }()
 
 	return v.bootFiles(folder, "")
+}
+
+func (v *espVolume) firstBlock(name string) int {
+	out, err := command("mshowfat", "-i", v.node, "::/"+name).Output()
+	require.NoError(v.t, err)
+
+	first, err := strconv.Atoi(regexp.MustCompile(`<([0-9]+)`).FindStringSubmatch(string(out))[1])
+	require.NoError(v.t, err)
+
+	return first
+}
+
+// entry returns where the folder entry of a file is, which names its first block and its size.
+func (v *espVolume) entry(volume []byte, first int, size int) int {
+	for _, folder := range v.folders {
+		for at := folder; at < folder+512; at += 32 {
+			entry := volume[at:]
+			if entry[11] == 0x20 && entry[0] != 0xe5 && int(binary.LittleEndian.Uint16(entry[26:])) == first && int(binary.LittleEndian.Uint32(entry[28:])) == size {
+				return at
+			}
+		}
+	}
+
+	v.t.Fatal("no such folder entry")
+
+	return 0
+}
+
+// renamed returns the volume at each step of a rename by the kernel: the new name is empty, then it has the content too, and
+// then the old one goes. A name that exists already is taken over.
+func (v *espVolume) renamed(volume []byte, from string, to string) [][]byte {
+	v.store(volume)
+
+	size := len(v.contents[from])
+	first := v.firstBlock(from)
+	old := v.entry(volume, first, size)
+
+	if command("mdir", "-i", v.node, "::/"+to).Run() == nil {
+		v.run("mdel", "-i", v.node, "::/"+to)
+	}
+
+	empty := filepath.Join(v.t.TempDir(), "empty")
+	require.NoError(v.t, os.WriteFile(empty, nil, 0o600))
+	v.run("mcopy", "-i", v.node, empty, "::/"+to)
+
+	steps := [][]byte{v.load(), nil, nil}
+	steps[1] = bytes.Clone(steps[0])
+	entry := v.entry(steps[1], 0, 0)
+	copy(steps[1][entry+26:], volume[old+26:old+32])
+
+	steps[2] = bytes.Clone(steps[1])
+	for at := old; at == old || steps[2][at+11] == 0x0f; at -= 32 {
+		steps[2][at] = 0xe5
+	}
+
+	v.contents[to] = v.contents[from]
+
+	return steps
+}
+
+// Whatever a power cut leaves of the steps of an update, the next start repairs it, and each image has one name again.
+func TestAStartRepairsEveryCut(t *testing.T) {
+	t.Parallel()
+
+	// The kernel takes the first free place in the folder, so the new name can come before the old one or after it, and fsck.fat
+	// empties the second one.
+	for _, order := range []string{"no free place", "a free place"} {
+		v := newESPVolume(t)
+		volume := v.moments[0]
+		image := filepath.Join(filepath.Dir(v.node), "file")
+
+		check := func(state []byte, name string, kept ...string) {
+			name = order + ", " + name
+			require.False(t, v.start(state, name), "%s: left alone", name)
+
+			broken, err := v.examine(t.Context(), v.node)
+			require.NoError(t, err)
+			require.False(t, broken, "%s: not repaired", name)
+
+			versions := map[string]bool{}
+
+			for file := range v.files() {
+				if strings.HasPrefix(file, espFolder) {
+					version := entryPattern.FindStringSubmatch(filepath.Base(file))[1]
+					require.False(t, versions[version], "%s: two names", name)
+
+					versions[version] = true
+				}
+			}
+
+			for _, file := range kept {
+				require.Contains(t, v.files(), file, name)
+			}
+		}
+
+		// Any part of a step can be on the disk.
+		between := func(before []byte, after []byte, name string, kept ...string) {
+			for sector := range len(before) / 512 {
+				if !bytes.Equal(before[sector*512:(sector+1)*512], after[sector*512:(sector+1)*512]) {
+					check(cut(before, after, func(s int) bool { return s <= sector }), fmt.Sprintf("%s, up to sector %d", name, sector), kept...)
+					check(cut(before, after, func(s int) bool { return s >= sector }), fmt.Sprintf("%s, from sector %d", name, sector), kept...)
+				}
+			}
+		}
+
+		v.store(volume)
+
+		if order == "a free place" {
+			v.run("mcopy", "-i", v.node, image, "::/"+espArmed)
+			v.run("mcopy", "-i", v.node, image, "::/"+espWritten)
+			v.run("mdel", "-i", v.node, "::/"+espArmed)
+		} else {
+			v.run("mcopy", "-i", v.node, image, "::/"+espWritten)
+			between(volume, v.load(), "a new image", espInstalled)
+			v.store(volume)
+			v.run("mcopy", "-i", v.node, image, "::/"+espWritten)
+		}
+
+		volume = v.load()
+
+		for _, step := range []struct{ from, to, both string }{
+			{espWritten, espArmed, espArmed},
+			{espArmed, espCounted, espArmed},
+			{espCounted, espConfirmed, espConfirmed},
+			{espInstalled, espAside, espInstalled},
+			{espAside, espInstalled, espInstalled},
+		} {
+			steps := v.renamed(volume, step.from, step.to)
+			name := filepath.Base(step.from) + " to " + filepath.Base(step.to)
+			between(volume, steps[0], name+", the empty name")
+			check(steps[0], name+", the new name is empty", step.from)
+			between(steps[0], steps[1], name+", the content")
+			check(steps[1], name+", both names", step.both)
+			between(steps[1], steps[2], name+", the old name goes")
+			check(steps[2], name, step.to)
+			volume = steps[2]
+		}
+
+		v.store(volume)
+		v.run("mdel", "-i", v.node, "::/"+espInstalled)
+		between(volume, v.load(), "the old version goes", espConfirmed)
+	}
 }
 
 func TestMediaRepairLosesNoBootFile(t *testing.T) {
@@ -1277,7 +1532,7 @@ func TestADamagedBootPartitionIsReported(t *testing.T) {
 
 	copied := filepath.Join(f.records, "boot-copy")
 	check := func(limit time.Duration) string {
-		require.NoError(t, f.checkBoot(&bootVolume{fsck: f.media.fsck, run: f.media.run, node: f.node(), mount: f.mount, unmount: os.Remove}, limit))
+		require.NoError(t, f.checkBoot(&bootVolume{fsck: f.media.fsck, run: f.media.run, node: f.node(), readCopy: f.readCopy, mount: f.mount, unmount: os.Remove}, limit))
 		require.NoFileExists(t, copied)
 
 		return fmt.Sprint(f.status()["blocked"])
@@ -1317,8 +1572,20 @@ func TestADamagedBootPartitionIsReported(t *testing.T) {
 	f.checks(`[ "${2##*/}" = boot-copy ] || echo x >` + filepath.Join(f.dir, "volume/EFI/BOOT/BOOTX64.EFI"))
 	require.Contains(t, check(time.Minute), "changed a file")
 
-	f.script(f.media.fsck, "exec sleep 5")
-	require.Contains(t, check(time.Millisecond), "took too long")
+	// Slow in the repair of the partition itself, and slow before that.
+	f.put(filepath.Join(f.dir, "volume/EFI/BOOT/BOOTX64.EFI"), "")
+	require.NoError(t, os.RemoveAll(filepath.Join(f.dir, "copied")))
+	f.spoil(2000)
+	f.checks(`[ "${2##*/}" = boot-copy ] || sleep 5`)
+	require.Equal(t, "<nil>", check(4*time.Second))
+
+	child := filepath.Join(f.dir, "child")
+	f.script(f.media.fsck, `echo x >`+copied+`; echo $$ >`+child+`; exec sleep 60`)
+	require.Contains(t, check(2*time.Second), "took too long")
+
+	number, err := os.ReadFile(child)
+	require.NoError(t, err)
+	require.NoDirExists(t, "/proc/"+strings.TrimSpace(string(number)), "the check left a program behind, which can hold the partition")
 
 	require.NoError(t, os.Remove(f.node()))
 	f.refused(kindBusy, f.checkBoot(&bootVolume{node: f.node()}, time.Minute))

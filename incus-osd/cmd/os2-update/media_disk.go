@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -221,7 +222,7 @@ func (m *media) open(disk string) (*state, error) {
 	m.records = filepath.Join(m.run, "records")
 	m.disk, m.cmdline, m.osRelease = filepath.Join(m.run, "disk"), filepath.Join(m.run, "cmdline"), filepath.Join(m.run, "os-release")
 
-	m.broken, err = m.examine(table[0].Node)
+	m.broken, err = m.examine(context.Background(), table[0].Node)
 	if err != nil {
 		return nil, err
 	}
@@ -426,7 +427,7 @@ func (m *media) startable(s *state) error {
 		return err
 	}
 
-	err = errors.Join(m.rehearse(filepath.Join(memory, "esp"), s.version), m.detach(memory))
+	err = errors.Join(m.rehearse(context.Background(), filepath.Join(memory, "esp"), s.version), m.detach(memory))
 	if err == nil {
 		m.sayf("The boot partition is damaged. On a copy in memory the repair kept every file that starts this machine.")
 	}

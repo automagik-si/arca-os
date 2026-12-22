@@ -54,7 +54,7 @@ type media struct {
 
 func installedMedia() *media {
 	m := &media{
-		machine: *installed(), bootVolume: bootVolume{fsck: "/usr/sbin/fsck.fat", run: "/run/arca-os2/media", mount: mountVolume, unmount: unmountVolume},
+		machine: *installed(), bootVolume: bootVolume{fsck: "/usr/sbin/fsck.fat", run: "/run/arca-os2/media", readCopy: readFAT, mount: mountVolume, unmount: unmountVolume},
 		settingsFile: mediaSettings, sys: "/sys", dev: "/dev", transfers: "/usr/lib/sysupdate.d", networks: "/run/systemd/network",
 		veritysetup: "/usr/sbin/veritysetup", udevadm: "/usr/bin/udevadm",
 		screen: screens{"/dev/console", "/dev/tty0"}, answers: make(chan string),
@@ -428,7 +428,8 @@ func (m *media) fits(before *state, want mediaRequest, image string) error {
 		return fail(kindMetadata, "the boot image of the release belongs to another /usr")
 	}
 
-	if m.broken {
+	repair := m.broken
+	if repair {
 		m.sayf("Repairing the boot partition.")
 
 		err = m.detach(m.boot)
@@ -451,9 +452,21 @@ func (m *media) fits(before *state, want mediaRequest, image string) error {
 		return fail(kindState, "the boot files of the installed version %s are not what they were during the checks", before.version)
 	}
 
+	if repair {
+		err = m.untwin(before.twins())
+		if err != nil {
+			return err
+		}
+	}
+
 	now, err := m.read()
 	if err != nil {
 		return err
+	}
+
+	if repair {
+		// The repair leaves one name for each image, and drops what nobody can read.
+		before.entries = slices.DeleteFunc(before.entries, func(e entry) bool { return !slices.Contains(now.entries, e) })
 	}
 
 	if !reflect.DeepEqual(now, before) {
