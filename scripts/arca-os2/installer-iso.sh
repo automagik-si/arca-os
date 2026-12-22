@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Wraps a built image in an interactive UEFI installer ISO for optical, virtual and USB media.
+# With "net" the ISO stays small enough for UEFI HTTP boot: the image goes to NEW_ISO.image, and the
+# installer asks for its web address and accepts only that exact file. NEW_ISO.efi is the same small
+# installer as one EFI program, for firmware that does not take an ISO over HTTP (Dell does not).
+set -euo pipefail
+umask 022
+
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=scripts/arca-os2/common.sh
+source "$here/common.sh"
+os2=$here/../../os2
+
+[[ $# == 3 || ( $# == 4 && $4 == net ) ]] || die "usage: $0 IMAGE_DIR KERNEL.deb NEW_ISO [net]"
+image=$(realpath -e "$1") kernel=$(realpath -e "$2") iso=$(realpath -m "$3")
+net=${4:-}
+[[ ! -e $iso && ! -e $iso.image && ! -e $iso.efi ]] || die 'use a new ISO path'
+for tool in busybox cpio depmod dpkg-deb efibootmgr genisoimage grub-mkimage grub-mkstandalone isoinfo ldd mcopy mformat mmd sfdisk zstd; do
+    command -v "$tool" >/dev/null || die "missing tool $tool"
+done
+grep -qxF 'profile=bare-metal' "$image/ca.info" || die 'use a bare-metal build'
+(cd "$image" && sha256sum -c --quiet SHA256SUMS)
+version=$(sed -n 's/^image_version=//p' "$image/ca.info")
+valid_version "$version" || die 'the image has no version'
+raw=$image/ArcaOS_$version.raw
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+root=$work/root payload=$work/payload/payload tree=$work/iso/arca
+mkdir -p "$root"/{bin,dev,etc,proc,sys,tmp,lib,payload} "$payload" "$tree" "$work/kernel" "$work/iso/EFI/BOOT"
+
+dpkg-deb -x "$kernel" "$work/kernel"
+vmlinuz=("$work"/kernel/boot/vmlinuz-*)
+[[ ${#vmlinuz[@]} == 1 && -f ${vmlinuz[0]} ]] || die 'the kernel package must hold one kernel'
+release=${vmlinuz[0]##*/vmlinuz-}
+cp "${vmlinuz[0]}" "$tree/vmlinuz"
+modules=$work/kernel/lib/modules/$release
+[[ -d $modules ]] || modules=$work/kernel/usr/lib/modules/$release
+mkdir -p "$root/lib/modules/$release"
+cp -a "$modules/." "$root/lib/modules/$release/"
+rm -f "$root/lib/modules/$release"/{build,source}
+depmod -b "$root" "$release"
+
+install -m0755 "$os2/installer/init" "$root/init"
+install -m0755 "$os2/installer/lease" "$root/bin/lease"
+printf '%s\n' "$version" >"$root/payload/version"
+cp "$(command -v busybox)" "$root/bin/busybox"
+for applet in $("$root/bin/busybox" --list); do
+    [[ $applet == busybox ]] || ln -s busybox "$root/bin/$applet"
+done
+for tool in zstd efibootmgr; do
+    rm -f "$root/bin/$tool"
+    cp "$(command -v "$tool")" "$root/bin/$tool"
+done
+for binary in busybox zstd efibootmgr; do
+    while read -r library; do
+        mkdir -p "$root$(dirname "$library")"
+        cp -Lu "$library" "$root$library"
+    done < <(ldd "$root/bin/$binary" 2>/dev/null | grep -o '/[^ ]*')
+done
+for applet in arping blkdiscard blkid blockdev cpio modprobe ping sha256sum udhcpc wget xargs; do
+    [[ -L $root/bin/$applet ]] || die "this busybox has no $applet"
+done
+pack() { (cd "$1" && find . -print0 | LC_ALL=C sort -z | cpio --null -o --quiet -H newc -R 0:0); }
+zstd -q -T0 -10 -o "$payload/image.zst" "$raw"
+(cd "$payload" && sha256sum image.zst >image.zst.sha256)
+sha256sum "$raw" | cut -d' ' -f1 >"$payload/raw.sha256"
+stat -c %s "$raw" >"$payload/raw.bytes"
+cp "$os2/mkosi.extra/usr/lib/arca-os2/node.json" "$payload/node.json"
+[[ $(grep -cx '}' "$payload/node.json") == 1 ]] || die 'node.json must end in one closing line'
+cp "$os2/installer/grub.cfg" "$tree/grub.cfg"
+if [[ $net ]]; then
+    mkdir -p "$(dirname "$iso")"
+    pack "$work/payload" >"$iso.image"
+    sha256sum <"$iso.image" | cut -d' ' -f1 >"$root/image.sha256"
+    sed -i 's| /arca/payload$||' "$tree/grub.cfg"
+else
+    pack "$work/payload" >"$tree/payload"
+fi
+pack "$root" | zstd -q -T0 -10 >"$tree/initrd"
+
+if [[ $net ]]; then
+    mkdir -p "$work/efi/arca"
+    cp "$tree/vmlinuz" "$tree/initrd" "$work/efi/arca/"
+    sed 's| /arca/| (memdisk)/arca/|g' "$tree/grub.cfg" >"$work/efi/arca/grub.cfg"
+    tar -C "$work/efi" --format=ustar --owner=0 --group=0 -cf "$work/efi.tar" arca
+    # A memory disk alone does not tell GRUB where its menu is after a network start.
+    printf 'set root=memdisk\nset prefix=(memdisk)/arca\nnormal (memdisk)/arca/grub.cfg\n' >"$work/efi.cfg"
+    grub-mkimage -O x86_64-efi -o "$iso.efi" -p '(memdisk)/arca' -c "$work/efi.cfg" -m "$work/efi.tar" \
+        memdisk tar normal linux configfile serial terminal terminfo all_video efi_gop efi_uga gfxterm font test echo minicmd reboot halt
+fi
+
+printf '%s\n' "$version" >"$tree/installer-$version"
+printf 'search --no-floppy --set=root --file /arca/installer-%s\nconfigfile /arca/grub.cfg\n' "$version" >"$work/early.cfg"
+loader=$work/iso/EFI/BOOT/BOOTX64.EFI
+grub-mkstandalone -O x86_64-efi -o "$loader" \
+    --modules='part_gpt part_msdos fat iso9660 search search_fs_file normal linux configfile serial terminal all_video' \
+    "boot/grub/grub.cfg=$work/early.cfg"
+efi=$tree/efi.img
+sectors=$((($(stat -c %s "$loader") / 1048576 + 4) * 2048))
+truncate -s $((sectors * 512)) "$efi"
+mformat -i "$efi" -T "$sectors" -h 16 -s 32 ::
+mmd -i "$efi" ::/EFI ::/EFI/BOOT
+mcopy -i "$efi" "$loader" ::/EFI/BOOT/
+
+mkdir -p "$(dirname "$iso")"
+genisoimage -quiet -iso-level 3 -R -J -V ARCA_INSTALL -e arca/efi.img -no-emul-boot -o "$iso" "$work/iso"
+# The same file also starts from USB: an MBR in the unused system area points firmware at the EFI image.
+start=$(isoinfo -R -l -i "$iso" | sed -n 's/^.*\[ *\([0-9]*\) [0-9]*\] *efi\.img *$/\1/p')
+[[ $start =~ ^[1-9][0-9]*$ ]] || die 'cannot find the EFI image in the ISO'
+printf 'label: dos\nstart=%s, size=%s, type=ef, bootable\n' $((start * 4)) "$sectors" | sfdisk --quiet --no-reread --wipe never "$iso"
+cmp <(tail -c +$((start * 2048 + 1)) "$iso" | head -c $((sectors * 512))) "$efi" || die 'the USB partition misses the EFI image'
+(cd "$(dirname "$iso")" && sha256sum "$(basename "$iso")" >"$(basename "$iso").sha256")
+printf '%s: Arca OS %s\n' "$iso" "$version"

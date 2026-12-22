@@ -1,0 +1,301 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# RAM-only installer. It writes only to drives whose erasure was confirmed by typing ERASE.
+export PATH=/bin
+umask 077
+minimum_gib=288
+
+# One line for each argument.
+say() { printf '%s\n' "$@"; }
+
+stop() {
+    say '' "STOPPED: $*"
+    say 'Press Enter to start over, or reset the server to leave.'
+    read -r _
+    exec /bin/sh /init again
+}
+
+# ask PROMPT DEFAULT: the reply goes to $answer.
+ask() {
+    printf '%s%s: ' "$1" "${2:+ [$2]}"
+    IFS= read -r answer || stop 'the console was closed'
+    answer=$(printf '%s' "$answer" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    [ -n "$answer" ] || answer=$2
+}
+
+matches() { [ "$(printf '%s\n' "$1" | wc -l)" = 1 ] && printf '%s\n' "$1" | grep -Eqx "$2"; }
+
+ipv4() {
+    matches "$1" '[0-9]{1,3}(\.[0-9]{1,3}){3}' || return 1
+    for octet in $(printf '%s' "$1" | tr . ' '); do [ "$octet" -le 255 ] || return 1; done
+}
+
+trimmed() { tr -d '\000' <"$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
+
+# NVMe reports the serial directly; SCSI and SATA report it in VPD page 80 after a 4-byte header.
+serial_of() {
+    if [ -r "/sys/block/$1/device/serial" ]; then
+        trimmed "/sys/block/$1/device/serial"
+    elif [ -r "/sys/block/$1/device/vpd_pg80" ]; then
+        dd if="/sys/block/$1/device/vpd_pg80" bs=1 skip=4 2>/dev/null | tr -cd ' -~' | sed 's/^ *//; s/ *$//'
+    fi
+}
+
+gib_of() { echo $(($(cat "/sys/block/$1/size") / 2097152)); }
+
+# Fixed drives only: USB and removable devices, which include the installation medium, are never offered.
+fixed_drives() {
+    for block in /sys/block/*; do
+        name=${block##*/}
+        case "$name" in nvme*c*n*) continue ;; nvme*n*|sd*|vd*) ;; *) continue ;; esac
+        case "$(readlink -f "$block")" in */usb*) continue ;; esac
+        [ "$(cat "$block/removable")" = 0 ] && [ "$(cat "$block/ro")" = 0 ] && [ "$(cat "$block/size")" -gt 0 ] || continue
+        echo "$name"
+    done
+}
+
+content_of() {
+    count=0
+    for part in "/sys/block/$1/$1"*; do [ ! -e "$part/partition" ] || count=$((count + 1)); done
+    kinds=$(blkid "/dev/$1"* 2>/dev/null | sed -n 's/.* TYPE="\([^"]*\)".*/\1/p' | sort -u | tr '\n' ' ')
+    if [ "$count" = 0 ] && [ -z "$kinds" ]; then
+        echo 'no partitions'
+    else
+        echo "HAS DATA: $count partition(s) $kinds"
+    fi
+}
+
+show_drives() {
+    index=0
+    for name in $(fixed_drives); do
+        index=$((index + 1))
+        say "  $index) $name  $(gib_of "$name") GiB  $(trimmed "/sys/block/$name/device/model" 2>/dev/null)" \
+            "     serial $(serial_of "$name")  $(content_of "$name")"
+    done
+}
+
+# pick LIST: turns the number in $answer into the entry in $picked.
+pick() {
+    picked=
+    matches "$answer" '[1-9][0-9]?' || return 1
+    # shellcheck disable=SC2086
+    set -- "$answer" $1
+    [ $# -gt "$1" ] || return 1
+    shift "$1"
+    picked=$1
+}
+
+network_cards() {
+    for nic in /sys/class/net/*; do
+        # Only hardware has a device link; bridges, tunnels and loopback do not.
+        [ -e "$nic/device" ] && [ "$(cat "$nic/type")" = 1 ] && echo "${nic##*/}"
+    done
+}
+
+show_cards() {
+    index=0
+    for name in $(network_cards); do
+        index=$((index + 1))
+        state='no link'
+        [ "$(cat "/sys/class/net/$name/carrier" 2>/dev/null)" != 1 ] ||
+            state="link up, $(cat "/sys/class/net/$name/speed" 2>/dev/null) Mb/s"
+        say "  $index) $(cat "/sys/class/net/$name/address")  $state"
+    done
+}
+
+test_static() {
+    ip addr flush dev "$card"
+    ip route flush table main
+    # Exit status 0 means that no other host answered for the address.
+    arping -D -q -c 3 -w 5 -I "$card" "${address%/*}" || { problem="${address%/*} is in use by another machine"; return 1; }
+    problem='the address and the gateway do not fit together'
+    ip addr add "$address" dev "$card" || return 1
+    ip route add default via "$gateway" dev "$card" || return 1
+    ping -q -c 3 -W 2 "$gateway" >/dev/null || { problem="gateway $gateway does not answer"; return 1; }
+    echo "nameserver $dns" >/etc/resolv.conf
+    ping -q -c 3 -W 2 "$dns" >/dev/null || { problem="the gateway answers but $dns does not"; return 1; }
+}
+
+# The network installer carries only the checksum of the image, so an altered or cut download is refused.
+fetch_image() {
+    while [ ! -f /payload/image.zst ]; do
+        ask 'Web address of the image file (http://...)' "${url:-}"
+        url=$answer
+        case "$url" in http://?*|https://?*) ;; *) say 'That is not a web address.'; continue ;; esac
+        say 'Downloading the image...'
+        rm -f /image.cpio
+        for _ in 1 2 3 4 5; do
+            wget -c -T 30 -O /image.cpio "$url" && break
+            sleep 3
+        done
+        if [ "$(sha256sum </image.cpio | cut -d' ' -f1)" = "$(cat /image.sha256)" ]; then
+            (cd / && cpio -idmu --quiet </image.cpio) || stop 'not enough memory for the image; no drive was written'
+            say 'Image downloaded and verified.'
+        else
+            say 'DOWNLOAD FAILED: the file is incomplete or is not the image of this installer.'
+        fi
+        rm -f /image.cpio
+    done
+}
+
+ask_network() {
+    while :; do
+        say '' 'NETWORK CARDS'
+        show_cards
+        ask 'Address by DHCP or static (dhcp/static)' dhcp
+        method=$answer
+        case "$method" in dhcp|static) ;; *) say 'Type dhcp or static.'; continue ;; esac
+        ask 'Card number of the uplink' 1
+        pick "$(network_cards)" || { say 'No such card.'; continue; }
+        card=$picked mac=$(cat "/sys/class/net/$picked/address")
+        if [ "$method" = static ]; then
+            ask 'IPv4 address with prefix, such as 192.0.2.10/24' ''
+            address=$answer
+            ipv4 "${address%/*}" && matches "${address#*/}" '([1-9]|[12][0-9]|3[0-2])' && [ "$address" != "${address#*/}" ] ||
+                { say 'That is not an address with a prefix.'; continue; }
+            ask 'Gateway' ''
+            gateway=$answer
+            ipv4 "$gateway" || { say 'That is not an address.'; continue; }
+            ask 'DNS server' 1.1.1.1
+            dns=$answer
+            ipv4 "$dns" || { say 'That is not an address.'; continue; }
+            say 'Testing the network...'
+            test_static && { say 'Network test passed.'; return; }
+        else
+            say 'Testing the network...'
+            udhcpc -i "$card" -n -q -t 5 -T 2 -s /bin/lease >/dev/null 2>&1 && { say 'Network test passed.'; return; }
+            problem='no DHCP server answered'
+        fi
+        say "NETWORK TEST FAILED: $problem."
+        ask 'Type "keep" to use these settings anyway, or press Enter to change them' ''
+        [ "$answer" != keep ] || return
+    done
+}
+
+confirm_erase() {
+    say '' "This erases ALL data on $1 ($(gib_of "$1") GiB, serial $(serial_of "$1"))." "  $(content_of "$1")"
+    ask 'Type ERASE to confirm' ''
+    [ "$answer" = ERASE ] || stop 'not confirmed; no drive was written'
+}
+
+write_seed() {
+    seed=$1/arca-seed
+    mkdir -p "$seed/network" || return 1
+    printf '%s\n' "$host" >"$seed/hostname" || return 1
+    if [ "$method" = static ]; then
+        printf '[Match]\nMACAddress=%s\n\n[Network]\nAddress=%s\nGateway=%s\nDNS=%s\n' \
+            "$mac" "$address" "$gateway" "$dns" >"$seed/network/10-uplink.network" || return 1
+    fi
+    if [ -n "$data" ]; then
+        printf 'data=%s\nerase=%s\n' "$data_serial" "$data_serial" >"$seed/storage.conf" || return 1
+    fi
+    # A link makes the console show a pairing code; without it a new node answers only itself.
+    fleet=
+    [ -z "$cluster" ] || fleet=",\"fleet\":{\"enabled\":true,\"clusterId\":\"$cluster\"}"
+    sed "s/^}\$/  ,\"link\":{\"name\":\"$host\"}$fleet\n}/" /payload/node.json >"$seed/node.json"
+}
+
+add_boot_entry() {
+    [ -d /sys/firmware/efi/efivars ] || return 1
+    for entry in $(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)[* ] Arca OS\([[:space:]].*\)\{0,1\}$/\1/p'); do
+        efibootmgr -q -b "$entry" -B
+    done
+    efibootmgr -q -c -d "/dev/$system" -p 1 -L 'Arca OS' -l '\EFI\BOOT\BOOTX64.EFI' || return 1
+    entry=$(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)[* ] Arca OS\([[:space:]].*\)\{0,1\}$/\1/p' | head -n 1)
+    [ -n "$entry" ] && efibootmgr -q -n "$entry"
+}
+
+if [ "${1:-}" != again ]; then
+    mount -t proc proc /proc
+    mount -t sysfs sysfs /sys
+    mount -t devtmpfs devtmpfs /dev
+    exec </dev/console >/dev/console 2>&1
+    find /sys/devices -name modalias -exec cat {} + 2>/dev/null | sort -u | xargs -n 1 modprobe -q 2>/dev/null
+    for module in nvme ahci sd_mod usb_storage efivarfs vfat nls_cp437 nls_ascii nls_iso8859_1; do modprobe -q "$module"; done
+    mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null
+    say 'Looking for drives and network links...'
+    sleep 5
+    find /sys/devices -name modalias -exec cat {} + 2>/dev/null | sort -u | xargs -n 1 modprobe -q 2>/dev/null
+    for nic in $(network_cards); do ip link set "$nic" up; done
+    sleep 10
+    echo 3 >/proc/sys/kernel/printk
+fi
+
+version=$(cat /payload/version)
+say '' "ARCA OS INSTALLER  $version" \
+    "$(trimmed /sys/class/dmi/id/sys_vendor) $(trimmed /sys/class/dmi/id/product_name), serial $(trimmed /sys/class/dmi/id/product_serial)" \
+    '' 'DRIVES'
+show_drives
+say '' 'NETWORK CARDS'
+show_cards
+
+if grep -qw 'arca.report=1' /proc/cmdline; then
+    say '' 'REPORT DONE. No drive was written. Reset the server to leave.'
+    while :; do sleep 3600; done
+fi
+
+drives=$(fixed_drives)
+[ -n "$drives" ] || stop 'no fixed drive was found'
+say '' 'Nothing is written before you type ERASE. Drives you do not choose are left as they are.'
+ask 'Number of the drive for Arca OS' ''
+pick "$drives" || stop 'no such drive'
+system=$picked
+[ "$(gib_of "$system")" -ge "$minimum_gib" ] || stop "Arca OS needs a drive of at least $minimum_gib GiB"
+ask 'Number of a second drive for workload data, or Enter for none' ''
+data='' data_serial=''
+if [ -n "$answer" ]; then
+    pick "$drives" || stop 'no such drive'
+    data=$picked data_serial=$(serial_of "$picked")
+    [ "$data" != "$system" ] || stop 'choose two different drives'
+    matches "$data_serial" '[A-Za-z0-9][A-Za-z0-9._-]{3,63}' || stop "$data has no usable serial number"
+    for name in $drives; do
+        [ "$name" = "$data" ] || [ "$(serial_of "$name")" != "$data_serial" ] || stop "$name and $data report the same serial number"
+    done
+fi
+while :; do
+    ask 'Name of this server' arca
+    host=$answer
+    ! matches "$host" '[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?' || break
+    say 'Use lowercase letters, digits and hyphens.'
+done
+while :; do
+    ask 'Cluster name, the same on every server of the cluster, or Enter for a single server' ''
+    cluster=$answer
+    if [ -z "$cluster" ] || matches "$cluster" '[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?'; then break; fi
+    say 'Use lowercase letters, digits and hyphens.'
+done
+address='' gateway='' dns=''
+ask_network
+fetch_image
+
+say '' 'SUMMARY' "  Arca OS on   $system" "  data drive   ${data:-none}" "  name         $host" "  cluster      ${cluster:-none}" \
+    "  network      $method ${address:+$address via $gateway }on $mac"
+confirm_erase "$system"
+[ -z "$data" ] || confirm_erase "$data"
+
+say '' 'Checking the image...'
+(cd /payload && sha256sum -c -s image.zst.sha256) || stop 'the image on this medium is damaged; no drive was written'
+bytes=$(cat /payload/raw.bytes)
+say "Writing $system..."
+blkdiscard "/dev/$system" 2>/dev/null
+zstd -dcq /payload/image.zst | dd of="/dev/$system" bs=4M iflag=fullblock conv=fsync 2>/dev/null
+say 'Reading it back...'
+echo 3 >/proc/sys/vm/drop_caches
+[ "$(dd if="/dev/$system" bs=1M count="$bytes" iflag=count_bytes 2>/dev/null | sha256sum | cut -d' ' -f1)" = "$(cat /payload/raw.sha256)" ] ||
+    stop "$system does not hold the image; it is not bootable"
+blockdev --rereadpt "/dev/$system"
+sleep 3
+case "$system" in nvme*) esp=/dev/${system}p1 ;; *) esp=/dev/${system}1 ;; esac
+mkdir -p /esp
+mount -t vfat "$esp" /esp || stop 'cannot open the new boot partition'
+[ -f /esp/EFI/BOOT/BOOTX64.EFI ] && [ ! -e /esp/arca-seed ] || stop 'the new boot partition is not as expected'
+write_seed /esp || stop 'cannot write the settings'
+umount /esp || stop 'cannot finish writing the settings'
+sync
+add_boot_entry || say 'The firmware took no boot entry: choose the drive in its boot menu.'
+
+say '' "INSTALLED: Arca OS $version on $system." \
+    'Remove the installation medium, then press Enter to restart.' \
+    'The first start prepares the drives and then shows a pairing code on this screen.'
+read -r _
+reboot -f

@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# udhcpc calls this with the lease in its environment.
+# shellcheck disable=SC2154
+[ "$1" = bound ] || exit 0
+ip addr flush dev "$interface"
+ip addr add "$ip/$mask" dev "$interface"
+for gateway in $router; do ip route add default via "$gateway" dev "$interface" && break; done
+for server in $dns; do echo "nameserver $server"; done >/etc/resolv.conf
