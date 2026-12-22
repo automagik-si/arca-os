@@ -77,7 +77,9 @@ done
 
 publisher=$work/image-publisher
 (cd "$repo/incus-osd" && go build -o "$publisher" ./cmd/image-publisher)
-export SIG_KEY=$key SIG_CERTIFICATE=$cert SIG_CHAIN=$chain UPDATE_CHANNEL=$channel UPDATE_ORIGIN=arca-os
+export SIG_KEY=$key SIG_CERTIFICATE=$cert SIG_CHAIN=$chain UPDATE_CHANNEL=$channel
+# A machine takes updates only from the origin that names its own profiles.
+export UPDATE_ORIGIN=arca-os2/$encryption/$secure
 
 check_published() {
     local metadata=$tree/$version/update.json file name expected

@@ -28,3 +28,10 @@ for terminal in /dev/tty0 /dev/ttyS0; do
     fi
 done
 diagnostics 2>&1 | tee --output-error=warn-nopipe "$@"
+
+# A version on trial must use up its tries, or systemd-boot can never return to the previous one.
+if [ -e /sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f ]; then
+    printf '%s\n' 'Arca OS 2 restarts in 10 seconds: this version is on trial' | tee --output-error=warn-nopipe "$@"
+    sleep 10
+    systemctl --no-block reboot
+fi

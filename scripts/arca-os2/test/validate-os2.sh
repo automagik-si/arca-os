@@ -183,6 +183,8 @@ assert config(units / "arca.service", "Service")["User"] == "arca"
 for name in ("arca.service", "arca-boot-ok.service"):
     assert "systemd-user-sessions.service" in config(units / name, "Unit")["After"].split()
 health = config(units / "arca-boot-ok.service", "Unit")
+assert {"/boot", "/var/lib/arca-engine"} == set(health["RequiresMountsFor"].split())
+assert config(units / "arca-boot-ok.service", "Service")["ExecStartPost"] == "-/usr/lib/arca-os2/os-update confirm"
 assert "boot-complete.target" in health["Before"].split()
 assert config(units / "arca-boot-ok.service", "Install")["WantedBy"] == "multi-user.target"
 # An update keeps /etc, so the link ships in /usr for nodes enabled before WantedBy existed.
@@ -196,6 +198,10 @@ assert watchdog["RuntimeWatchdogSec"] == "60s" and watchdog["RebootWatchdogSec"]
 usr = units.parents[2]
 pam = (usr / "lib/arca-os2/sudo.pam").read_text()
 assert "pam_unix.so" in pam and "pam_nologin" not in pam
+# Arca may run two programs as root. The staged release of an interrupted update goes at the next boot.
+assert (usr / "lib/arca-os2/sudoers").read_text().splitlines()[-1] == \
+    "arca ALL=(root) NOPASSWD: /usr/local/sbin/arca-fc-helper, /usr/lib/arca-os2/os-update"
+assert "D /var/lib/arca-os2/update 0700 root root -" in (usr / "lib/tmpfiles.d/arca.conf").read_text().splitlines()
 assert "L+ /etc/pam.d/sudo - - - - /usr/lib/arca-os2/sudo.pam" in (usr / "lib/tmpfiles.d/arca.conf").read_text()
 # The root is created empty, so runuser for boot-ok and the console needs its own PAM service.
 runuser = (usr / "lib/arca-os2/runuser.pam").read_text()
@@ -333,7 +339,7 @@ unit_root=$tmp/unit-root
 mkdir -p "$unit_root/usr/lib/systemd" "$unit_root/etc" "$unit_root/usr/local/bin" "$unit_root/usr/lib/arca-os2"
 cp -a /usr/lib/systemd/system "$unit_root/usr/lib/systemd/"
 cp -a "$repo/os2/"{mkosi.extra,rehearsal-tree}/usr/lib/systemd/system/. "$unit_root/usr/lib/systemd/system/"
-for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,emergency-diag,enrollment-console,link-standalone,rehearsal,perimeter,security-profile,apply-seed,apply-cloud-seed,nvidia-init} \
+for executable in usr/lib/arca-os2/{boot-ok,os-update,reboot-unblessed,emergency-diag,enrollment-console,link-standalone,rehearsal,perimeter,security-profile,apply-seed,apply-cloud-seed,nvidia-init} \
     usr/local/bin/arca usr/bin/test; do
     install -D -m0755 /usr/bin/true "$unit_root/$executable"
 done
@@ -389,9 +395,10 @@ mkdir -p "$no_awk" "$diag/bin" "$diag/efivars"
 for command in cat chmod cut grep jq ls mkdir mv od sed sort tail tee tr; do
     ln -s "$(command -v "$command")" "$no_awk/$command"
 done
-for command in systemctl lsblk; do
+for command in lsblk sleep; do
     printf '%s\n' '#!/bin/sh' 'exit 0' >"$diag/bin/$command"
 done
+printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$*" >>"$SYSTEMCTL_CALLS"' >"$diag/bin/systemctl"
 printf '%s\n' '#!/bin/sh' \
     "echo 'arca-os2-provision: unexpected ESP partition'" \
     "echo 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal'" \
@@ -402,7 +409,17 @@ printf '%s\n' 'synthetic-efi-content' >"$diag/efivars/LoaderFixture"
 for tree in initrd-tree mkosi.extra; do
     sed -e "s|/dev/|$diag/|g; s|/sys/firmware/efi/efivars/|$diag/efivars/|g" -e 's/\[ -c /[ -f /g' \
         "$repo/os2/$tree/usr/lib/arca-os2/emergency-diag" >"$diag/run"
-    PATH="$diag/bin:$no_awk" /bin/sh "$diag/run" >"$diag/journal"
+    # Only a version on trial restarts by itself, so systemd-boot can fall back.
+    counter=$diag/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+    touch "$counter"
+    SYSTEMCTL_CALLS=$diag/trial PATH="$diag/bin:$no_awk" /bin/sh "$diag/run" >/dev/null
+    [[ $(tail -n 1 "$diag/trial") == '--no-block reboot' ]]
+    rm "$counter"
+    SYSTEMCTL_CALLS=$diag/calls PATH="$diag/bin:$no_awk" /bin/sh "$diag/run" >"$diag/journal"
+    if grep -q reboot "$diag/calls"; then
+        echo 'emergency diagnostics restarted a version that is not on trial' >&2
+        exit 1
+    fi
     for output in "$diag/tty0" "$diag/ttyS0" "$diag/journal"; do
         grep -Fxq 'Arca OS 2 emergency diagnostics' "$output"
         grep -Fxq 'arca-os2-provision: unexpected ESP partition' "$output"
@@ -479,9 +496,10 @@ expect_failure 'Arca socket did not answer' boot_ok truncated
 mkdir "$tmp/bin"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$BOOT_STATUS"; exit "${BOOT_STATUS_EXIT:-0}"' >"$tmp/bin/bless-boot"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$*" >> "$REBOOT_CALLS"' >"$tmp/bin/systemctl"
-chmod +x "$tmp/bin/"{bless-boot,systemctl}
+printf '%s\n' '#!/bin/sh' 'printf "{\"trying\":%s}\n" "${TRYING:-false}"' >"$tmp/bin/os-update"
+chmod +x "$tmp/bin/"{bless-boot,systemctl,os-update}
 printf 'IMAGE_VERSION=202601010003\n' >"$tmp/os-release"
-sed -e 's|/usr/lib/systemd/systemd-bless-boot|bless-boot|' \
+sed -e 's|/usr/lib/systemd/systemd-bless-boot|bless-boot|; s|/usr/lib/arca-os2/os-update|os-update|' \
     -e 's|/usr/lib/os-release|"$RELEASE_FIXTURE"|' \
     "$repo/os2/mkosi.extra/usr/lib/arca-os2/reboot-unblessed" >"$tmp/reboot-unblessed"
 (
@@ -496,6 +514,8 @@ sed -e 's|/usr/lib/systemd/systemd-bless-boot|bless-boot|' \
     [[ ! -e $REBOOT_CALLS ]]
     BOOT_STATUS=indeterminate sh "$tmp/reboot-unblessed"
     [[ $(cat "$REBOOT_CALLS") == '--no-block reboot' ]]
+    TRYING=true BOOT_STATUS=clean sh "$tmp/reboot-unblessed"
+    [[ $(wc -l <"$REBOOT_CALLS") == 2 ]]
 )
 
 sed 's|exec /usr/sbin/mkfs.xfs|exec printf "%s\\n"|' \

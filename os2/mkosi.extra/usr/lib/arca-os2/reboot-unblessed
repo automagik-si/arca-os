@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 set -eu
 
+# The second check covers firmware that hides the boot counter from Linux, where systemd reports a clean boot.
 status=$(/usr/lib/systemd/systemd-bless-boot status)
-[ "$status" = indeterminate ] || exit 0
+[ "$status" = indeterminate ] || /usr/lib/arca-os2/os-update status | grep -q '"trying":true' || exit 0
 
 . /usr/lib/os-release
 printf 'Arca boot health check failed for %s; rebooting unblessed boot\n' "$IMAGE_VERSION"

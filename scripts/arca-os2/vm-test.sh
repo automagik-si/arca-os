@@ -8,18 +8,19 @@ here=$(cd "$(dirname "$0")" && pwd)
 source "$here/common.sh"
 
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
-    echo "Usage: $0 GOOD_A GOOD_B UNHEALTHY_C OVMF_CODE.secboot.fd OVMF_VARS.fd [DISK_GIB]"
+    echo "Usage: $0 GOOD_A GOOD_B UNHEALTHY_C OVMF_CODE.secboot.fd OVMF_VARS.fd UPDATE_KEY.pem [DISK_GIB]"
     exit 0
 fi
-[[ $# == 5 || $# == 6 ]] || die "usage: $0 GOOD_A GOOD_B UNHEALTHY_C OVMF_CODE.secboot.fd OVMF_VARS.fd [DISK_GIB]"
-size=${6:-40}
+[[ $# == 6 || $# == 7 ]] || die "usage: $0 GOOD_A GOOD_B UNHEALTHY_C OVMF_CODE.secboot.fd OVMF_VARS.fd UPDATE_KEY.pem [DISK_GIB]"
+size=${7:-40}
 [[ $size =~ ^[1-9][0-9]$ && $size -ge 30 && $size -le 50 ]] || die 'VM disk must be 30–50 GiB'
 require_vm_budget
 [[ -r /dev/kvm && -w /dev/kvm ]] || die 'the QEMU host needs /dev/kvm and nested virtualization for Firecracker'
-for tool in qemu-img qemu-system-x86_64 mke2fs swtpm timeout; do
+for tool in qemu-img qemu-system-x86_64 mke2fs swtpm timeout jq openssl gzip; do
     command -v "$tool" >/dev/null || die "missing QEMU host tool $tool"
 done
 [[ -s $4 && -s $5 ]] || die 'supply matching OVMF Secure Boot code and blank VARS images'
+key=$(realpath -e "$6")
 work=$(make_workdir qemu)
 tpm_pid=''
 cleanup() {
@@ -28,6 +29,26 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir "$work/fixture" "$work/tpm"
+openssl pkey -in "$key" -pubout -out "$work/update.pub"
+key_hash=$(openssl pkey -in "$key" -pubout -outform DER | sha256sum | cut -d' ' -f1)
+# metadata DIR VERSION ORIGIN: signs the release in DIR the way publish-build.sh does.
+metadata() {
+    local dir=$1 file type
+    for file in "$dir"/*.gz; do
+        [[ -s $file ]] || continue
+        case "$file" in
+            *.efi.gz) type=update-efi ;;
+            *.usr-x86-64-verity-sig.*) type=update-usr-verity-signature ;;
+            *.usr-x86-64-verity.*) type=update-usr-verity ;;
+            *) type=update-usr ;;
+        esac
+        jq -n --arg name "x86_64/${file##*/}" --arg type "$type" --arg sha256 "$(sha256sum "$file" | cut -d' ' -f1)" \
+            --argjson size "$(stat -c %s "$file")" \
+            '{architecture: "x86_64", component: "os", filename: $name, sha256: $sha256, size: $size, type: $type}'
+    done | jq -s --arg version "$2" --arg origin "$3" \
+        '{format: "1.0", channels: ["testing"], files: ., origin: $origin, version: $version}' >"$dir/update.json"
+    "$here/sign-metadata.sh" "$key" "$work/update.pub" "$dir/update.json"
+}
 versions=()
 fingerprints=''
 for slot in A B C; do
@@ -40,7 +61,7 @@ for slot in A B C; do
     version=$(sed -n 's/^image_version=//p' "$src/ca.info")
     valid_version "$version" || die "$slot is missing a version"
     pins=$(sed -n '/^update_.*sha256=/p' "$src/ca.info")
-    [[ $pins == *update_ed25519_sha256=* ]] || die "$slot has no update key pins"
+    grep -qxF "update_ed25519_sha256=$key_hash" <<<"$pins" || die "$slot does not trust the given update key"
     [[ -z $fingerprints || $pins == "$fingerprints" ]] || die 'the three builds must have the same signing keys'
     fingerprints=$pins
     versions+=("$version")
@@ -50,17 +71,21 @@ for slot in A B C; do
         [[ -s $src/ArcaOS_$version.raw ]] || die 'A is missing the seed disk'
         qemu-img convert -f raw -O qcow2 "$src/ArcaOS_$version.raw" "$work/system.qcow2"
         qemu-img resize "$work/system.qcow2" "${size}G"
+        origin=arca-os2/$(sed -n 's/^encryption_profile=//p' "$src/ca.info")/$(sed -n 's/^secure_boot_profile=//p' "$src/ca.info")
+        mkdir "$work/fixture/old"
+        printf '200001010000\n' >"$work/fixture/old/version"
+        metadata "$work/fixture/old" 200001010000 "$origin"
         continue
     fi
     dest=$work/fixture/$version
     mkdir "$dest"
-    cp --reflink=auto --sparse=always "$src/ArcaOS_$version.efi" "$dest/"
+    gzip -1 -c "$src/ArcaOS_$version.efi" >"$dest/ArcaOS_$version.efi.gz"
     for type in usr-x86-64 usr-x86-64-verity usr-x86-64-verity-sig; do
         file=("$src/ArcaOS_$version.$type".*.raw)
         [[ ${#file[@]} == 1 && -s ${file[0]} ]] || die "$slot lacks $type"
-        cp --reflink=auto --sparse=always "${file[0]}" "$dest/"
+        gzip -1 -c "${file[0]}" >"$dest/${file[0]##*/}.gz"
     done
-    (cd "$dest" && sha256sum -- ArcaOS_*.efi ArcaOS_*.raw >SHA256SUMS)
+    metadata "$dest" "$version" "$origin"
 done
 read -r a b c <<<"${versions[*]}"
 [[ $a < $b && $b < $c ]] || die 'versions must increase in A, B, C order'
@@ -94,7 +119,10 @@ cat "$work/proof"
 grep -qxF "TPM_UNLOCK $a" "$work/proof"
 grep -qxF "TPM_UNLOCK $b" "$work/proof"
 grep -qxF "JAILER_BOOT $a" "$work/proof"
+grep -qxF "REFUSED $a" "$work/proof"
 grep -qxF "BLESS $b" "$work/proof"
+grep -qxF "OWNER_ROLLBACK $b $a" "$work/proof"
+grep -qxF 'DATA_KEPT 5' "$work/proof"
 [[ $(grep -xcF "FAILED_BOOT $c" "$work/proof") == 3 ]] || die 'unhealthy UKI did not consume exactly three tries'
 grep -qxF "ROLLBACK $c $b" "$work/proof"
 grep -qxF PASS "$work/proof"

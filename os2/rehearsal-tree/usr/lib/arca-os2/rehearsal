@@ -6,62 +6,123 @@ umask 077
 say() { printf 'ARCA_OS2_TEST %s\n' "$*" >/dev/ttyS0; }
 trap 'say "FAIL"; systemctl --no-block poweroff' EXIT
 . /usr/lib/os-release
+# Kernel messages would cut the checkpoints on the shared serial console.
+dmesg --console-level emerg
 
 fixture=/run/arca-os2-fixture
-state=/var/lib/arca-os2
-mkdir -p "$fixture"
+state=/var/lib/arca-os2/rehearsal
+mkdir -p "$fixture" "$state"
 dev=/dev/disk/by-id/virtio-arca-os2-fixtures
 udevadm wait --timeout=45 "$dev"
 mount -o ro,noload,nodev,nosuid,noexec "$dev" "$fixture"
 a=$(cat "$fixture/A")
 b=$(cat "$fixture/B")
 c=$(cat "$fixture/C")
+disk=$(cat /run/arca-os2/disk)
 for volume in root arca-state arca-engine; do
-    backing=$(cryptsetup status "$volume" | awk '/device:/ {print $2}')
+    backing=$(cryptsetup status "$volume" | sed -n 's/^ *device: *//p')
     [ -b "$backing" ]
     cryptsetup luksDump --dump-json-metadata "$backing" |
         grep -Eq '"type"[[:space:]]*:[[:space:]]*"systemd-tpm2"'
 done
 say "TPM_UNLOCK $IMAGE_VERSION"
 
-update() {
-    from=$fixture/$1
-    (
-        cd "$from"
-        sha256sum -c --quiet SHA256SUMS
-    )
-    for file in "$from"/ArcaOS_*.efi "$from"/ArcaOS_*.raw; do
-        cp --sparse=always "$file" "$state/update/"
+# The root step exactly as Arca reaches it: as the arca user, through sudo, with the release on stdin.
+os_update() { runuser -u arca -- sudo -n /usr/lib/arca-os2/os-update "$@"; }
+stream() {
+    size=$(stat -c %s "$1/update.json")
+    cat "$1/update.json.sig"
+    # shellcheck disable=SC2059
+    printf "$(printf '\\%03o' $((size >> 24)) $((size >> 16 & 255)) $((size >> 8 & 255)) $((size & 255)))"
+    cat "$1/update.json"
+    jq -r '.files[].filename' "$1/update.json" | while read -r name; do cat "$1/${name##*/}"; done
+}
+refused() {
+    kind=$1
+    shift
+    if os_update "$@" >"$state/answer"; then return 1; fi
+    [ "$(jq -r .error "$state/answer")" = "$kind" ]
+}
+is() { [ "$(os_update status | jq -r ".$1 // \"\"")" = "$2" ]; }
+
+# Partitions with owner data, and what the running slot and its boot image hold.
+data_partitions() {
+    sfdisk --json "$disk" | jq -c '.partitiontable.partitions[] | select(.node | test("p?(1|8|9|10)$")) | del(.node)'
+    for volume in root arca-state arca-engine; do
+        cryptsetup luksUUID "$(cryptsetup status "$volume" | sed -n 's/^ *device: *//p')"
     done
-    /usr/lib/arca-os2/apply-update "$1"
+}
+running_slot() {
+    for number in $1; do
+        sha256sum <"$(lsblk -nrpo NAME,PARTN "$disk" | sed -n "s/ $number\$//p")"
+    done
+    sha256sum "/boot/EFI/Linux/ArcaOS_$IMAGE_VERSION.efi"
+}
+untouched() { [ "$(sfdisk --dump "$disk"; ls /boot/EFI/Linux)" = "$1" ]; }
+
+update() {
+    before=$(running_slot "$2")
+    # shellcheck disable=SC2094
+    stream "$fixture/$1" | os_update stage "$1"
     [ -s "/boot/EFI/Linux/ArcaOS_$1+3-0.efi" ]
-    # Subsequent USR partitions have their own UUIDs referenced by the new UKI.
-    for file in "$state"/update/ArcaOS_*; do rm -f -- "$file"; done
+    [ -z "$(ls -A /var/lib/arca-os2/update)" ]
+    [ "$(running_slot "$2")" = "$before" ]
+    is pending "$1"
+    say "STAGED $1"
     sync
     trap - EXIT
-    systemctl --no-block reboot
+    os_update reboot "$1"
 }
 
-case "$IMAGE_VERSION" in
-    "$a")
-        [ ! -e "$state/good-b" ]
+step=$(($(cat "$state/step" 2>/dev/null || echo 0) + 1))
+echo "$step" >"$state/step"
+if [ "$step" = 1 ]; then
+    data_partitions >"$state/partitions"
+    for folder in "$state" /var/lib/arca /var/lib/arca-engine; do
+        head -c 8M /dev/urandom >"$folder/owner-data"
+        sha256sum "$folder/owner-data" >>"$state/owner-data.sha256"
+    done
+fi
+sha256sum -c --quiet "$state/owner-data.sha256"
+data_partitions | cmp - "$state/partitions"
+say "DATA_KEPT $step"
+
+case "$step:$IMAGE_VERSION" in
+    "1:$a")
         /usr/lib/arca-os2/rehearsal-microvm
         say "JAILER_BOOT $a"
-        say "UPDATE $a $b"
-        update "$b" ;;
-    "$b")
+        layout=$(sfdisk --dump "$disk"; ls /boot/EFI/Linux)
+        { head -c 64 /dev/zero; stream "$fixture/$b" | tail -c +65; } | refused signature stage "$b"
+        { stream "$fixture/$b" | head -c -1; printf x; } | refused signature stage "$b"
+        stream "$fixture/$b" | head -c 100M | refused input stage "$b"
+        stream "$fixture/old" | refused version stage "$(cat "$fixture/old/version")"
+        sleep 5 | os_update stage "$b" >/dev/null &
+        sleep 1
+        stream "$fixture/$b" | refused busy stage "$b"
+        wait
+        untouched "$layout"
+        say "REFUSED $a"
+        update "$b" '2 3 4' ;;
+    "2:$b")
         [ -s "/boot/EFI/Linux/ArcaOS_$b.efi" ]
-        if [ ! -e "$state/good-b" ]; then
-            touch "$state/good-b"
-            say "BLESS $b"
-            say "UPDATE $b $c"
-            update "$c"
-        else
-            [ -s "/boot/EFI/Linux/ArcaOS_$c+0-3.efi" ]
-            say "ROLLBACK $c $b"
-            say 'PASS'
-            trap - EXIT
-            systemctl --no-block poweroff
-        fi ;;
+        is previous "$a"
+        say "BLESS $b"
+        trap - EXIT
+        os_update rollback "$a" ;;
+    "3:$a")
+        [ -s "/boot/EFI/Linux/ArcaOS_$a.efi" ]
+        [ -s "/boot/EFI/Linux/ArcaOS_$b+0.efi" ]
+        is failed ''
+        say "OWNER_ROLLBACK $b $a"
+        update "$b" '2 3 4' ;;
+    "4:$b") update "$c" '5 6 7' ;;
+    "5:$b")
+        [ -s "/boot/EFI/Linux/ArcaOS_$c+0-3.efi" ]
+        is failed "$c"
+        stream "$fixture/$c" | refused state stage "$c"
+        say "ROLLBACK $c $b"
+        say 'PASS'
+        trap - EXIT
+        systemctl --no-block poweroff ;;
     *) exit 1 ;;
 esac

@@ -10,4 +10,4 @@ Type=oneshot
 ExecStart=/usr/lib/arca-os2/emergency-diag
 StandardOutput=journal
 StandardError=journal
-TimeoutStartSec=15s
+TimeoutStartSec=30s

@@ -204,10 +204,6 @@ automatically.
   console. When firmware does enforce Secure Boot, the image runs exactly as
   a `required` image.
 
-`loader.conf` sets no `default`. systemd-boot 257 never matches a `default`
-pattern against an entry that has tries left, so with one the old version would
-start again after every update.
-
 The build removes the stock `loader.conf` that `bootctl` installs, so the
 image's is the only one on the ESP. `audit-build.sh` reads `loader.conf` from
 the ESP in the emitted disk image, following firmware's long-name rules, and
@@ -438,35 +434,82 @@ perimeter table. See
 `publish-build.sh BUILD_DIR TREE testing|stable ED25519_PRIVATE_KEY` produces
 the shared update tree with S/MIME `.sjson` and raw 64-byte Ed25519 `.json.sig`
 files. The authenticated bytes are the complete corresponding `.json` file.
-A native updater can verify them using the 32-byte public key embedded in
-the verity-protected image and verify each artifact digest before staging.
+The signed `origin` of an OS 2 release is
+`arca-os2/ENCRYPTION_PROFILE/SECURE_BOOT_PROFILE`, so an image never takes a
+release that was built for another profile.
 
-The root-owned handoff directory is `/var/lib/arca-os2/update`. After trusted
-metadata and artifact verification, the native updater invokes
-`/usr/lib/arca-os2/apply-update VERSION` through its privileged handoff. The
-transfers write the inactive data, hash and signature partitions first, then
-install a three-try UKI on the ESP. Boot assessment requires a responsive
-Arca socket, a read-only Firecracker helper probe through the Arca user,
-accessible KVM when advertised, and a correctly mounted engine. A failed
-health check reboots an unblessed entry so systemd-boot can try again and fall
-back after three failures. Blessing and the health-triggered reboot require
-the loader's `LoaderBootCountPath` EFI variable. Without it, systemd treats
-the boot as uncounted and Arca still runs the health check.
-The native Arca client, its update window and
-promotion control are cross-repository integration points. The OS 2 image
-provides the staging and boot contract.
+`/usr/lib/arca-os2/os-update` is the root step of an update and the only way
+to write a slot. Its source is `incus-osd/cmd/os2-update`. Arca runs it with
+`sudo`, and it trusts nothing Arca gives it:
+
+| Command | What it does |
+| --- | --- |
+| `status` | Prints the versions, the trial and failure state and the update key as JSON. |
+| `stage VERSION` | Reads a signed release from stdin and writes it to the inactive slot. |
+| `retry VERSION` | The same, for a version whose boot failed on this machine. |
+| `reboot VERSION` | Restarts into the staged version. |
+| `rollback VERSION` | Sets the running version aside and restarts into the previous one. |
+| `confirm` | Keeps a healthy version on firmware that hides the boot counter from Linux. |
+
+The stream for `stage` and `retry` is the 64-byte signature, the length of
+`update.json` as four big-endian bytes, `update.json`, and then the `.gz` file of
+each `os` artifact of type `update-efi`, `update-usr`, `update-usr-verity` and
+`update-usr-verity-signature`, in the order of the metadata. The helper opens no
+path that Arca controls. It checks the following, in this order:
+
+1. No other update runs. A kernel lock is held until the writer ends.
+2. The version is newer than the running one, which is already confirmed. A
+   version that failed here needs `retry`. The only way back is `rollback`.
+3. The signature matches the key in the verity-protected image. Nothing in the
+   metadata is read before this.
+4. The version, the origin, and one file of each type with a possible size.
+5. The size and SHA-256 of each file, while it is unpacked into
+   `/var/lib/arca-os2/update`, which only root can open. The root volume always
+   keeps 256 MiB free.
+
+Only then does the disk change. The helper finds the running slot by the root
+hash the kernel booted with, removes the boot image of the inactive slot, and
+empties that slot's labels. `systemd-sysupdate` writes the data, hash and
+signature partitions and installs a three-try UKI on the ESP last. A boot image
+therefore always has a complete slot, and a power cut at any point leaves the
+running version bootable. The next attempt starts over. The transfers match only
+the two `/usr` slots, and the helper compares the partition table afterwards. A
+refusal prints `{"error": KIND, "message": TEXT}` and exits with 1.
+
+Boot assessment requires a responsive Arca socket, a read-only Firecracker
+helper probe through the Arca user, accessible KVM when advertised, and a
+correctly mounted engine. A failed health check restarts an unblessed version so
+systemd-boot can try again and fall back after three failures. A version on
+trial that ends in emergency mode, in the initrd or later, restarts after ten
+seconds for the same reason.
+
+`loader.conf` sets no `default`. systemd-boot 257 never matches a `default`
+pattern against an entry that has tries left, so with one the old version would
+start again after every update. `stage` also removes that line from an ESP that
+still has it.
+
+Images built before `os-update` existed cannot take a remote update. They have no
+root step that Arca may run, `/usr` is read-only and signed, and their
+`loader.conf` keeps a new version from starting. Such a machine needs one last
+installation from USB with a newer image, which erases it, so do it before the
+machine holds data.
 
 Run `scripts/arca-os2/test/validate-os2.sh` locally and in the builder. As
 root it also syntax-checks the perimeter with `nft -c` and exercises it in
 throwaway network namespaces with `perimeter-netns.sh`. For
 the boot rehearsal, build versions A and B with `--rehearsal` and a greater
 version C with `--rehearsal-fail`, all using the test CA. Run
-`scripts/arca-os2/vm-test.sh A B C OVMF_CODE.secboot.fd OVMF_VARS.fd` with
-matching OVMF images, QEMU, swtpm, usable KVM and nested virtualization. The
-script uses a sparse disposable 40 GiB disk by default. It requires the
-first boot and B to unlock the TPM volumes, a Firecracker jailer guest to reach
-init on the engine volume, B to be blessed, and C to fail three times before
-B boots again. The harness reports only test checkpoints from the serial log.
+`scripts/arca-os2/vm-test.sh A B C OVMF_CODE.secboot.fd OVMF_VARS.fd UPDATE_KEY.pem`
+with matching OVMF images, QEMU, swtpm, usable KVM and nested virtualization.
+`UPDATE_KEY.pem` is the test Ed25519 key the three builds trust. The script uses
+a sparse disposable 40 GiB disk by default. It requires each version to unlock
+the TPM volumes and a Firecracker jailer guest to reach init on the engine
+volume. The updates run as the `arca` user through `os-update`. A bad signature, a
+wrong digest, an older version, a cut stream and a second update at once must be
+refused without a change to the disk. B must be blessed, return to A by a
+rollback and be staged again, and C must fail three times before B boots again.
+At every boot the owner's files and the data partitions must be what they were.
+The harness reports only test checkpoints from the serial log.
 
 For authorized production work later, supply `--ca prod --prod-fingerprints
 FILE` with an independently trusted pin file. The injector runs from a

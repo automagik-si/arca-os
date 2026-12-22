@@ -123,6 +123,12 @@ openssl pkey -pubin -in "$pub" -outform DER >"$work/update.der"
 tail -c 32 "$work/update.der" >"$media/mkosi.extra/usr/lib/arca-os2/update-ed25519.pub"
 chmod 0644 "$media/mkosi.extra/usr/lib/arca-os2/update-ed25519.pub"
 
+# Everything in /usr is signed, so the root step of an update is built from this checkout.
+(cd "$repo/incus-osd" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' \
+    -o "$media/mkosi.extra/usr/lib/arca-os2/os-update" ./cmd/os2-update)
+chmod 0755 "$media/mkosi.extra/usr/lib/arca-os2/os-update"
+
 "$here/stage-arca.sh" "$artifacts" "$media/mkosi.extra" "$work"
 if [[ -z $kernel ]]; then
     kernel=$work/kernel-package

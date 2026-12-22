@@ -95,11 +95,14 @@ link_info=$(dump.erofs --path="/${emergency_link#usr/}" "$usr")
 [[ $link_info == *'symlink file'* ]] || die 'EROFS /usr lacks the emergency diagnostics symlink'
 [[ $(dump.erofs --cat --path="/${emergency_link#usr/}" "$usr") == "../${diagnostics##*/}" ]] ||
     die 'EROFS /usr emergency diagnostics symlink has the wrong target'
-for file in usr/lib/arca-os2/{boot-message,emergency-diag,security-profile,apply-update,apply-seed,apply-cloud-seed,boot-ok,nvidia-init} "$diagnostics"; do
+for file in usr/lib/arca-os2/{boot-message,emergency-diag,security-profile,reboot-unblessed,sudoers,apply-seed,apply-cloud-seed,boot-ok,nvidia-init} "$diagnostics"; do
     expected=$(cat "$media/mkosi.extra/$file")
     [[ -n $expected && $(dump.erofs --cat --path="/${file#usr/}" "$usr") == "$expected" ]] ||
         die "EROFS /usr lacks the expected $file"
 done
+helper=$media/mkosi.extra/usr/lib/arca-os2/os-update
+[[ -s $helper ]] || die 'the build has no os-update'
+dump.erofs --cat --path=/lib/arca-os2/os-update "$usr" | cmp -s - "$helper" || die 'EROFS /usr lacks the expected os-update'
 # The signed initrd, the emitted EROFS /usr and the emitted ESP must all carry the requested profiles.
 initrd_file() {
     zstd -dc "$initrd" | cpio --quiet -i --to-stdout "usr/lib/arca-os2/$1" "./usr/lib/arca-os2/$1"
@@ -112,7 +115,7 @@ check_no_awk() {
         die "$1 requires an awk alternative on a fresh root"
     fi
 }
-for name in security-profile emergency-diag apply-update apply-seed apply-cloud-seed boot-ok enrollment-console link-standalone nvidia-init; do
+for name in security-profile emergency-diag reboot-unblessed apply-seed apply-cloud-seed boot-ok enrollment-console link-standalone nvidia-init; do
     script=$(dump.erofs --cat --path="/lib/arca-os2/$name" "$usr") || die "cannot read $name from the EROFS /usr"
     check_no_awk "$name (EROFS)" "$script"
 done
