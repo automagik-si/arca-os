@@ -87,7 +87,7 @@ func main() {
 
 		err := installed().checkBoot(&bootVolume{
 			fsck: "/usr/sbin/fsck.fat", run: "/run/arca-os2/check-boot", node: "/dev/arca-os2-esp", readCopy: readFAT, mount: mountVolume, unmount: unmountVolume,
-		}, time.Minute)
+		}, 4*time.Minute)
 		if err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "arca-os2-update: %v\n", err)
 

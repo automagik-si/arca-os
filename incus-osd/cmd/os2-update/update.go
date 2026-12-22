@@ -491,6 +491,11 @@ func (m *machine) restart(version string) error {
 		return err
 	}
 
+	// From here on a boot image can go, and with it blocks that another one shares. A way back and a confirmation only rename.
+	if s.trouble != "" {
+		return fail(kindState, "%s", s.trouble)
+	}
+
 	h := m.history(s)
 	if h.waiting(s) != version {
 		return fail(kindState, "version %s is not staged", version)

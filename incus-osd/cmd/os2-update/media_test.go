@@ -122,7 +122,7 @@ func newMediaFixture(t *testing.T) *mediaFixture {
 	return f
 }
 
-func (f *mediaFixture) putBytes(path string, content []byte) {
+func (f *fixture) putBytes(path string, content []byte) {
 	f.t.Helper()
 	require.NoError(f.t, os.WriteFile(path, content, 0o600))
 }
@@ -891,6 +891,47 @@ func TestContentCountsAndNotTheNameOfABootImage(t *testing.T) {
 	require.False(t, keeps(kept, nil), "nothing was read, so nothing is proven")
 }
 
+func TestTheBootPartitionWritesANewNameFirst(t *testing.T) {
+	t.Parallel()
+
+	for _, write := range []bool{true, false} {
+		require.Contains(t, strings.Split(mountOptions("vfat", write), ","), "dirsync")
+	}
+}
+
+// Only the writer's own name for an image that nothing starts yet makes that image one that may go.
+func TestOnlyAnUnfinishedImageMayGo(t *testing.T) {
+	t.Parallel()
+
+	const rest = "EFI/Linux/.#sysupdateArcaOS_" + versionB
+
+	for name, test := range map[string]struct {
+		image, rest, content string
+		gone                 bool
+	}{
+		"the writer's name":    {espWritten, espWriting, "new", true},
+		"another content":      {espWritten, espWriting, "half", false},
+		"an armed image":       {espArmed, rest + "+3-0.efi0123456789abcdef", "new", false},
+		"a confirmed image":    {espConfirmed, rest + ".efi0123456789abcdef", "new", false},
+		"an armed image, rest": {espArmed, espWriting, "new", false},
+		"a short number":       {espWritten, rest + "+0-0.efi0123", "new", false},
+		"a longer name":        {espWritten, espWriting + "0", "new", false},
+		"another writer":       {espWritten, "EFI/Linux/.#updateArcaOS_" + versionB + "+0-0.efi0123456789abcdef", "new", false},
+		"the running version":  {"EFI/Linux/ArcaOS_" + versionA + "+0-0.efi", "EFI/Linux/.#sysupdateArcaOS_" + versionA + "+0-0.efi0123456789abcdef", "new", false},
+	} {
+		root := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(root, espFolder), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(root, test.image), []byte("new"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(root, test.rest), []byte(test.content), 0o600))
+
+		b := &bootVolume{}
+		b.kept = b.bootFiles(root, "")
+		require.Contains(t, b.kept, test.image, name)
+		b.forgetUnfinished(root, versionA)
+		require.Equal(t, test.gone, b.kept[test.image] == "", name)
+	}
+}
+
 // A line that nobody knows means a repair, which is tried on a copy first.
 func TestMediaKnowHarmlessLines(t *testing.T) {
 	t.Parallel()
@@ -927,6 +968,7 @@ const (
 	espFolder    = "EFI/Linux/"
 	espInstalled = "EFI/Linux/ArcaOS_" + versionA + ".efi"
 	espWritten   = "EFI/Linux/ArcaOS_" + versionB + "+0-0.efi"
+	espWriting   = "EFI/Linux/.#sysupdateArcaOS_" + versionB + "+0-0.efi0123456789abcdef"
 	espArmed     = "EFI/Linux/ArcaOS_" + versionB + "+3-0.efi"
 	espCounted   = "EFI/Linux/ArcaOS_" + versionB + "+2-1.efi"
 	espConfirmed = "EFI/Linux/ArcaOS_" + versionB + ".efi"
@@ -936,7 +978,7 @@ const (
 	espSort      = "loader/entries.srel"
 )
 
-var espNames = []string{espInstalled, espWritten, espArmed, espCounted, espConfirmed, espAside, espLoader, espSystemd}
+var espNames = []string{espInstalled, espWriting, espWritten, espArmed, espCounted, espConfirmed, espAside, espLoader, espSystemd}
 
 func (v *espVolume) run(name string, args ...string) {
 	v.t.Helper()
@@ -1179,6 +1221,18 @@ func (v *espVolume) start(volume []byte, name string) bool {
 	v.store(volume)
 
 	before := v.files()
+
+	// Only a new image that has its writer's name too may go.
+	writing := filepath.Join(v.t.TempDir(), "writing")
+	if command("timeout", "5", "mcopy", "-n", "-i", v.node, "::/"+espWriting, writing).Run() == nil {
+		digest, err := digestOf(writing)
+		require.NoError(v.t, err)
+
+		if before[espWritten] == digest {
+			delete(before, espWritten)
+		}
+	}
+
 	require.NoError(v.t, v.machine.checkBoot(v.bootVolume, time.Minute))
 	require.Empty(v.t, v.mounted)
 
@@ -1212,20 +1266,34 @@ func (v *espVolume) firstBlock(name string) int {
 	return first
 }
 
-// entry returns where the folder entry of a file is, which names its first block and its size.
-func (v *espVolume) entry(volume []byte, first int, size int) int {
-	for _, folder := range v.folders {
-		for at := folder; at < folder+512; at += 32 {
-			entry := volume[at:]
-			if entry[11] == 0x20 && entry[0] != 0xe5 && int(binary.LittleEndian.Uint16(entry[26:])) == first && int(binary.LittleEndian.Uint32(entry[28:])) == size {
-				return at
-			}
+// records returns where the entries of the folder with the boot images are, in their order. It can have more than one block.
+func (v *espVolume) records(volume []byte) []int {
+	var places []int
+
+	folder := bytes.Index(volume, []byte("LINUX      \x10"))
+	require.Positive(v.t, folder)
+
+	for block := int(binary.LittleEndian.Uint16(volume[folder+26:])); block < 0x0ffffff8; {
+		for at := range 16 {
+			places = append(places, v.table+2*v.size+(block-2)*512+at*32)
 		}
+
+		block = int(binary.LittleEndian.Uint32(volume[v.table+4*block:]))
 	}
 
-	v.t.Fatal("no such folder entry")
+	return places
+}
 
-	return 0
+// entry returns which of the records names this first block and this size.
+func (v *espVolume) entry(volume []byte, records []int, first int, size int) int {
+	i := slices.IndexFunc(records, func(at int) bool {
+		entry := volume[at:]
+
+		return entry[11] == 0x20 && entry[0] != 0xe5 && int(binary.LittleEndian.Uint16(entry[26:])) == first && int(binary.LittleEndian.Uint32(entry[28:])) == size
+	})
+	require.GreaterOrEqual(v.t, i, 0)
+
+	return i
 }
 
 // renamed returns the volume at each step of a rename by the kernel: the new name is empty, then it has the content too, and
@@ -1235,7 +1303,6 @@ func (v *espVolume) renamed(volume []byte, from string, to string) [][]byte {
 
 	size := len(v.contents[from])
 	first := v.firstBlock(from)
-	old := v.entry(volume, first, size)
 
 	if command("mdir", "-i", v.node, "::/"+to).Run() == nil {
 		v.run("mdel", "-i", v.node, "::/"+to)
@@ -1247,12 +1314,14 @@ func (v *espVolume) renamed(volume []byte, from string, to string) [][]byte {
 
 	steps := [][]byte{v.load(), nil, nil}
 	steps[1] = bytes.Clone(steps[0])
-	entry := v.entry(steps[1], 0, 0)
-	copy(steps[1][entry+26:], volume[old+26:old+32])
+	records := v.records(steps[1])
+	old := v.entry(steps[1], records, first, size)
+	entry := v.entry(steps[1], records, 0, 0)
+	copy(steps[1][records[entry]+26:], steps[1][records[old]+26:records[old]+32])
 
 	steps[2] = bytes.Clone(steps[1])
-	for at := old; at == old || steps[2][at+11] == 0x0f; at -= 32 {
-		steps[2][at] = 0xe5
+	for i := old; i == old || i >= 0 && steps[2][records[i]+11] == 0x0f && steps[2][records[i]] != 0xe5; i-- {
+		steps[2][records[i]] = 0xe5
 	}
 
 	v.contents[to] = v.contents[from]
@@ -1260,87 +1329,124 @@ func (v *espVolume) renamed(volume []byte, from string, to string) [][]byte {
 	return steps
 }
 
-// Whatever a power cut leaves of the steps of an update, the next start repairs it, and each image has one name again.
+// updateStep is a rename, and the name that counts when a cut leaves both.
+type updateStep struct{ from, to, both string }
+
+// waiting are the boot files before the rename. What the writer has not finished is none.
+func (s updateStep) waiting() []string {
+	if s.from == espWriting {
+		return nil
+	}
+
+	return []string{s.from}
+}
+
+// Whatever a power cut leaves of the steps of an update, the next start repairs it, and each image has one name again. The
+// steps are those of systemd-sysupdate 257, which writes an image under a name of its own first, and then those of this helper.
 func TestAStartRepairsEveryCut(t *testing.T) {
 	t.Parallel()
 
 	// The kernel takes the first free place in the folder, so the new name can come before the old one or after it, and fsck.fat
 	// empties the second one.
 	for _, order := range []string{"no free place", "a free place"} {
-		v := newESPVolume(t)
-		volume := v.moments[0]
-		image := filepath.Join(filepath.Dir(v.node), "file")
+		t.Run(order, func(t *testing.T) {
+			t.Parallel()
 
-		check := func(state []byte, name string, kept ...string) {
-			name = order + ", " + name
-			require.False(t, v.start(state, name), "%s: left alone", name)
+			v := newESPVolume(t)
+			volume := v.moments[0]
+			image := filepath.Join(filepath.Dir(v.node), "file")
 
-			broken, err := v.examine(t.Context(), v.node)
-			require.NoError(t, err)
-			require.False(t, broken, "%s: not repaired", name)
+			check := func(state []byte, name string, kept ...string) {
+				name = order + ", " + name
+				require.False(t, v.start(state, name), "%s: left alone", name)
 
-			versions := map[string]bool{}
+				broken, err := v.examine(t.Context(), v.node)
+				require.NoError(t, err)
+				require.False(t, broken, "%s: not repaired", name)
 
-			for file := range v.files() {
-				if strings.HasPrefix(file, espFolder) {
-					version := entryPattern.FindStringSubmatch(filepath.Base(file))[1]
-					require.False(t, versions[version], "%s: two names", name)
+				versions := map[string]bool{}
 
-					versions[version] = true
+				files := v.files()
+				for file := range files {
+					if strings.HasPrefix(file, espFolder) {
+						version := entryPattern.FindStringSubmatch(filepath.Base(file))[1]
+						require.False(t, versions[version], "%s: two names", name)
+
+						versions[version] = true
+					}
+				}
+
+				for _, file := range kept {
+					require.Contains(t, files, file, name)
+				}
+
+				// The next update removes what is left of this one, and writes its own.
+				for _, file := range []string{espWriting, espWritten} {
+					if command("mdir", "-i", v.node, "::/"+file).Run() == nil {
+						v.run("mdel", "-i", v.node, "::/"+file)
+					}
+				}
+
+				v.run("mcopy", "-i", v.node, image, "::/"+espWriting)
+
+				broken, err = v.examine(t.Context(), v.node)
+				require.NoError(t, err)
+				require.False(t, broken, "%s: the next update writes on damage", name)
+				delete(files, espWritten)
+				require.True(t, keeps(v.files(), files), "%s: the next update costs a boot file", name)
+			}
+
+			// Any part of a step can be on the disk.
+			between := func(before []byte, after []byte, name string, kept ...string) {
+				for sector := range len(before) / 512 {
+					if !bytes.Equal(before[sector*512:(sector+1)*512], after[sector*512:(sector+1)*512]) {
+						check(cut(before, after, func(s int) bool { return s <= sector }), fmt.Sprintf("%s, up to sector %d", name, sector), kept...)
+						check(cut(before, after, func(s int) bool { return s >= sector }), fmt.Sprintf("%s, from sector %d", name, sector), kept...)
+					}
 				}
 			}
 
-			for _, file := range kept {
-				require.Contains(t, v.files(), file, name)
-			}
-		}
-
-		// Any part of a step can be on the disk.
-		between := func(before []byte, after []byte, name string, kept ...string) {
-			for sector := range len(before) / 512 {
-				if !bytes.Equal(before[sector*512:(sector+1)*512], after[sector*512:(sector+1)*512]) {
-					check(cut(before, after, func(s int) bool { return s <= sector }), fmt.Sprintf("%s, up to sector %d", name, sector), kept...)
-					check(cut(before, after, func(s int) bool { return s >= sector }), fmt.Sprintf("%s, from sector %d", name, sector), kept...)
-				}
-			}
-		}
-
-		v.store(volume)
-
-		if order == "a free place" {
-			v.run("mcopy", "-i", v.node, image, "::/"+espArmed)
-			v.run("mcopy", "-i", v.node, image, "::/"+espWritten)
-			v.run("mdel", "-i", v.node, "::/"+espArmed)
-		} else {
-			v.run("mcopy", "-i", v.node, image, "::/"+espWritten)
-			between(volume, v.load(), "a new image", espInstalled)
 			v.store(volume)
-			v.run("mcopy", "-i", v.node, image, "::/"+espWritten)
-		}
 
-		volume = v.load()
+			if order == "a free place" {
+				v.run("mcopy", "-i", v.node, image, "::/"+espConfirmed)
+				v.run("mcopy", "-i", v.node, image, "::/"+espArmed)
+				v.run("mcopy", "-i", v.node, image, "::/"+espWriting)
+				v.run("mdel", "-i", v.node, "::/"+espArmed)
+				v.run("mdel", "-i", v.node, "::/"+espConfirmed)
+			} else {
+				v.run("mcopy", "-i", v.node, image, "::/"+espWriting)
+				between(volume, v.load(), "a new image", espInstalled)
+				v.store(volume)
+				v.run("mcopy", "-i", v.node, image, "::/"+espWriting)
+			}
 
-		for _, step := range []struct{ from, to, both string }{
-			{espWritten, espArmed, espArmed},
-			{espArmed, espCounted, espArmed},
-			{espCounted, espConfirmed, espConfirmed},
-			{espInstalled, espAside, espInstalled},
-			{espAside, espInstalled, espInstalled},
-		} {
-			steps := v.renamed(volume, step.from, step.to)
-			name := filepath.Base(step.from) + " to " + filepath.Base(step.to)
-			between(volume, steps[0], name+", the empty name")
-			check(steps[0], name+", the new name is empty", step.from)
-			between(steps[0], steps[1], name+", the content")
-			check(steps[1], name+", both names", step.both)
-			between(steps[1], steps[2], name+", the old name goes")
-			check(steps[2], name, step.to)
-			volume = steps[2]
-		}
+			volume = v.load()
+			v.contents[espWriting] = v.contents[espWritten]
 
-		v.store(volume)
-		v.run("mdel", "-i", v.node, "::/"+espInstalled)
-		between(volume, v.load(), "the old version goes", espConfirmed)
+			for _, step := range []updateStep{
+				{espWriting, espWritten, espInstalled},
+				{espWritten, espArmed, espArmed},
+				{espArmed, espCounted, espArmed},
+				{espCounted, espConfirmed, espConfirmed},
+				{espInstalled, espAside, espInstalled},
+				{espAside, espInstalled, espInstalled},
+			} {
+				steps := v.renamed(volume, step.from, step.to)
+				name := filepath.Base(step.from) + " to " + filepath.Base(step.to)
+				between(volume, steps[0], name+", the empty name")
+				check(steps[0], name+", the new name is empty", step.waiting()...)
+				between(steps[0], steps[1], name+", the content")
+				check(steps[1], name+", both names", step.both)
+				between(steps[1], steps[2], name+", the old name goes")
+				check(steps[2], name, step.to)
+				volume = steps[2]
+			}
+
+			v.store(volume)
+			v.run("mdel", "-i", v.node, "::/"+espInstalled)
+			between(volume, v.load(), "the old version goes", espConfirmed)
+		})
 	}
 }
 
@@ -1589,4 +1695,70 @@ func TestADamagedBootPartitionIsReported(t *testing.T) {
 
 	require.NoError(t, os.Remove(f.node()))
 	f.refused(kindBusy, f.checkBoot(&bootVolume{node: f.node()}, time.Minute))
+}
+
+// A boot image that goes can take blocks of another one with it. So with a damaged boot partition no update is written or
+// started, but the running version is confirmed and the way back stays open.
+func TestADamagedBootPartitionStopsUpdatesOnly(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.healthy()
+	require.NoError(t, f.stage(versionB))
+	f.put(f.trouble, `Broken: see "A damaged boot partition"`)
+
+	// Without the damage, a changed image is removed here.
+	f.put(f.file(versionB+"+0-0.efi"), "changed")
+
+	for _, args := range [][]string{{"stage", versionC, "testing", strings.Repeat("0", 64)}, {"reboot", versionB}} {
+		_, err := f.run(strings.NewReader(""), args...)
+		require.ErrorContains(t, err, "A damaged boot partition", args[0])
+	}
+
+	require.Equal(t, []string{versionA + ".efi", versionB + "+0-0.efi"}, f.images())
+	require.NoError(t, os.Remove(f.trouble))
+	_, err := f.run(nil, "reboot", versionB)
+	require.ErrorContains(t, err, "is removed")
+	require.NoError(t, f.stage(versionB))
+	_, err = f.run(nil, "reboot", versionB)
+	require.NoError(t, err)
+
+	f.start(versionB, 3)
+	f.put(f.trouble, "Broken.")
+	f.healthy()
+	require.Equal(t, []string{versionA + ".efi", versionB + ".efi"}, f.images())
+
+	_, err = f.run(nil, "rollback", versionA)
+	require.NoError(t, err)
+	f.start(versionA, 3)
+	f.healthy()
+}
+
+// What the check leaves of a cut in the writer's rename: its own name with the image, and an empty one.
+func TestAnUpdateStartsOverAfterACutInTheWritersRename(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.healthy()
+	require.NoError(t, f.stage(versionB))
+
+	image, err := os.ReadFile(f.file(versionB + "+0-0.efi"))
+	require.NoError(t, err)
+
+	f.putBytes(filepath.Join(f.esp, filepath.Base(espWriting)), image)
+	f.put(f.file(versionB+"+0-0.efi"), "")
+	require.Nil(t, f.status()["pending"])
+	require.Nil(t, f.status()["blocked"])
+
+	_, err = f.run(nil, "reboot", versionB)
+	f.refused(kindState, err)
+
+	require.NoError(t, f.stage(versionB))
+	require.Equal(t, []string{versionA + ".efi", versionB + "+0-0.efi"}, f.images())
+	_, err = f.run(nil, "reboot", versionB)
+	require.NoError(t, err)
+	f.start(versionB, 3)
+	f.healthy()
+	require.Equal(t, []string{versionA + ".efi", versionB + ".efi"}, f.images())
+	require.NoError(t, f.stage(versionC))
 }

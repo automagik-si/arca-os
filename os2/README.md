@@ -770,13 +770,21 @@ a power cut. Otherwise it tries the repair on a copy in `/var/lib/arca-os2`, and
 for the content of every boot loader and every boot image that can be read today. Only if all
 of it is there does it repair the ESP itself. A power cut in a rename leaves two names for one
 boot image. The repair empties one of them, so the check then leaves the name that counts.
-Whatever a power cut leaves of an update is solved like this by the next start.
+One image may go: a new one that `systemd-sysupdate` was just giving its name. Nothing starts
+it yet, and the update can be sent again. With that the next start solves whatever a power cut
+leaves of an update.
 
-If the repair would lose content, if there is no room for the copy, or after one minute, it
-leaves the ESP alone, and the machine starts as before. Arca then says what is wrong and takes
-no update. A power cut does not do this: it takes a disk that loses or changes data. Nothing in
-Arca can solve it yet. Restart once, in case it was only slow or full. After that the boot
-partition has to be written anew at the machine or its remote console, and the disk checked.
+If the repair would lose content, if there is no room for the copy, or after four minutes, it
+leaves the ESP alone, and the machine starts as before. Arca then says what is wrong. Until it
+is solved the machine takes no update, and does not start one that waits, because both can
+delete a boot image whose blocks another one shares. Going back to the version before and
+confirming the one that runs only change names, so they still work.
+
+A power cut alone does not lead there on a disk that keeps what it has stored. It takes a disk
+that loses or changes data, is full, or reads less than about 10 MB a second, which is too slow
+for the four minutes. Restart once if it was only full. Nothing in Arca can solve the rest yet:
+the boot partition has to be written anew at the machine or its remote console, and the disk
+checked.
 
 ### The trial
 

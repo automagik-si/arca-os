@@ -159,6 +159,24 @@ func keeps(files map[string]string, kept map[string]string) bool {
 	return len(kept) > 0
 }
 
+// forgetUnfinished takes a boot image off the list if a cut left it under the name of its writer too, and it is not the one that
+// runs. No start needs it yet. The repair may keep the writer's name only, and then the next update writes the image again.
+func (b *bootVolume) forgetUnfinished(root string, running string) {
+	names, _ := filepath.Glob(filepath.Join(root, "EFI/Linux/.#sysupdate*"))
+
+	for _, name := range names {
+		match := writingPattern.FindStringSubmatch(filepath.Base(name))
+		if match == nil || match[2] == running {
+			continue
+		}
+
+		digest, err := digestOf(name)
+		if err == nil && digest == b.kept["EFI/Linux/"+match[1]] {
+			delete(b.kept, "EFI/Linux/"+match[1])
+		}
+	}
+}
+
 // unchanged says whether the files that can start this machine have the content that they had before the first write.
 func (b *bootVolume) unchanged(root string, version string) bool {
 	return keeps(b.bootFiles(root, version), b.kept)
@@ -304,6 +322,8 @@ func (m *machine) tryRepair(ctx context.Context, b *bootVolume, volume string) (
 	}
 
 	b.kept = b.bootFiles(m.boot, "")
+	b.forgetUnfinished(m.boot, m.imageVersion())
+
 	entries, err := m.entries()
 	s := &state{entries: entries}
 
@@ -357,7 +377,8 @@ func (m *machine) checkBoot(b *bootVolume, limit time.Duration) error {
 	private.boot = filepath.Join(b.run, "esp")
 	private.esp = filepath.Join(private.boot, "EFI/Linux")
 
-	// The limit is for the trial, and ends its fsck.fat too. Nothing cuts off a repair of the partition itself.
+	// The limit is for the trial, and ends its fsck.fat too. The repair of the partition itself has the limit of the unit, and the
+	// next start repairs what a cut in it leaves.
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 
@@ -436,7 +457,7 @@ func (b *bootVolume) close() error {
 	return failed
 }
 
-func mountVolume(kind string, source string, target string, write bool) error {
+func mountOptions(kind string, write bool) string {
 	options := "ro,nosuid,nodev,noexec"
 	if write {
 		options = "rw,nosuid,nodev,noexec"
@@ -446,12 +467,16 @@ func mountVolume(kind string, source string, target string, write bool) error {
 	case "tmpfs":
 		options += ",mode=0700,size=80%"
 	case "vfat":
-		// A new name is on the disk before the old one goes.
+		// A new name is written before the old one goes.
 		options += ",dirsync"
 	default:
 	}
 
-	out, err := command("mount", "-t", kind, "-o", options, source, target).CombinedOutput()
+	return options
+}
+
+func mountVolume(kind string, source string, target string, write bool) error {
+	out, err := command("mount", "-t", kind, "-o", mountOptions(kind, write), source, target).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w: %s", err, bytes.TrimSpace(out))
 	}

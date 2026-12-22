@@ -148,10 +148,12 @@ type state struct {
 }
 
 var (
-	entryPattern  = regexp.MustCompile(`^ArcaOS_([0-9]{12})(?:\+([0-9]{1,3})(?:-([0-9]{1,3}))?)?\.efi$`)
-	labelPattern  = regexp.MustCompile(`^ArcaOS_([0-9]{12})$`)
-	loaderDefault = regexp.MustCompile(`(?m)^[ \t]*default[ \t=].*\n?`)
-	rootHash      = regexp.MustCompile(`(?:^|\s)usrhash=([0-9a-fA-F]{64})(?:\s|$)`)
+	// writingPattern is the name under which systemd-sysupdate writes a boot image, and the name that it gets when it is whole.
+	writingPattern = regexp.MustCompile(`^\.#sysupdate(ArcaOS_([0-9]{12})\+0-0\.efi)[0-9a-f]{16}$`)
+	entryPattern   = regexp.MustCompile(`^ArcaOS_([0-9]{12})(?:\+([0-9]{1,3})(?:-([0-9]{1,3}))?)?\.efi$`)
+	labelPattern   = regexp.MustCompile(`^ArcaOS_([0-9]{12})$`)
+	loaderDefault  = regexp.MustCompile(`(?m)^[ \t]*default[ \t=].*\n?`)
+	rootHash       = regexp.MustCompile(`(?:^|\s)usrhash=([0-9a-fA-F]{64})(?:\s|$)`)
 	// The GPT types of the x86-64 /usr, its verity tree and its signature.
 	slotTypes    = []string{"8484680c-9521-48c6-9c11-b0720656f69e", "77ff5f63-e7b6-4633-acf4-1565b864c0e6", "e7bb33fb-06cf-4e81-8273-e543b413e2e2"}
 	slotSuffixes = []string{"", "-verity", "-verity-sig"}

@@ -7,7 +7,7 @@ After=arca-os2-esp-check.service
 What=/dev/arca-os2-esp
 Where=/boot
 Type=vfat
-# With dirsync a renamed boot image has its new name on the disk before the old one goes, so a power cut cannot lose it.
+# With dirsync a renamed boot image gets its new name before the old one goes, so a power cut cannot lose it.
 Options=umask=0077,nosuid,nodev,noexec,dirsync
 
 [Install]
