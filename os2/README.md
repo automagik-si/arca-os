@@ -15,6 +15,15 @@ build dependencies, curl, e2fsprogs, erofs-utils, cpio, zstd and
 sbsigntool. Scratch lives under `/var/tmp/arca/tmp-s0-arca-os-2`. Direct outputs
 to a separate artifacts directory.
 
+`kernel/build-os2-kernel.sh` also emits the matching `linux-headers` package.
+To ship the NVIDIA open driver, build an overlay for that exact kernel and
+pass it with `--nvidia-dir`. The image build refuses an overlay made for
+another kernel release or config.
+
+```sh
+scripts/arca-os2/build-nvidia.sh /var/tmp/arca/tmp-s0-arca-os-2/nvidia "$nvidia" "$kernel"
+```
+
 Prepare an artifact directory with `arca` from an Incus-optional revision,
 `arca-fc-helper`, `arca-fc-agent`, guest `vmlinux`, `workload.ext4` containing
 the identical agent at `/usr/local/sbin/arca-fc-agent`, and `empty.ext4`.
@@ -314,6 +323,14 @@ is in the host and initrd module allowlists. The driver declares no
 when an operator flashes the adapter with `ethtool -f`, so the image ships no
 be2net firmware. The final-tree audit fails if the module goes missing or
 starts declaring firmware.
+
+Images built with `--nvidia-dir` carry the NVIDIA open kernel modules, the
+CUDA and NVML libraries, `nvidia-smi` and the NVIDIA container toolkit, using
+the versions pinned in `mkosi.images/nvidia`. When an NVIDIA display
+controller is present, `arca-nvidia-init.service` loads the modules and writes
+the CDI specification to `/run/cdi/nvidia.yaml` before Arca starts. A failure
+marks that unit failed and does not stop Arca or block boot assessment. The
+image also includes `crun`, an OCI runtime for GPU containers.
 
 `MicrocodeHost=no` makes mkosi pack every Intel and AMD microcode file from
 `intel-microcode` and `amd64-microcode` into an uncompressed cpio at

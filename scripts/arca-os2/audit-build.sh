@@ -94,7 +94,7 @@ link_info=$(dump.erofs --path="/${emergency_link#usr/}" "$usr")
 [[ $link_info == *'symlink file'* ]] || die 'EROFS /usr lacks the emergency diagnostics symlink'
 [[ $(dump.erofs --cat --path="/${emergency_link#usr/}" "$usr") == "../${diagnostics##*/}" ]] ||
     die 'EROFS /usr emergency diagnostics symlink has the wrong target'
-for file in usr/lib/arca-os2/{boot-message,emergency-diag,security-profile,apply-update,apply-seed,apply-cloud-seed,boot-ok} "$diagnostics"; do
+for file in usr/lib/arca-os2/{boot-message,emergency-diag,security-profile,apply-update,apply-seed,apply-cloud-seed,boot-ok,nvidia-init} "$diagnostics"; do
     expected=$(cat "$media/mkosi.extra/$file")
     [[ -n $expected && $(dump.erofs --cat --path="/${file#usr/}" "$usr") == "$expected" ]] ||
         die "EROFS /usr lacks the expected $file"
@@ -111,7 +111,7 @@ check_no_awk() {
         die "$1 requires an awk alternative on a fresh root"
     fi
 }
-for name in security-profile emergency-diag apply-update apply-seed apply-cloud-seed boot-ok enrollment-console link-standalone; do
+for name in security-profile emergency-diag apply-update apply-seed apply-cloud-seed boot-ok enrollment-console link-standalone nvidia-init; do
     script=$(dump.erofs --cat --path="/lib/arca-os2/$name" "$usr") || die "cannot read $name from the EROFS /usr"
     check_no_awk "$name (EROFS)" "$script"
 done
@@ -149,6 +149,15 @@ done
 for driver in rbd amdgpu be2net; do
     grep -qxF "$driver" "$build/modules.txt" || die "missing installed module $driver"
 done
+if [[ -d $media/nvidia-overlay/usr ]]; then
+    for driver in nvidia nvidia_modeset nvidia_drm nvidia_uvm; do
+        grep -qxF "$driver" "$build/modules.txt" || die "missing NVIDIA module $driver"
+    done
+    for path in /bin/nvidia-smi /bin/nvidia-ctk /share/nvidia/version; do
+        # dump.erofs exits 0 for a missing path.
+        [[ $(dump.erofs --path="$path" "$usr" 2>/dev/null) == *'regular file'* ]] || die "missing NVIDIA file /usr$path"
+    done
+fi
 grep -qxF 'firecracker_version=v1.18.0' "$build/arcapack.info"
 grep -qxF 'firecracker_archive_sha256=1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd' "$build/arcapack.info"
 engine=$media/repart.d/50-arca-engine.conf

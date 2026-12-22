@@ -12,7 +12,7 @@ usage() {
     cat <<'USAGE'
 Usage: build.sh [--ca test|prod] [--prod-fingerprints FILE] --check
        build.sh --version YYYYMMDDHHMM --artifacts DIR --out DIR --update-ed25519-pub PEM
-                [--ca test|prod] [--prod-fingerprints FILE] [--kernel-dir DIR]
+                [--ca test|prod] [--prod-fingerprints FILE] [--kernel-dir DIR] [--nvidia-dir DIR]
                 [--rehearsal | --rehearsal-fail] [--encryption-profile tpm2|no-tpm2-opt-in]
                 [--secure-boot-profile required|no-secure-boot-opt-in]
 The default tpm2 profile refuses hosts without TPM 2.0. Only no-tpm2-opt-in may leave volumes
@@ -23,7 +23,7 @@ Run image builds as root in the Debian Trixie arcaos-builder. See os2/README.md.
 USAGE
 }
 
-ca=test pin='' version='' artifacts='' out='' kernel='' pub='' profile=bare-metal check=false encryption=tpm2
+ca=test pin='' version='' artifacts='' out='' kernel='' nvidia='' pub='' profile=bare-metal check=false encryption=tpm2
 secure=required
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -31,7 +31,7 @@ while [[ $# -gt 0 ]]; do
         --check) check=true; shift ;;
         --rehearsal) profile=rehearsal; shift ;;
         --rehearsal-fail) profile=rehearsal-fail; shift ;;
-        --ca|--prod-fingerprints|--version|--artifacts|--out|--kernel-dir|--update-ed25519-pub|--encryption-profile|\
+        --ca|--prod-fingerprints|--version|--artifacts|--out|--kernel-dir|--nvidia-dir|--update-ed25519-pub|--encryption-profile|\
         --secure-boot-profile)
             [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 needs a value"
             case "$1" in
@@ -41,6 +41,7 @@ while [[ $# -gt 0 ]]; do
                 --artifacts) artifacts=$2 ;;
                 --out) out=$2 ;;
                 --kernel-dir) kernel=$2 ;;
+                --nvidia-dir) nvidia=$2 ;;
                 --update-ed25519-pub) pub=$2 ;;
                 --encryption-profile) encryption=$2 ;;
                 --secure-boot-profile) secure=$2 ;;
@@ -142,6 +143,21 @@ done
 kernel_package=$(dpkg-deb -f "${debs[0]}" Package)
 [[ $kernel_package == linux-image-6.18.65-arca-os2 ]] || die 'unexpected kernel package name'
 install -D -m0644 "${debs[0]}" "$media/kernel-package/${debs[0]##*/}"
+nvidia_version=''
+if [[ -n $nvidia ]]; then
+    nvidia=$(realpath -e "$nvidia")
+    (cd "$nvidia" && sha256sum --check --quiet SHA256SUMS)
+    nvidia_release=$(sed -n 's/^kernel=//p' "$nvidia/nvidia.info")
+    kernel_release=$(sed -n 's/^release=//p' "$kernel/kernel.info")
+    [[ $nvidia_release == "$kernel_release" ]] || die 'NVIDIA overlay was built for a different kernel release'
+    nvidia_cfg=$(sed -n 's/^kernel_config_sha256=//p' "$nvidia/nvidia.info")
+    kernel_cfg=$(sha256sum "$kernel/kernel.config" | awk '{print $1}')
+    [[ $nvidia_cfg == "$kernel_cfg" ]] || die 'NVIDIA overlay was built for a different kernel config'
+    nvidia_version=$(sed -n 's/^version=//p' "$nvidia/nvidia.info")
+    [[ -n $nvidia_version ]] || die 'missing NVIDIA driver version'
+    cp -a "$nvidia/overlay" "$media/nvidia-overlay"
+    chmod -R go-w "$media/nvidia-overlay"
+fi
 definitions=(repart.d)
 [[ $encryption == tpm2 ]] || definitions+=(repart-no-tpm2.d)
 for set in "${definitions[@]}"; do
@@ -181,6 +197,9 @@ cp -- "$kernel/kernel.info" "$work/stage/kernel.info"
     printf 'encryption_profile=%s\nsecure_boot_profile=%s\n' "$encryption" "$secure"
     printf 'update_ca_sha256=%s\n' "$(cert_hash "$certs/update-E1.crt")"
     printf 'update_ed25519_sha256=%s\n' "$(sha256sum "$work/update.der" | awk '{print $1}')"
+    if [[ -n $nvidia_version ]]; then
+        printf 'nvidia_version=%s\n' "$nvidia_version"
+    fi
 } >"$work/stage/ca.info"
 (cd "$work/stage" && find . -maxdepth 1 -type f -printf '%P\0' | sort -z | xargs -0 sha256sum -- >"$work/SHA256SUMS")
 install -m0644 "$work/SHA256SUMS" "$work/stage/SHA256SUMS"

@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Load the NVIDIA open driver and describe the GPUs to container runtimes through CDI.
+set -eu
+export LC_ALL=C
+
+# The overrides exist for the test suite; the service sets none of them.
+pci_dir=${ARCA_NVIDIA_PCI_DIR:-/sys/bus/pci/devices}
+cdi_out=${ARCA_NVIDIA_CDI_OUT:-/run/cdi/nvidia.yaml}
+
+# One device node per NVIDIA display controller; audio and USB functions share the vendor ID.
+set --
+gpus=0
+for device in "$pci_dir"/*; do
+    [ -r "$device/vendor" ] && [ -r "$device/class" ] || continue
+    [ "$(cat "$device/vendor")" = 0x10de ] || continue
+    case "$(cat "$device/class")" in
+        0x03*)
+            set -- "$@" -c "$gpus"
+            gpus=$((gpus + 1))
+            ;;
+    esac
+done
+[ "$gpus" -gt 0 ] || exit 0
+
+for mod in nvidia nvidia_modeset nvidia_drm nvidia_uvm; do
+    modprobe "$mod"
+done
+# Minor 255 is /dev/nvidiactl. With -u the minors number the UVM nodes instead of the GPUs.
+nvidia-modprobe "$@" -c 255 -m
+nvidia-modprobe -u -c 0
+
+install -d -m 0755 "${cdi_out%/*}"
+nvidia-ctk cdi generate --output="$cdi_out" >/dev/null
+chmod 0644 "$cdi_out"
