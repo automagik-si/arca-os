@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Lay out a published version the way Arca looks for it. This uploads nothing.
+set -euo pipefail
+umask 077
+
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=scripts/arca-os2/common.sh
+source "$here/common.sh"
+[[ $# == 4 && ( $3 == testing || $3 == stable ) ]] || die "usage: $0 TREE VERSION testing|stable OUT"
+tree=$(realpath -e "$1") version=$2 channel=$3 out=$(realpath -m "$4")
+valid_version "$version" || die 'VERSION must be YYYYMMDDHHMM'
+[[ ! -e $out ]] || die 'use a new output directory'
+meta=$tree/$version/update.json
+[[ -s $meta && $(stat -c %s "$meta.sig") == 64 ]] || die 'publish and sign the version first'
+jq -e --arg channel "$channel" '.channels | index($channel) != null' "$meta" >/dev/null ||
+    die "$version is not in the $channel channel"
+origin=$(jq -er .origin "$meta")
+[[ $origin =~ ^arca-os2/[a-z0-9-]+/[a-z0-9-]+$ ]] || die 'this is not an Arca OS 2 release'
+name=${origin//\//-}
+mkdir -p "$out/$name-$version" "$out/$name-$channel"
+for dir in "$out/$name-$version" "$out/$name-$channel"; do
+    cp -- "$meta" "$meta.sig" "$dir/"
+done
+while read -r sha size file; do
+    # GitHub refuses a release asset of 2 GiB or more.
+    [[ $size -lt $((2 ** 31)) ]] || die "$file is too large for a release asset"
+    cp --reflink=auto -- "$tree/$version/$file" "$out/$name-$version/"
+    printf '%s  %s\n' "$sha" "$out/$name-$version/${file##*/}" | sha256sum -c --quiet -
+done < <(jq -r '.files[] | select(.component == "os" and (.type | startswith("update-"))) | "\(.sha256) \(.size) \(.filename)"' "$meta")
+cat <<NEXT
+Ready in $out. After the owner approves the release, upload the version first and the channel last:
+  gh release create $name-$version --repo automagik-si/arca-os --latest=false $out/$name-$version/*
+  gh release upload $name-$channel --repo automagik-si/arca-os --clobber $out/$name-$channel/*
+The channel's release is made once: gh release create $name-$channel --repo automagik-si/arca-os --latest=false
+NEXT

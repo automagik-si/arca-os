@@ -562,6 +562,21 @@ for file in index update; do
     expect_failure 'Signature Verification Failure' openssl pkeyutl -verify -rawin -pubin \
         -inkey "$tmp/signing.pub" -sigfile "$tmp/$file.json.sig" -in "$tmp/$file.json"
 done
+# The release layout Arca reads: the version with its files, and the channel with the same signed metadata.
+release=$tmp/release/202601010001
+mkdir -p "$release/x86_64"
+printf 'part' >"$release/x86_64/ArcaOS_202601010001.efi.gz"
+jq -n --arg sha256 "$(printf part | sha256sum | cut -d' ' -f1)" '{version: "202601010001", channels: ["testing"],
+    origin: "arca-os2/tpm2/required", files: [{component: "os", type: "update-efi", size: 4, sha256: $sha256,
+    filename: "x86_64/ArcaOS_202601010001.efi.gz"}, {component: "os", type: "image-raw", size: 9, sha256: "", filename: "x86_64/a.img.gz"}]}' \
+    >"$release/update.json"
+expect_failure 'publish and sign the version first' "$here/release-assets.sh" "$tmp/release" 202601010001 testing "$tmp/assets"
+"$here/sign-metadata.sh" "$tmp/signing.key" "$tmp/signing.pub" "$release/update.json"
+expect_failure 'not in the stable channel' "$here/release-assets.sh" "$tmp/release" 202601010001 stable "$tmp/assets"
+"$here/release-assets.sh" "$tmp/release" 202601010001 testing "$tmp/assets" >/dev/null
+[[ $(cd "$tmp/assets" && find . -type f | LC_ALL=C sort | tr '\n' ' ') == "./arca-os2-tpm2-required-202601010001/ArcaOS_202601010001.efi.gz \
+./arca-os2-tpm2-required-202601010001/update.json ./arca-os2-tpm2-required-202601010001/update.json.sig \
+./arca-os2-tpm2-required-testing/update.json ./arca-os2-tpm2-required-testing/update.json.sig " ]]
 mkdir "$tmp/efivars" "$tmp/existing-certs"
 openssl req -new -x509 -key "$tmp/signing.key" -subj /CN=Intake-fixture -outform DER -out "$tmp/intake.der"
 python3 - "$tmp" <<'PY'

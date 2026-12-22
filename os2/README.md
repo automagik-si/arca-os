@@ -488,6 +488,14 @@ pattern against an entry that has tries left, so with one the old version would
 start again after every update. `stage` also removes that line from an ESP that
 still has it.
 
+Arca finds a release at `SOURCE/ORIGIN-CHANNEL/update.json`, with the signature
+beside it, and its files in `SOURCE/ORIGIN-VERSION/`. The slashes of the origin
+are dashes there, such as `arca-os2-tpm2-required-stable`. The default source is
+this repository's release downloads. `release-assets.sh TREE VERSION
+testing|stable OUT` lays out a published version in this way and prints the
+upload commands. It uploads nothing. An image without the Arca release that
+reads this feed has the root step but looks for nothing.
+
 Images built before `os-update` existed cannot take a remote update. They have no
 root step that Arca may run, `/usr` is read-only and signed, and their
 `loader.conf` keeps a new version from starting. Such a machine needs one last
