@@ -125,6 +125,7 @@ grep -qxF "REFUSED $a" "$work/proof"
 grep -qxF "WAITS $b" "$work/proof"
 grep -qxF "BLESS $b" "$work/proof"
 grep -qxF "OWNER_ROLLBACK $b $a" "$work/proof"
+grep -qxF "KNOWN_FAULT $b" "$work/proof"
 grep -qxF 'DATA_KEPT 7' "$work/proof"
 # C fails in six ways, three tries at a time. The machine must come back from each of them on its own.
 diff - <(grep -E '^(BREAK|SAW|FAILED_BOOT|ROLLBACK) ' "$work/proof") <<PROOF || die 'C did not fail in the expected ways'

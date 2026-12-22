@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,6 +109,81 @@ func TestStageComparesTheDiskWithWhatItWas(t *testing.T) {
 			f.refused(kindInternal, f.stage(versionB))
 		})
 	}
+}
+
+// The digests of the release cover what was written, so one changed byte anywhere on the disk is noticed.
+func TestStageReadsBackWhatItWrote(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		partition int
+		offset    int64
+	}{
+		"the start of /usr": {partition: 5},
+		"the end of /usr":   {partition: 5, offset: 6*mib - 1},
+		"the hash tree":     {partition: 6, offset: 3},
+		"the signature":     {partition: 7, offset: 3},
+		"the boot image":    {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newFixture(t)
+			table, err := f.table(f.image())
+			require.NoError(t, err)
+
+			script, err := os.ReadFile(f.sysupdate)
+			require.NoError(t, err)
+
+			target, offset := f.file(versionB+"+0-0.efi"), test.offset
+			if test.partition > 0 {
+				target, offset = f.image(), table[test.partition-1].Start*512+test.offset
+			}
+
+			damage := fmt.Sprintf("printf X | dd of=%s bs=1 seek=%d conv=notrunc status=none\n", target, offset)
+			f.put(f.sysupdate, string(script)+damage)
+			f.refused(kindInternal, f.stage(versionB))
+			require.Equal(t, []string{versionA + ".efi"}, f.images())
+			require.Nil(t, f.status()["pending"])
+
+			f.writer("")
+			require.NoError(t, f.stage(versionB))
+		})
+	}
+}
+
+// The kernel can still hold what the writer wrote to a partition while the disk has the old content.
+func TestStageReadsTheDiskAfterTheWriterReachedIt(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	table, err := f.table(f.image())
+	require.NoError(t, err)
+
+	script, err := os.ReadFile(f.sysupdate)
+	require.NoError(t, err)
+
+	first := table[4].Start * 512
+	f.put(f.sysupdate, string(script)+fmt.Sprintf("printf X | dd of=%s bs=1 seek=%d conv=notrunc status=none\n", f.image(), first))
+
+	nodes := []string{}
+	f.sync = func(node string) error {
+		nodes = append(nodes, node)
+		if node == table[4].Node {
+			f.overwrite(5, []byte("u"))
+		}
+
+		return nil
+	}
+
+	require.NoError(t, f.stage(versionB))
+	require.ElementsMatch(t, []string{table[4].Node, table[5].Node, table[6].Node}, nodes)
+
+	f.sync = func(string) error { return os.ErrInvalid }
+	require.NoError(t, os.Remove(f.file(versionB+"+0-0.efi")))
+	f.writer("")
+	require.Error(t, f.stage(versionB))
+	require.Equal(t, []string{versionA + ".efi"}, f.images())
 }
 
 // A power cut must not find a boot image whose slot is not on the disk, nor lose one that was announced.
@@ -232,32 +308,37 @@ func TestEitherKeyOfTheImageSignsUntilAReleaseRetiresOne(t *testing.T) {
 	require.Len(t, f.status()["keys"], 1)
 }
 
-func (f *fixture) firmware(secure byte, allowed []byte, denied []byte) {
+func (f *fixture) setVariable(name string, vendor string, value []byte) {
+	f.t.Helper()
+	f.put(filepath.Join(f.efivars, name+"-"+vendor), string(append([]byte{7, 0, 0, 0}, value...)))
+}
+
+// database sets one of the firmware's lists to certificates and hashes.
+func (f *fixture) database(name string, entries ...[]byte) {
 	f.t.Helper()
 
-	variable := func(name string, vendor string, value []byte) {
-		f.put(filepath.Join(f.efivars, name+"-"+vendor), string(append([]byte{7, 0, 0, 0}, value...)))
-	}
+	database := signature.NewSignatureDatabase()
 
-	list := func(entry []byte) []byte {
-		if entry == nil {
-			return nil
-		}
-
+	for _, entry := range entries {
 		kind := signature.CERT_X509_GUID
 		if len(entry) == sha256.Size {
 			kind = signature.CERT_SHA256_GUID
 		}
 
-		database := signature.NewSignatureDatabase()
 		require.NoError(f.t, database.Append(kind, util.EFIGUID{}, entry))
-
-		return database.Bytes()
 	}
 
-	variable("SecureBoot", globalVariable, []byte{secure})
-	variable("db", securityDatabase, list(allowed))
-	variable("dbx", securityDatabase, list(denied))
+	f.setVariable(name, securityDatabase, database.Bytes())
+}
+
+func (f *fixture) firmware(secure byte, allowed []byte, denied []byte) {
+	f.t.Helper()
+	f.setVariable("SecureBoot", globalVariable, []byte{secure})
+	f.database("db", allowed)
+
+	if denied != nil {
+		f.database("dbx", denied)
+	}
 }
 
 func TestABootImageThatTheFirmwareWouldRefuseIsNotStaged(t *testing.T) {

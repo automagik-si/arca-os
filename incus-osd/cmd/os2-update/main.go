@@ -18,6 +18,7 @@ const usage = `Usage: os-update status
        os-update retry VERSION CHANNEL DIGEST   the same, for a version whose boot failed on this machine
        os-update reboot VERSION                 restart into the staged version
        os-update rollback VERSION               restart into the previous version
+       os-update known FAULT                    say whether the version before a trial had this fault of boot-ok too
        os-update check                          wait until a version on trial is as reachable as the one before it
        os-update confirm                        keep the running version
 DIGEST is the SHA-256 of the signed update.json that the owner approved.
@@ -38,6 +39,7 @@ const (
 // arguments are the verbs and what follows each.
 var arguments = map[string][]*regexp.Regexp{
 	"status": {}, "check": {}, "confirm": {},
+	"known":  {faultPattern},
 	"reboot": {versionPattern}, "rollback": {versionPattern},
 	"stage": {versionPattern, channelPattern, digestPattern},
 	"retry": {versionPattern, channelPattern, digestPattern},
@@ -110,13 +112,22 @@ func run(m *machine, args []string, in io.Reader, out io.Writer) error {
 		version = args[1]
 	}
 
-	if verb == "status" {
+	switch verb {
+	case "status":
 		s, err := m.read()
 		if err != nil {
 			return err
 		}
 
 		return json.NewEncoder(out).Encode(m.report(s))
+	case "known":
+		err := m.known(args[1])
+		if err != nil {
+			return err
+		}
+
+		return json.NewEncoder(out).Encode(map[string]any{"schema": 1, "known": args[1]})
+	default:
 	}
 
 	release, err := m.acquire()

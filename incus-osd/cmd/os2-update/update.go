@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	apiupdate "github.com/lxc/incus-os/incus-osd/api/images"
 )
 
 // Room left on the root volume and the ESP after an update is stored.
@@ -63,8 +66,8 @@ func (m *machine) stage(want request, in io.Reader) error {
 		return err
 	}
 
-	for _, a := range artifacts {
-		err = a.receive(in, m.staging, m.room)
+	for i := range artifacts {
+		err = artifacts[i].receive(in, m.staging, m.room)
 		if err != nil {
 			return err
 		}
@@ -81,6 +84,11 @@ func (m *machine) stage(want request, in io.Reader) error {
 		return err
 	}
 
+	err = m.opens(s, image)
+	if err != nil {
+		return err
+	}
+
 	digest, err := digestOf(image)
 	if err != nil {
 		return err
@@ -88,10 +96,25 @@ func (m *machine) stage(want request, in io.Reader) error {
 
 	h.Staged = &staged{attempt: attempt{Version: want.version, Digest: want.digest}, Image: digest}
 
-	return m.write(s, h)
+	err = m.write(s, h)
+	if err != nil {
+		return err
+	}
+
+	return m.readBack(s, artifacts)
 }
 
 func digestOf(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+
+	return storedDigest(path, 0, info.Size())
+}
+
+// storedDigest hashes a part of a file or a disk. It drops what the kernel remembers of it, so the storage has to answer.
+func storedDigest(path string, start int64, size int64) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -99,14 +122,57 @@ func digestOf(path string) (string, error) {
 
 	defer func() { _ = file.Close() }()
 
+	_ = unix.Fadvise(int(file.Fd()), start, size, unix.FADV_DONTNEED)
+
 	hash := sha256.New()
 
-	_, err = io.Copy(hash, file)
+	_, err = io.CopyN(hash, io.NewSectionReader(file, start, size), size)
 	if err != nil {
 		return "", err
 	}
 
 	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// readBack compares the slot and the boot image on the disk with the release, byte by byte.
+func (m *machine) readBack(s *state, artifacts []artifact) error {
+	after, err := m.read()
+	if err != nil {
+		return err
+	}
+
+	slots := map[apiupdate.UpdateFileType]partition{
+		apiupdate.UpdateFileTypeUpdateUsr:                s.inactive.data,
+		apiupdate.UpdateFileTypeUpdateUsrVerity:          s.inactive.verity,
+		apiupdate.UpdateFileTypeUpdateUsrVeritySignature: s.inactive.signature,
+	}
+
+	for _, a := range artifacts {
+		path, start := filepath.Join(m.esp, after.spare().file), int64(0)
+
+		p, ok := slots[a.kind]
+		if ok {
+			// The writer used the partition, whose cache is not the one of the disk.
+			err = m.sync(p.Node)
+			path, start = s.disk, p.Start*p.sector
+		}
+
+		stored := ""
+		if err == nil {
+			stored, err = storedDigest(path, start, a.unpacked.size)
+		}
+
+		if err != nil || stored != a.unpacked.sha256 {
+			dropped := m.dropBootImages(s)
+			if dropped != nil {
+				return dropped
+			}
+
+			return fail(kindInternal, "the disk does not hold what was written to it: stage the version again, and have the disk checked if this repeats")
+		}
+	}
+
+	return nil
 }
 
 // room keeps the reserve of the root volume free, so an update never fills it.
@@ -257,6 +323,10 @@ func (m *machine) relabel(s *state) error {
 // version on trial, so the staged version would not start.
 func (m *machine) clearLoaderDefault() error {
 	config, err := os.ReadFile(m.loader)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+
 	if err != nil {
 		return err
 	}
@@ -453,7 +523,7 @@ func (m *machine) rollback(version string) error {
 
 // try records what works now, gives a version three tries and restarts into it.
 func (m *machine) try(s *state, h *history, next attempt) error {
-	h.Trial = &trial{attempt: next, Probes: m.observe()}
+	h.Trial = &trial{attempt: next, Probes: m.observe(), Faults: m.faults()}
 
 	err := m.remember(h)
 	if err != nil {
@@ -614,4 +684,16 @@ func syncVolume(path string) error {
 	defer func() { _ = dir.Close() }()
 
 	return unix.Syncfs(int(dir.Fd()))
+}
+
+// syncDevice waits until a partition is on the disk.
+func syncDevice(node string) error {
+	device, err := os.Open(node)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = device.Close() }()
+
+	return device.Sync()
 }

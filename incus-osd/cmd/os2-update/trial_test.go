@@ -508,6 +508,71 @@ func TestTwoNamesOfOneBootImageAreLeftToTheBootCheck(t *testing.T) {
 	require.Equal(t, []string{versionA + "+3-0.efi", versionA + ".efi"}, f.images())
 }
 
+func TestALostLoaderConfigurationDoesNotEndUpdates(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	require.NoError(t, os.Remove(f.loader))
+	require.NoError(t, f.stage(versionB))
+	require.NoFileExists(t, f.loader)
+
+	// A folder in its place is no missing file.
+	require.NoError(t, os.Remove(f.file(versionB+"+0-0.efi")))
+	require.NoError(t, os.Mkdir(f.loader, 0o700))
+	require.Error(t, f.stage(versionB))
+}
+
+// The version before a trial says itself what it lacks, so the next one is not blamed for that and nothing else.
+func TestAFaultThatTheVersionBeforeHadIsKnown(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	known := func(fault string) error {
+		_, err := f.run(nil, "known", fault)
+
+		return err
+	}
+
+	f.net("faults", "kvm\nengine-nosuid\nnot a name\n")
+	f.healthy()
+	require.NoError(t, f.stage(versionB))
+	f.refused(kindState, known("kvm"))
+
+	_, err := f.run(nil, "reboot", versionB)
+	require.NoError(t, err)
+	// The restart is approved, but the version that has the fault still runs.
+	f.refused(kindState, known("kvm"))
+
+	s, err := f.read()
+	require.NoError(t, err)
+	require.Equal(t, []string{"kvm", "engine-nosuid"}, f.history(s).Trial.Faults)
+
+	f.net("faults", "engine-mount\n")
+	f.start(versionB, 3)
+	require.NoError(t, known("kvm"))
+	require.NoError(t, known("engine-nosuid"))
+
+	for _, other := range []string{"engine-mount", "engine", "not"} {
+		f.refused(kindState, known(other))
+	}
+
+	f.refused(kindInput, known("KVM is gone"))
+
+	// A cut after the boot image got its name and before the history was written: the next start confirms again.
+	require.NoError(t, os.Rename(f.file(versionB+"+2-1.efi"), f.file(versionB+".efi")))
+	require.NoError(t, known("kvm"))
+	f.healthy()
+	f.refused(kindState, known("kvm"))
+
+	// A list that cannot be made excuses nothing.
+	f.script(f.health, "echo kvm; exit 1")
+	require.NoError(t, f.stage(versionC))
+	_, err = f.run(nil, "reboot", versionC)
+	require.NoError(t, err)
+	f.start(versionC, 3)
+	f.refused(kindState, known("kvm"))
+}
+
 func TestALostBootImageDoesNotEndUpdates(t *testing.T) {
 	t.Parallel()
 

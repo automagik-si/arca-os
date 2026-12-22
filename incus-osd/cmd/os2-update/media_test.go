@@ -5,12 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/x509"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
-	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,50 +22,6 @@ import (
 
 	apiupdate "github.com/lxc/incus-os/incus-osd/api/images"
 )
-
-// uki makes a boot image with the sections the media reads.
-func uki(version string, policyKey string) []byte {
-	data, verity, _ := hashes(version)
-	sections := []struct{ name, content string }{
-		{".osrel", "ID=debian\nIMAGE_VERSION=\"" + version + "\"\n"},
-		{".cmdline", "usrhash=" + data + verity + " rw root=/dev/mapper/root\x00"},
-		{".pcrpkey", policyKey},
-	}
-
-	const headers = 1024
-
-	out := make([]byte, headers+1024*len(sections))
-	copy(out, "MZ")
-	binary.LittleEndian.PutUint32(out[0x3c:], 64)
-	copy(out[64:], "PE\x00\x00\x64\x86")
-	binary.LittleEndian.PutUint16(out[70:], uint16(len(sections))) //nolint:gosec
-
-	for i, s := range sections {
-		header := out[88+40*i:]
-		copy(header, s.name)
-		binary.LittleEndian.PutUint32(header[8:], uint32(len(s.content))) //nolint:gosec
-		binary.LittleEndian.PutUint32(header[16:], 1024)
-		binary.LittleEndian.PutUint32(header[20:], uint32(headers+1024*i)) //nolint:gosec
-	}
-
-	for i, s := range sections {
-		copy(out[headers+1024*i:], s.content)
-	}
-
-	return out
-}
-
-func policyKey(t *testing.T) string {
-	t.Helper()
-
-	public, _, err := ed25519.GenerateKey(rand.Reader)
-	require.NoError(t, err)
-
-	der, err := x509.MarshalPKIXPublicKey(public)
-	require.NoError(t, err)
-
-	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
-}
 
 // mediaFixture is a machine that version A provisioned, started from the media of version B.
 type mediaFixture struct {
@@ -165,37 +116,6 @@ func (f *mediaFixture) mount(kind string, source string, target string, _ bool) 
 	_ = os.Remove(target)
 
 	return os.Symlink(filepath.Join(f.dir, folder), target)
-}
-
-// seal writes the LUKS2 header of a data partition as systemd-repart leaves it.
-func (f *mediaFixture) seal(number int, key string) {
-	f.t.Helper()
-
-	header, err := json.Marshal(map[string]any{"tokens": map[string]any{
-		"0": map[string]any{"type": "systemd-tpm2", "tpm2-pcrs": []int{7}, "tpm2_pubkey_pcrs": []int{11}, "tpm2_pubkey": base64.StdEncoding.EncodeToString([]byte(key))},
-		"1": map[string]any{"type": "systemd-recovery"},
-	}})
-	require.NoError(f.t, err)
-
-	block := make([]byte, 16384)
-	copy(block, "LUKS\xba\xbe\x00\x02")
-	binary.BigEndian.PutUint64(block[8:], 16384)
-	copy(block[4096:], header)
-	f.overwrite(number, block)
-}
-
-func (f *mediaFixture) overwrite(number int, content []byte) {
-	f.t.Helper()
-
-	table, err := f.table(f.image())
-	require.NoError(f.t, err)
-
-	disk, err := os.OpenFile(f.image(), os.O_WRONLY, 0)
-	require.NoError(f.t, err)
-
-	_, err = disk.WriteAt(content, table[number-1].Start*512)
-	require.NoError(f.t, err)
-	require.NoError(f.t, disk.Close())
 }
 
 // newRelease is a release whose boot image can be read.
