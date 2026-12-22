@@ -82,8 +82,8 @@ func testMachine(root string) *machine {
 	return &machine{
 		image: path("image"), osRelease: path("os-release"), cmdline: path("cmdline"), disk: path("disk"), boot: path("boot"), esp: path("esp"),
 		efivars: path("efivars"), loader: path("loader.conf"), staging: path("staging"), lock: path("lock"), sysupdate: path("sysupdate"), systemctl: path("systemctl"), sfdisk: "/usr/sbin/sfdisk",
-		records: path("records"), ip: path("ip"), nft: path("nft"), link: []string{path("link")},
-		free: func(string) (int64, error) { return 1 << 40, nil }, flush: syncVolume, started: bootTime, knock: func(string) {}, place: place,
+		records: path("records"), ip: path("ip"), nft: path("nft"), link: []string{path("link")}, health: path("boot-ok"),
+		free: func(string) (int64, error) { return 1 << 40, nil }, flush: syncVolume, sync: func(string) error { return nil }, started: bootTime, knock: func(string) {}, place: place,
 		limit: 20 * time.Millisecond, pause: time.Millisecond,
 	}
 }
@@ -160,6 +160,7 @@ func newFixture(t *testing.T) *fixture {
 	f.script(f.ip, `cd `+path("net")+`; case "$*" in *neigh*) cat "$5" ;; *) cat "routes$2" ;; esac`)
 	f.script(f.nft, `cat "`+path("net")+`/$6"`)
 	f.script(f.link[0], `cat "`+path("net")+`/peers"`)
+	f.script(f.health, `[ "$*" = faults ] && cat "`+path("net")+`/faults"`)
 
 	return f
 }

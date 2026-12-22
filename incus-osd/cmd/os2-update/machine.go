@@ -34,8 +34,10 @@ type machine struct {
 	ip        string
 	nft       string
 	link      []string
+	health    string
 	free      func(path string) (int64, error)
 	flush     func(path string) error
+	sync      func(node string) error
 	started   func() time.Time
 	knock     func(address string)
 	place     func(path string) int
@@ -68,8 +70,10 @@ func installed() *machine {
 		nft:       "/usr/sbin/nft",
 		// Arca's own state is read as Arca's own user.
 		link:     []string{"/usr/sbin/runuser", "-u", "arca", "--", "/usr/local/bin/arca", "link", "peers", "--config", "/etc/arca/node.json"},
+		health:   "/usr/lib/arca-os2/boot-ok",
 		free:     freeSpace,
 		flush:    syncVolume,
+		sync:     syncDevice,
 		started:  bootTime,
 		knock:    knock,
 		place:    place,
@@ -347,7 +351,11 @@ func (m *machine) imageVersion() string {
 		return ""
 	}
 
-	for line := range strings.Lines(string(release)) {
+	return versionIn(string(release))
+}
+
+func versionIn(release string) string {
+	for line := range strings.Lines(release) {
 		value, ok := strings.CutPrefix(strings.TrimSpace(line), "IMAGE_VERSION=")
 		value = strings.Trim(value, `"'`)
 

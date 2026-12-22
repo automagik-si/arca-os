@@ -31,6 +31,16 @@ func (m *machine) variable(name string, vendor string) []byte {
 	return data[4:]
 }
 
+// keyDatabase is one of the firmware's lists of keys and hashes, or nothing where it cannot be read.
+func (m *machine) keyDatabase(name string) signature.SignatureDatabase {
+	database, err := signature.ReadSignatureDatabase(bytes.NewReader(m.variable(name, securityDatabase)))
+	if err != nil {
+		return nil
+	}
+
+	return database
+}
+
 // bootable refuses a boot image that Secure Boot would not start. systemd-boot returns to the firmware then, which can
 // wait for a person instead of trying again.
 func (m *machine) bootable(path string) error {
@@ -38,14 +48,10 @@ func (m *machine) bootable(path string) error {
 		return nil
 	}
 
-	allowed, err := signature.ReadSignatureDatabase(bytes.NewReader(m.variable("db", securityDatabase)))
-	if err != nil || len(allowed) == 0 {
-		return nil //nolint:nilerr // Firmware that hides its keys still checks them itself.
-	}
-
-	denied, err := signature.ReadSignatureDatabase(bytes.NewReader(m.variable("dbx", securityDatabase)))
-	if err != nil {
-		denied = nil
+	// Firmware that hides its keys still checks them itself.
+	allowed, denied := m.keyDatabase("db"), m.keyDatabase("dbx")
+	if len(allowed) == 0 {
+		return nil
 	}
 
 	file, err := os.Open(path)

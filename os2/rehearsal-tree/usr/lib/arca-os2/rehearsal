@@ -11,6 +11,7 @@ dmesg --console-level emerg
 
 fixture=/run/arca-os2-fixture
 state=/var/lib/arca-os2/rehearsal
+fault=/etc/systemd/system/arca-fc-images.service.d
 app=/var/lib/arca-engine/images/$(printf %064d 0).v1.erofs
 mkdir -p "$fixture" "$state"
 dev=/dev/disk/by-id/virtio-arca-os2-fixtures
@@ -143,8 +144,20 @@ case "$step:$IMAGE_VERSION" in
         is 'failed[0]' ''
         say "OWNER_ROLLBACK $b $a"
         write stage "$b" '2 3 4'
+        # A fault that this version has too must not keep the next one from being confirmed.
+        mkdir -p "$fault"
+        printf '[Service]\nExecStartPost=/usr/bin/false\n' >"$fault/fault.conf"
+        systemctl daemon-reload
+        if systemctl restart arca-fc-images.service; then exit 1; fi
         approve "$b" ;;
     "5:$b")
+        if systemctl is-active --quiet arca-fc-images.service; then exit 1; fi
+        [ -s "/boot/EFI/Linux/ArcaOS_$b.efi" ]
+        is confirmed "$b"
+        say "KNOWN_FAULT $b"
+        rm -r "$fault"
+        systemctl daemon-reload
+        systemctl restart arca-fc-images.service
         echo 1 >"$state/round"
         write stage "$c" '5 6 7'
         approve "$c" ;;

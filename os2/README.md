@@ -506,7 +506,9 @@ the shared update tree with S/MIME `.sjson` and raw 64-byte Ed25519 `.json.sig`
 files. The authenticated bytes are the complete corresponding `.json` file.
 The signed `origin` of an OS 2 release is
 `arca-os2/ENCRYPTION_PROFILE/SECURE_BOOT_PROFILE`, so an image never takes a
-release that was built for another profile.
+release that was built for another profile. A machine takes only newer versions, so
+`publish-build.sh` and `release-assets.sh` refuse a version that is more than ten
+minutes later than now in UTC: after such a one, no real release would be newer.
 
 `/usr/lib/arca-os2/os-update` is the root step of an update and the only way
 to write a slot. Its source is `incus-osd/cmd/os2-update`. Arca runs it with
@@ -520,6 +522,7 @@ to write a slot. Its source is `incus-osd/cmd/os2-update`. Arca runs it with
 | `reboot VERSION` | Arms the staged version and restarts into it. |
 | `rollback VERSION` | Sets the running version aside and restarts into the previous one. |
 | `check` | On trial, waits until the machine is as reachable as before the restart. |
+| `known FAULT` | On trial, says whether the version before had this fault of `boot-ok` too. |
 | `confirm` | Keeps a healthy version and repairs what a power cut left on the ESP. |
 
 `DIGEST` is the SHA-256 of `update.json`, which holds the digest of every file. It
@@ -543,16 +546,27 @@ path that Arca controls. It checks the following, in this order:
    `/var/lib/arca-os2/update`, which only root can open. The root volume always
    keeps 256 MiB free.
 6. The boot image is signed by a certificate that this firmware accepts.
+7. The TPM opens `root`, `arca-state` and `arca-engine` for it: its PCR policy is signed
+   with the key they were sealed for, and the boot image with the same Secure Boot key as
+   the running one. Volumes that the TPM does not open, such as those of a machine
+   without one, ask for nothing.
 
 Only then does the disk change. The helper finds the running slot by the root
 hash the kernel booted with, removes the boot image of the inactive slot, and
 empties that slot's labels. `systemd-sysupdate` writes the data, hash and
 signature partitions, and installs the boot image on the ESP last. The helper then
-reads all of it back. A boot image therefore always has a complete slot, and a
+reads the three partitions and the boot image from the disk and compares their SHA-256
+with what it unpacked from the signed files. If one differs, it removes the boot image
+again. A boot image therefore always has a complete slot, and a
 power cut at any point leaves the running version bootable. The next attempt
 starts over. The transfers match only the two `/usr` slots, and the helper
 compares the partition table afterwards. A refusal prints
 `{"error": KIND, "message": TEXT}` and exits with 1.
+
+The approval of the owner is checked by Arca, and the helper cannot see it. Whoever
+controls the `arca` account can therefore stage and start any newer signed release,
+confirm it, or return to the previous version in the other slot. That account can
+never install anything unsigned, or go back further than that one version.
 
 The name of a boot image says what systemd-boot does with it:
 
@@ -581,7 +595,19 @@ correctly mounted engine. `check` then compares the machine with what `reboot` o
 - the perimeter lets in everything it let in,
 - if a paired machine was connected over Arca Link, one of them has connected again.
 
-What did not work before is not asked for. `check` waits up to three minutes and asks
+What did not work before is not asked for. The same holds for the engine, KVM, the
+perimeter, the Firecracker helper and the microVM boot files: right before the restart,
+`boot-ok faults` names what is wrong with them, and the next version is not refused for a
+fault that is on this list. Otherwise a machine with such a fault could never take the
+version that repairs it. A name keeps its meaning in every later version. Without the
+list, such as after rescue media, every check has to pass.
+
+Arca's socket is the exception. It is always asked for, even where Arca did not answer
+before the restart, because it is the only way to the next update. If Arca answered
+before, the machine would lose that way. If it did not, a version that does not change
+that is worth no more than the one before it, and falling back loses nothing.
+
+`check` waits up to three minutes and asks
 no host beyond the gateway and the paired machines. A network fault during the trial
 can therefore cause a fallback that was not needed, which is the safe side.
 
@@ -659,9 +685,36 @@ with the release key. Keep that release the newest of its channel until every ma
 runs it: a machine that skipped it does not know the new key. If both keys are lost,
 no installed machine can be updated remotely again.
 
-These keys are not the Secure Boot keys. A boot image must also be signed by a
-certificate in the firmware of the machine, so the CA of the first image has to be
-kept just as well.
+A machine that was off during such a change, or that later returned to a version from
+before it, trusts only the old keys and cannot check the newest release. The bridging
+release, which is signed with a key it knows and brings the new one, therefore stays at
+a fixed address: `ORIGIN-CHANNEL-bridge/` holds its `update.json` and signature. Arca
+looks there when it does not know the key of the channel's newest release, and offers
+the bridge first. `release-assets.sh` prints the command that puts it there. Replace it
+only with the next change of a key, and never delete the files of a bridging release.
+
+A machine that missed two such changes can know neither key of the last bridge, and Arca
+then reports the error kind `signature`. Put the older bridging release on a web server
+that the machine reaches: `update.json` and `update.json.sig` in `ORIGIN-CHANNEL/`, and
+all its files in `ORIGIN-VERSION/`. In Arca, approve the step `follow` with that server
+as the source, then stage and restart as usual, and follow the default source again
+after the confirmation.
+
+These keys are not the Secure Boot keys, and those matter as much. The build signs the
+boot image, its PCR policy and `/usr` with the key `DB-1-R1` of the CA. The firmware
+accepts a boot image only with a certificate it holds, and the TPM opens the data
+volumes only for the key they were sealed for, which is the one of the first image.
+
+- **Never lose the private key `DB-1-R1`** (`certs/secureboot-DB-1-R1.key`) of the CA
+  that built the first image. The certificates of the CA are not enough. Keep copies of
+  it like those of the offline key. Without it no installed machine with a TPM can be
+  updated remotely again.
+- **`DB-2-R1` is no replacement yet.** The firmware accepts it, but the TPM of an
+  installed machine does not, and `stage` refuses such a release. First a release signed
+  with `DB-1-R1` has to enrol `DB-2-R1` on every machine, as a second TPM entry of each
+  volume that is bound to the PCR 7 value the new certificate will cause, and to bring
+  a helper that accepts the new signer. No build does this today. The TPM side was only
+  tried with a software TPM.
 
 `loader.conf` sets no `default`. systemd-boot 257 never matches a `default`
 pattern against an entry that has tries left, so with one the old version would
@@ -697,7 +750,8 @@ wrong digest, an older version, a cut stream and a second update at once must be
 refused without a change to the disk.
 
 B is staged, and a plain restart must start A again. B is then approved, confirmed,
-rolled back to A and staged again. C fails in two rounds of three tries, each in
+rolled back to A and staged again. Before B starts for the second time, one health check
+of A is made to fail, and B must be confirmed with the same fault. C fails in two rounds of three tries, each in
 another way, and B must run again after each round:
 
 | Round | Try 1 | Try 2 | Try 3 |

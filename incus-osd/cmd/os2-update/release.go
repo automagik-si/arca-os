@@ -30,6 +30,7 @@ var (
 	versionPattern = regexp.MustCompile(`^[0-9]{12}$`)
 	channelPattern = regexp.MustCompile(`^[a-z]{1,16}$`)
 	digestPattern  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	faultPattern   = regexp.MustCompile(`^[a-z][a-z-]{0,31}$`)
 )
 
 // artifact is one file of a release, bound to its slot by its name.
@@ -39,6 +40,14 @@ type artifact struct {
 	sha256 string
 	size   int64
 	limit  int64
+
+	// unpacked is the SHA-256 and the length of the content, once it was received.
+	unpacked content
+}
+
+type content struct {
+	sha256 string
+	size   int64
 }
 
 // request is the release the owner approved, as Arca names it. Everything in it is compared with the signed metadata.
@@ -154,7 +163,7 @@ func parseRelease(raw []byte, origin string, want request, slot slot) ([]artifac
 }
 
 // receive unpacks one artifact into dir. The digest covers the very bytes that were unpacked, so no copy can differ.
-func (a artifact) receive(in io.Reader, dir string, room func(need int64) error) error {
+func (a *artifact) receive(in io.Reader, dir string, room func(need int64) error) error {
 	out, err := os.OpenFile(filepath.Join(dir, a.name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -166,7 +175,7 @@ func (a artifact) receive(in io.Reader, dir string, room func(need int64) error)
 	body := &io.LimitedReader{R: in, N: a.size}
 	tee := io.TeeReader(body, hash)
 
-	size, unpackErr := unpack(tee, out, a.limit, room)
+	unpacked, unpackErr := unpack(tee, out, a.limit, room)
 
 	var full *failure
 	if errors.As(unpackErr, &full) && full.Kind == kindSpace {
@@ -187,10 +196,12 @@ func (a artifact) receive(in io.Reader, dir string, room func(need int64) error)
 		return unpackErr
 	}
 
-	err = out.Truncate(size)
+	err = out.Truncate(unpacked.size)
 	if err != nil {
 		return err
 	}
+
+	a.unpacked = unpacked
 
 	err = out.Sync()
 	if err != nil {
@@ -201,36 +212,38 @@ func (a artifact) receive(in io.Reader, dir string, room func(need int64) error)
 }
 
 // unpack writes at most limit bytes and leaves zero blocks as holes, since most of a slot is empty.
-func unpack(in io.Reader, out *os.File, limit int64, room func(need int64) error) (int64, error) {
+func unpack(in io.Reader, out *os.File, limit int64, room func(need int64) error) (content, error) {
 	reader, err := gzip.NewReader(in)
 	if err != nil {
-		return 0, fail(kindMetadata, "a file of the release is not gzip data")
+		return content{}, fail(kindMetadata, "a file of the release is not gzip data")
 	}
 
 	defer func() { _ = reader.Close() }()
 
 	block := make([]byte, 1<<20)
 	offset := int64(0)
+	hash := sha256.New()
 
 	for {
 		n, readErr := fill(reader, block)
 
 		if offset+int64(n) > limit {
-			return 0, fail(kindMetadata, "a file of the release unpacks to more than its slot")
+			return content{}, fail(kindMetadata, "a file of the release unpacks to more than its slot")
 		}
 
 		if !zero(block[:n]) {
 			err = room(int64(n))
 			if err != nil {
-				return 0, err
+				return content{}, err
 			}
 
 			_, err = out.WriteAt(block[:n], offset)
 			if err != nil {
-				return 0, fail(kindSpace, "could not store the release: %v", err)
+				return content{}, fail(kindSpace, "could not store the release: %v", err)
 			}
 		}
 
+		_, _ = hash.Write(block[:n])
 		offset += int64(n)
 
 		if errors.Is(readErr, io.EOF) {
@@ -238,15 +251,15 @@ func unpack(in io.Reader, out *os.File, limit int64, room func(need int64) error
 		}
 
 		if readErr != nil {
-			return 0, fail(kindMetadata, "a file of the release is damaged")
+			return content{}, fail(kindMetadata, "a file of the release is damaged")
 		}
 	}
 
 	if offset == 0 {
-		return 0, fail(kindMetadata, "a file of the release is empty")
+		return content{}, fail(kindMetadata, "a file of the release is empty")
 	}
 
-	return offset, nil
+	return content{sha256: hex.EncodeToString(hash.Sum(nil)), size: offset}, nil
 }
 
 // fill reads a whole block. Unlike io.ReadFull it keeps a clean end apart from data that was cut short.

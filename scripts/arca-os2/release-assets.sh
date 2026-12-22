@@ -10,6 +10,7 @@ source "$here/common.sh"
 [[ $# == 4 && ( $3 == testing || $3 == stable ) ]] || die "usage: $0 TREE VERSION testing|stable OUT"
 tree=$(realpath -e "$1") version=$2 channel=$3 out=$(realpath -m "$4")
 valid_version "$version" || die 'VERSION must be YYYYMMDDHHMM'
+publishable_version "$version" || die "version $version is later than now in UTC, and machines that ran it would take no real release"
 [[ ! -e $out ]] || die 'use a new output directory'
 meta=$tree/$version/update.json
 [[ -s $meta && $(stat -c %s "$meta.sig") == 64 ]] || die 'publish and sign the version first'
@@ -42,4 +43,7 @@ After the owner approves the release, upload the version first and the channel l
 When $version is already public and only moves to another channel, upload its new metadata instead of creating it:
   gh release upload $name-$version --repo automagik-si/arca-os --clobber $out/$name-$version/update.json*
 The channel's release is made once: gh release create $name-$channel --repo automagik-si/arca-os --latest=false
+When $version adds or retires an update key, leave its metadata for machines that miss the change, until the next one:
+  gh release create $name-$channel-bridge --repo automagik-si/arca-os --latest=false
+  gh release upload $name-$channel-bridge --repo automagik-si/arca-os --clobber $out/$name-$channel/*
 NEXT

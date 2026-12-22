@@ -192,6 +192,29 @@ func (m *machine) observe() []probe {
 	return probes
 }
 
+// faults are the names of the health checks that fail now. Without a list the next version has to pass them all.
+func (m *machine) faults() []string {
+	faults := strings.Split(string(output(30*time.Second, m.health, "faults")), "\n")
+
+	return slices.DeleteFunc(faults, func(name string) bool { return !faultPattern.MatchString(name) })
+}
+
+// known says whether the version before this one had a fault as well. It does not ask for the trial to go on, so that a
+// confirmation that was cut short can be finished.
+func (m *machine) known(fault string) error {
+	s, err := m.read()
+	if err != nil {
+		return err
+	}
+
+	h := m.history(s)
+	if h.Trial == nil || h.Trial.Version != s.version || !slices.Contains(h.Trial.Faults, fault) {
+		return fail(kindState, "the version before did not have the fault %s", fault)
+	}
+
+	return nil
+}
+
 // missing says in words what worked before the restart and does not work now, or nothing.
 func (m *machine) missing(p probe) string {
 	switch p.Kind {

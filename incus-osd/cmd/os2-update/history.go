@@ -28,6 +28,8 @@ type trial struct {
 	attempt
 
 	Probes []probe `json:"probes"`
+	// Faults are the health checks that failed before it.
+	Faults []string `json:"faults,omitempty"`
 }
 
 // history is what the helper remembers across versions, in a file only root can open. Another version of the helper reads

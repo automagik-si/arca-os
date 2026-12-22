@@ -26,6 +26,7 @@ ca=$(sed -n 's/^ca_mode=//p' "$build/ca.info")
 profile=$(sed -n 's/^profile=//p' "$build/ca.info")
 version=$(sed -n 's/^image_version=//p' "$build/ca.info")
 valid_version "$version" || die 'build metadata has no valid version'
+publishable_version "$version" || die "version $version is later than now in UTC, and machines that ran it would take no real release"
 [[ $profile == bare-metal ]] || die 'rehearsal images cannot be published'
 case "$ca" in
     test) bundle=${ARCA_TEST_CA_DIR:-/srv/arca-test-ca} ;;

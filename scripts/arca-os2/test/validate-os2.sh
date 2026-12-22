@@ -508,16 +508,40 @@ grep -qxF '"$here/fit-slots.sh" "$work/stage" "$version"' "$here/build.sh"
 ok=$tmp/boot-ok
 mkdir -p "$ok/bin" "$ok/home"
 printf '%s\n' 'request = "DELETE"' 'user-agent = "curlrc-fixture"' 'fail' >"$ok/home/.curlrc"
-printf 'flags\t\t: fpu\n' >"$ok/cpuinfo"
-printf '%s\n' '#!/bin/sh' 'printf "rw,nosuid,relatime\n"' >"$ok/bin/findmnt"
-printf '%s\n' '#!/bin/sh' 'printf "meta-data=fixture reflink=1\n"' >"$ok/bin/xfs_info"
-printf '%s\n' '#!/bin/sh' ':' >"$ok/bin/nft"
-printf '%s\n' '#!/bin/sh' ':' >"$ok/bin/sleep"
-printf '%s\n' '#!/bin/sh' '[ "$*" = "is-active --quiet arca-fc-images.service" ] && [ -z "${IMAGES_FAILED:-}" ]' >"$ok/bin/systemctl"
-printf '%s\n' '#!/bin/sh' 'shift 3' '[ "$1" != sudo ] || { printf "[]"; exit; }' 'exec env -u CURL_HOME -u XDG_CONFIG_HOME HOME="$FIXTURE_HOME" "$@"' >"$ok/bin/runuser"
-printf '%s\n' '#!/bin/sh' '[ "$*" = check ] && [ -z "${UNREACHABLE:-}" ]' >"$ok/bin/os-update"
-chmod +x "$ok/bin/"*
-sed -e 's|/proc/cpuinfo|"$CPUINFO_FIXTURE"|' -e 's|/run/arca/arca.sock|"$SOCKET_FIXTURE"|' \
+printf 'flags\t\t: fpu vmx\n' >"$ok/cpuinfo"
+# BROKEN names the faults of this fixture, and KNOWN those of the version before a trial.
+cat >"$ok/bin/fixture" <<'FIXTURE'
+#!/bin/sh
+broken() { case " ${BROKEN:-} " in *" $1 "*) ;; *) return 1 ;; esac; }
+case "${0##*/} $*" in
+    findmnt*)
+        ! broken engine-mount || exit 1
+        options=rw,relatime
+        broken engine-nosuid || options=$options,nosuid
+        ! broken engine-exec || options=$options,noexec
+        echo "$options" ;;
+    xfs_info*)
+        ! broken engine-geometry || exit 1
+        broken engine-reflink && echo 'meta-data=fixture reflink=0' || echo 'meta-data=fixture reflink=1' ;;
+    'nft list table inet arca_perimeter') ! broken perimeter ;;
+    'modprobe kvm_intel') ! broken kvm ;;
+    'runuser -u arca -- test '*) ! broken kvm ;;
+    'runuser -u arca -- sudo '*)
+        ! broken helper || exit 1
+        broken helper-answer && printf '[1]' || printf '[]' ;;
+    runuser*)
+        shift 3
+        exec env -u CURL_HOME -u XDG_CONFIG_HOME HOME="$FIXTURE_HOME" "$@" ;;
+    'systemctl is-active --quiet arca-fc-images.service') ! broken microvm-files ;;
+    'os-update check') [ -z "${UNREACHABLE:-}" ] ;;
+    'os-update known '*) case " ${KNOWN:-} " in *" $2 "*) ;; *) exit 1 ;; esac ;;
+    sleep*) ;;
+    *) exit 1 ;;
+esac
+FIXTURE
+for name in findmnt xfs_info nft modprobe runuser systemctl os-update sleep; do ln -s fixture "$ok/bin/$name"; done
+chmod +x "$ok/bin/fixture"
+sed -e 's|/proc/cpuinfo|"$CPUINFO_FIXTURE"|' -e 's|/run/arca/arca.sock|"$SOCKET_FIXTURE"|' -e 's|/dev/kvm |/dev/null |g' \
     -e 's|/usr/lib/arca-os2/os-update|os-update|' \
     "$repo/os2/mkosi.extra/usr/lib/arca-os2/boot-ok" >"$ok/boot-ok"
 cp "$repo/os2/mkosi.extra/usr/lib/arca-os2/boot-message" "$ok/"
@@ -556,7 +580,7 @@ boot_ok() {
     python3 "$ok/server.py" "$ok/sock" "$mode" "$ok/requests"
     local result=0
     (cd "$ok" && PATH="$ok/bin:$PATH" FIXTURE_HOME="$ok/home" CPUINFO_FIXTURE="$ok/cpuinfo" SOCKET_FIXTURE=sock \
-        sh "$ok/boot-ok") || result=$?
+        sh "$ok/boot-ok" "${@:2}") || result=$?
     kill "$(cat "$ok/sock.pid")"
     return "$result"
 }
@@ -568,7 +592,26 @@ if grep -Eqi '^DELETE|curlrc-fixture' "$ok/requests"; then
 fi
 expect_failure 'Arca socket did not answer' boot_ok truncated
 UNREACHABLE=1 expect_failure 'the machine is not as reachable as before this version' boot_ok notfound
-IMAGES_FAILED=1 expect_failure 'the microVM boot files do not match this image' boot_ok notfound
+# A fault that the version before a trial had too is no reason to refuse this one, and no other fault is excused.
+declare -A faults=(
+    [engine-mount]='engine is not mounted as XFS' [engine-exec]='engine requires exec,dev' [engine-nosuid]='engine requires nosuid'
+    [engine-geometry]='cannot read XFS geometry' [engine-reflink]='engine requires XFS reflink=1'
+    [perimeter]='the Layer 1 perimeter is not loaded' [kvm]='KVM is advertised but /dev/null is unavailable to arca'
+    [microvm-files]='the microVM boot files do not match this image' [helper]='Firecracker helper self-test failed'
+    [helper-answer]='unexpected Firecracker helper self-test response')
+[[ $(grep -o "fault [a-z-]* '[^']*'" "$ok/boot-ok" | wc -l) == "${#faults[@]}" ]]
+for fault in "${!faults[@]}"; do
+    BROKEN=$fault expect_failure "${faults[$fault]}" boot_ok notfound
+    BROKEN=$fault KNOWN="${!faults[*]}" boot_ok notfound >"$tmp/known" 2>&1
+    grep -qF "${faults[$fault]}, and so it was before this version" "$tmp/known"
+    others=" ${!faults[*]} "
+    BROKEN=$fault KNOWN=${others/ $fault / } expect_failure "${faults[$fault]}" boot_ok notfound
+    [[ $(BROKEN=$fault boot_ok notfound faults) == "$fault" && ! -e $ok/requests ]]
+done
+[[ -z $(boot_ok notfound faults) ]]
+[[ $(BROKEN='engine-exec engine-nosuid helper' boot_ok truncated faults | tr '\n' ' ') == 'engine-exec engine-nosuid helper ' ]]
+# Arca's socket is the way to the next update, so it is never excused.
+KNOWN="${!faults[*]} arca socket" expect_failure 'Arca socket did not answer' boot_ok truncated
 
 mkdir "$tmp/bin"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$BOOT_STATUS"; exit "${BOOT_STATUS_EXIT:-0}"' >"$tmp/bin/bless-boot"
@@ -651,6 +694,7 @@ done
 # The release layout Arca reads: the version with its files, and the channel with the same signed metadata.
 release=$tmp/release/202601010001
 mkdir -p "$release/x86_64"
+expect_failure 'is later than now in UTC' "$here/release-assets.sh" "$tmp/release" 209901010000 testing "$tmp/assets"
 printf 'part' >"$release/x86_64/ArcaOS_202601010001.efi.gz"
 jq -n --arg sha256 "$(printf part | sha256sum | cut -d' ' -f1)" '{version: "202601010001", channels: ["testing"],
     origin: "arca-os2/tpm2/required", files: [{component: "os", type: "update-efi", size: 4, sha256: $sha256,
@@ -882,6 +926,16 @@ mv "$publish/build/ArcaOS_202601010001.crun-source.tar" "$publish/elsewhere"
 (cd "$publish/build" && sha256sum ca.info >SHA256SUMS)
 expect_failure 'the build has no ArcaOS_202601010001.crun-source.tar' publish tree-required
 grep -qxF 'install -m0644 "$build/$crun_source" "$tree/$version/$crun_source"' "$here/publish-build.sh"
+# A machine that ran a version from the future would take no real release again.
+sed -i 's/^image_version=.*/image_version=209901010000/' "$publish/build/ca.info"
+expect_failure 'is later than now in UTC' publish tree-required
+(
+    # shellcheck source=scripts/arca-os2/common.sh
+    source "$here/common.sh"
+    publishable_version "$(date -u +%Y%m%d%H%M)" &&
+        publishable_version "$(date -u -d '5 minutes' +%Y%m%d%H%M)" &&
+        ! publishable_version "$(date -u -d '15 minutes' +%Y%m%d%H%M)"
+) || { printf '%s\n' 'versions are compared with the wrong clock' >&2; exit 1; }
 
 # An image trusts two keys, each good on its own, and a release can retire others.
 keys=$tmp/keys
