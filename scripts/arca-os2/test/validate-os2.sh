@@ -193,6 +193,7 @@ assert deadline["OnBootSec"] == "15min" and deadline["Unit"] == "arca-boot-fail-
 assert (units / "timers.target.wants/arca-boot-deadline.timer").readlink() == Path("../arca-boot-deadline.timer")
 for key in ("Wants", "After"):
     assert config(units / "boot.mount", "Unit")[key] == "arca-os2-esp-check.service"
+assert "dirsync" in config(units / "boot.mount", "Mount")["Options"].split(",")
 # Not fsck.fat -a: a repair can destroy the boot loader, so the helper tries it on a copy first. It never holds up a start.
 esp_check = config(units / "arca-os2-esp-check.service", "Service")
 assert esp_check["ExecStart"] == "-/usr/lib/arca-os2/os-update check-boot"
