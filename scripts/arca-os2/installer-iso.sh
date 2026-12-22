@@ -4,6 +4,8 @@
 # With "net" the ISO stays small enough for UEFI HTTP boot: the image goes to NEW_ISO.image, and the
 # installer asks for its web address and accepts only that exact file. NEW_ISO.efi is the same small
 # installer as one EFI program, for firmware that does not take an ISO over HTTP (Dell does not).
+# ARCA_INSTALLER_SEED names an optional folder with the owner's node.json and tokens/SERVER_NAME/ID.hash, so
+# a new server trusts the owner's Arca from its first start. It takes token hashes only, never a token.
 set -euo pipefail
 umask 022
 
@@ -16,7 +18,7 @@ os2=$here/../../os2
 image=$(realpath -e "$1") kernel=$(realpath -e "$2") iso=$(realpath -m "$3")
 net=${4:-}
 [[ ! -e $iso && ! -e $iso.image && ! -e $iso.efi ]] || die 'use a new ISO path'
-for tool in busybox cpio depmod dpkg-deb efibootmgr genisoimage grub-mkimage grub-mkstandalone isoinfo ldd mcopy mformat mmd sfdisk zstd; do
+for tool in busybox cpio depmod dpkg-deb efibootmgr genisoimage grub-mkimage grub-mkstandalone isoinfo jq ldd mcopy mformat mmd sfdisk zstd; do
     command -v "$tool" >/dev/null || die "missing tool $tool"
 done
 grep -qxF 'profile=bare-metal' "$image/ca.info" || die 'use a bare-metal build'
@@ -67,7 +69,21 @@ zstd -q -T0 -10 -o "$payload/image.zst" "$raw"
 (cd "$payload" && sha256sum image.zst >image.zst.sha256)
 sha256sum "$raw" | cut -d' ' -f1 >"$payload/raw.sha256"
 stat -c %s "$raw" >"$payload/raw.bytes"
-cp "$os2/mkosi.extra/usr/lib/arca-os2/node.json" "$payload/node.json"
+node=$os2/mkosi.extra/usr/lib/arca-os2/node.json
+if [[ ${ARCA_INSTALLER_SEED:-} ]]; then
+    seed=$(realpath -e "$ARCA_INSTALLER_SEED")
+    while read -r entry; do
+        [[ $entry == node.json || $entry =~ ^tokens/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/[a-z0-9][a-z0-9-]{0,63}\.hash$ ]] ||
+            die "unexpected file in the seed folder: $entry"
+        [[ $entry == node.json ]] ||
+            jq -Rse 'test("\\Ascope=(viewer|doctor|operator|admin)\nsha256=[0-9a-f]{64}\n([a-z]+=[^\n]+\n)*\\z")' "$seed/$entry" >/dev/null ||
+            die "not a token hash: $entry"
+    done < <(cd "$seed" && find . -mindepth 1 ! -type d -printf '%P\n')
+    [[ ! -e $seed/node.json ]] || node=$seed/node.json
+    [[ ! -d $seed/tokens ]] || cp -R "$seed/tokens" "$payload/tokens"
+fi
+jq -e 'type == "object"' "$node" >/dev/null || die 'node.json is not a JSON object'
+cp "$node" "$payload/node.json"
 [[ $(grep -cx '}' "$payload/node.json") == 1 ]] || die 'node.json must end in one closing line'
 cp "$os2/installer/grub.cfg" "$tree/grub.cfg"
 if [[ $net ]]; then

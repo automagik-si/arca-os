@@ -189,6 +189,9 @@ write_seed() {
     if [ -n "$data" ]; then
         printf 'data=%s\nerase=%s\n' "$data_serial" "$data_serial" >"$seed/storage.conf" || return 1
     fi
+    if [ -d "/payload/tokens/$host" ]; then
+        mkdir "$seed/tokens" && cp "/payload/tokens/$host/"*.hash "$seed/tokens/" || return 1
+    fi
     # A link makes the console show a pairing code; without it a new node answers only itself.
     fleet=
     [ -z "$cluster" ] || fleet=",\"fleet\":{\"enabled\":true,\"clusterId\":\"$cluster\"}"
@@ -267,8 +270,11 @@ done
 address='' gateway='' dns=''
 ask_network
 fetch_image
+access='setup code on this screen'
+[ ! -d "/payload/tokens/$host" ] || access="tokens prepared for $host"
 
 say '' 'SUMMARY' "  Arca OS on   $system" "  data drive   ${data:-none}" "  name         $host" "  cluster      ${cluster:-none}" \
+    "  owner access $access" \
     "  network      $method ${address:+$address via $gateway }on $mac"
 confirm_erase "$system"
 [ -z "$data" ] || confirm_erase "$data"
