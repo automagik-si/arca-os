@@ -110,6 +110,46 @@ first-passkey setup code and its approval URL. For access from another device, c
 tailnet settings. The seed's default listener is loopback. The host uses
 passkey enrollment and has no console login.
 
+## USB installer
+
+A seed image written to a USB disk can install itself. Create an
+`arca-installer` file at the root of the USB disk's ESP and boot from it. The
+initrd copies the seed to one other disk, removes the marker from the copy,
+and asks for the USB disk to be unplugged. It then restarts, and the new disk
+provisions itself as described above. An `arca-seed/` directory on the ESP is
+copied too and also stays on the USB disk, so erase that disk afterwards if
+the seed holds secrets.
+
+An empty marker selects the only internal disk, and only if that disk is
+blank: its first and last 16 MiB must read back as zeros. To overwrite a disk
+that holds data, or to choose between several, name it by a stable path. This
+is the only setting the marker accepts:
+
+```text
+target=/dev/disk/by-id/nvme-EXAMPLE
+```
+
+`/dev/disk/by-path/` also works. Kernel names such as `/dev/sda` are refused
+because they can change between boots. The installer stops before its first
+write if
+
+- the marker holds anything else, or sits on a disk that is not USB
+- another disk already holds Arca OS 2, since all images share one ESP
+  identity. The machine then either stops or boots that disk. Erase or unplug
+  it first
+- the target is a partition or the USB disk itself, uses a different logical
+  sector size, or is smaller than the provisioned layout
+- the USB disk is unplugged during the five-second countdown
+
+If the copy fails or loses power part way, boot the USB disk again to start
+over. A target that was named must still be named in the marker. Until the
+last write, the target's first sector holds a copy in progress mark instead of
+a partition table, so the machine cannot boot from it.
+
+After six minutes the console also shows an emergency mode notice, because the
+root disk does not exist yet. The installer keeps running: wait for the message
+that asks for the USB disk to be unplugged.
+
 ## Encryption profiles
 
 `build.sh --encryption-profile` takes `tpm2`, the default, or

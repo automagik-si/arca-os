@@ -91,8 +91,8 @@ assert [(p.parent.name, dict(config(p, "Partition"))) for p in opt_in] == [
 assert all((os2 / "repart.d" / p.parent.name.removesuffix(".d")).exists() for p in opt_in)
 assert "--definitions=/usr/lib/arca-os2/repart-no-tpm2.d" in provision
 assert 'die "$name is not encrypted and this image requires TPM 2.0 encryption"' in provision
-assert provision.index("! $tpm2 || die") < provision.index("dmsetup create")
-assert provision.index('[ "$profile" = no-tpm2-opt-in ] || die') < provision.index("dmsetup create")
+assert provision.index("! $tpm2 || die") < provision.index('dmsetup create "$name"')
+assert provision.index('[ "$profile" = no-tpm2-opt-in ] || die') < provision.index('dmsetup create "$name"')
 assert "refusing a disk that mixes encrypted and unencrypted volumes" in provision
 assert provision.index("run_hooks") < provision.index("systemd-cryptsetup attach")
 boot_ok = (os2 / "mkosi.extra/usr/lib/arca-os2/boot-ok").read_text()
@@ -223,6 +223,8 @@ assert (os2 / "initrd-tree/usr/lib/modules-load.d/arca-os2.conf").read_text().sp
 usr_mount = config(os2 / "initrd-tree/usr/lib/systemd/system/sysusr-usr.mount.d/arca-os2.conf", "Unit")
 assert usr_mount["After"] == usr_mount["Wants"] == "systemd-modules-load.service"
 unit = config(os2 / "initrd-tree/usr/lib/systemd/system/arca-os2-provision.service", "Unit")
+service = config(os2 / "initrd-tree/usr/lib/systemd/system/arca-os2-provision.service", "Service")
+assert service["TimeoutStartSec"] == "5min" and service["NotifyAccess"] == "all"
 assert "systemd-modules-load.service" in unit["After"].split()
 assert {"sysusr-usr.mount", "systemd-veritysetup@usr.service"} <= set(unit["Before"].split())
 assert unit["OnFailure"] == "emergency.target"
@@ -263,6 +265,8 @@ settings = {
     "CONFIG_FW_LOADER_COMPRESS_ZSTD=y",
 }
 assert settings <= kernel, settings - kernel
+# The initrd mounts the ESP before any module for it could load.
+assert {"CONFIG_VFAT_FS=y", "CONFIG_NLS_CODEPAGE_437=y", "CONFIG_NLS_ISO8859_1=y"} <= kernel
 nvidia_unit = os2 / "mkosi.extra/usr/lib/systemd/system/arca-nvidia-init.service"
 assert config(nvidia_unit, "Unit")["Before"] == "arca.service"
 assert config(nvidia_unit, "Unit")["ConditionPathExists"] == "/usr/share/nvidia/version"

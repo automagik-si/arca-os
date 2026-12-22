@@ -77,7 +77,8 @@ files=(usr/lib/arca-os2/provision usr/lib/arca-os2/security-mode usr/lib/arca-os
        usr/lib/arca-os2/secure-boot-mode usr/lib/arca-os2/secure-boot-profile
        usr/lib/arca-os2/mkfs/mkfs.xfs usr/lib/arca-os2/repart.d/30-root.conf
        usr/lib/modules-load.d/arca-os2.conf usr/lib/systemd/system/sysusr-usr.mount.d/arca-os2.conf
-       usr/lib/arca-os2/boot-message usr/lib/arca-os2/emergency-diag "$diagnostics" "$emergency_link")
+       usr/lib/arca-os2/boot-message usr/lib/arca-os2/emergency-diag "$diagnostics" "$emergency_link"
+       usr/bin/partx)
 case "$(cat "$media/initrd-tree/usr/lib/arca-os2/encryption-profile")" in
     tpm2) ! grep -qF repart-no-tpm2.d "$build/initrd-contents.txt" || die 'tpm2 image carries unencrypted layouts' ;;
     no-tpm2-opt-in) files+=("$opt_in") ;;
