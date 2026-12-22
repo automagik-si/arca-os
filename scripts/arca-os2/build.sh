@@ -124,6 +124,7 @@ tail -c 32 "$work/update.der" >"$media/mkosi.extra/usr/lib/arca-os2/update-ed255
 chmod 0644 "$media/mkosi.extra/usr/lib/arca-os2/update-ed25519.pub"
 
 "$here/stage-arca.sh" "$artifacts" "$media/mkosi.extra" "$work"
+"$here/stage-crun.sh" "$media/mkosi.extra" "$work" "$work/crun-source.tar"
 if [[ -z $kernel ]]; then
     kernel=$work/kernel-package
     "$repo/kernel/build-os2-kernel.sh" "$work/kernel-build" "$kernel" "$media/mkosi.crt"
@@ -155,8 +156,19 @@ if [[ -n $nvidia ]]; then
     [[ $nvidia_cfg == "$kernel_cfg" ]] || die 'NVIDIA overlay was built for a different kernel config'
     nvidia_version=$(sed -n 's/^version=//p' "$nvidia/nvidia.info")
     [[ -n $nvidia_version ]] || die 'missing NVIDIA driver version'
+    cdi_spec=$(sed -n 's/^cdi_out=.*:-\(.*\)}$/\1/p' "$media/mkosi.extra/usr/lib/arca-os2/nvidia-init")
+    [[ $cdi_spec == /run/cdi/?* ]] || die 'cannot read the CDI spec path from nvidia-init'
+    # A helper without GPU services refuses settings that have gpuServices, and then no microVM starts.
+    for text in "$cdi_spec" '"gpuServices": true'; do
+        grep -aqF -- "$text" "$artifacts/arca-fc-helper" ||
+            die "an NVIDIA image needs an Arca with GPU services: arca-fc-helper does not know $text"
+    done
+    # NVIDIA's refresh unit writes a second spec, in YAML, for the same GPUs.
+    [[ -z $(find "$nvidia/overlay" -name 'nvidia-cdi-refresh*') ]] || die 'the NVIDIA overlay carries nvidia-cdi-refresh'
     cp -a "$nvidia/overlay" "$media/nvidia-overlay"
     chmod -R go-w "$media/nvidia-overlay"
+    settings=$(jq '.gpuServices = true' "$media/mkosi.extra/usr/lib/arca-os2/firecracker.json")
+    printf '%s\n' "$settings" >"$media/mkosi.extra/usr/lib/arca-os2/firecracker.json"
 fi
 definitions=(repart.d)
 [[ $encryption == tpm2 ]] || definitions+=(repart-no-tpm2.d)
@@ -190,6 +202,7 @@ signature=("$work/stage/ArcaOS_$version.usr-x86-64-verity-sig".*.raw)
 [[ ${#signature[@]} == 1 && -s ${signature[0]} && $(stat -c %s "${signature[0]}") -le $((1024**2)) ]] ||
     die 'unexpected verity signature partition'
 truncate -s 1M "${signature[0]}"
+install -m0644 "$work/crun-source.tar" "$work/stage/ArcaOS_$version.crun-source.tar"
 "$here/audit-build.sh" "$work/stage" "$version" "$media" "$work/initrd-artifacts/initrd.cpio.zst"
 cp -- "$kernel/kernel.info" "$work/stage/kernel.info"
 {

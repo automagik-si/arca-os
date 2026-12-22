@@ -11,8 +11,9 @@ artifact checks and initrd overlay.
 Run as root inside the Debian Trixie `arcaos-builder`. Before starting the
 builder or a QEMU VM, verify 20 GiB of available RAM and 60 GiB of free space
 on the host root filesystem. The builder needs mkosi 27.1, the kernel package
-build dependencies, curl, e2fsprogs, erofs-utils, cpio, zstd and
-sbsigntool. Scratch lives under `/var/tmp/arca/tmp-s0-arca-os-2`. Direct outputs
+build dependencies, curl, gnupg, e2fsprogs, erofs-utils, cpio, zstd,
+sbsigntool, and libcap-dev, libjson-c-dev, libseccomp-dev and libsystemd-dev for
+crun. Scratch lives under `/var/tmp/arca/tmp-s0-arca-os-2`. Direct outputs
 to a separate artifacts directory.
 
 `kernel/build-os2-kernel.sh` also emits the matching `linux-headers` package.
@@ -325,7 +326,8 @@ scripts/arca-os2/export-cloud.sh --input ArcaOS.raw.zst --target both --out imag
 (cd images && sha256sum -c SHA256SUMS)
 ```
 
-The exporter accepts `.raw` and `.raw.zst`. It pads a copy to a whole GiB,
+The exporter accepts `.raw` and `.raw.zst`, and needs the build's
+`.crun-source.tar` of the same name beside it. It pads a copy to a whole GiB,
 moves and verifies the backup GPT, then emits a sparse GNU archive containing
 only `disk.raw` for `gce`, a UEFI raw disk for `aws`, or both. Each manifest
 records the disk hash, import settings and Firecracker requirements.
@@ -371,9 +373,36 @@ Images built with `--nvidia-dir` carry the NVIDIA open kernel modules, the
 CUDA and NVML libraries, `nvidia-smi` and the NVIDIA container toolkit, using
 the versions pinned in `mkosi.images/nvidia`. When an NVIDIA display
 controller is present, `arca-nvidia-init.service` loads the modules and writes
-the CDI specification to `/run/cdi/nvidia.yaml` before Arca starts. A failure
-marks that unit failed and does not stop Arca or block boot assessment. The
-image also includes `crun`, an OCI runtime for GPU containers.
+the CDI specification to `/run/cdi/nvidia.json` before Arca starts. It is JSON
+because Arca's root helper reads it and has no YAML parser. A failure marks that
+unit failed and does not stop Arca or block boot assessment.
+
+The build adds `"gpuServices": true` to the helper's `firecracker.json` in these
+images only. It is root's switch for GPU services, and the site still sets
+`gpuServices` in its `node.json`. A helper without GPU services refuses a file
+with that key and then starts no microVM. So `--nvidia-dir` needs an Arca release
+that has GPU services: the build stops if the helper in the bundle does not know
+the key or reads the CDI specification from another path. Arca v0.148.0 does not
+have them.
+
+Every image includes `crun`, the OCI runtime for GPU containers, in version 1.32
+or newer. Older ones have published faults that a hostile image or container can
+use, the last one CVE-2026-133553. Before 1.26 NVIDIA's hooks also fail on a
+read-only root ([crun #1924](https://github.com/containers/crun/issues/1924)).
+Debian Trixie has 1.21, so `scripts/arca-os2/stage-crun.sh` builds the upstream
+source, after checking its SHA-256 and its signature against `crun.keyring`. It
+links to Debian libraries that the image already has, and leaves out
+checkpoint and restore (CRIU), as Debian's package does. To update it, change
+the version and the digest in that script. The build fails if `crun` is missing,
+older than 1.32, does not run with the image's libraries or is not the file this
+build made, or if a Debian package brings another one.
+
+`crun` is GPL-2.0-or-later and its library LGPL-2.1-or-later. The licence texts and
+copyright notices are in `/usr/share/licenses/crun`. The source and the build
+script are in `ArcaOS_VERSION.crun-source.tar` in the build output. **Publish that
+file wherever the image is published.** `publish-build.sh` copies it into the
+update tree and `export-cloud.sh` into its output, and both stop without it. If you
+hand out the `.raw` file yourself, hand out this file with it.
 
 `MicrocodeHost=no` makes mkosi pack every Intel and AMD microcode file from
 `intel-microcode` and `amd64-microcode` into an uncompressed cpio at

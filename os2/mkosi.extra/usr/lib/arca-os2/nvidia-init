@@ -6,7 +6,7 @@ export LC_ALL=C
 
 # The overrides exist for the test suite; the service sets none of them.
 pci_dir=${ARCA_NVIDIA_PCI_DIR:-/sys/bus/pci/devices}
-cdi_out=${ARCA_NVIDIA_CDI_OUT:-/run/cdi/nvidia.yaml}
+cdi_out=${ARCA_NVIDIA_CDI_OUT:-/run/cdi/nvidia.json}
 
 # One device node per NVIDIA display controller; audio and USB functions share the vendor ID.
 set --
@@ -31,5 +31,7 @@ nvidia-modprobe "$@" -c 255 -m
 nvidia-modprobe -u -c 0
 
 install -d -m 0755 "${cdi_out%/*}"
-nvidia-ctk cdi generate --output="$cdi_out" >/dev/null
+# Container runtimes read every spec in this directory, and two specs for one GPU conflict.
+rm -f "${cdi_out%.json}.yaml"
+nvidia-ctk cdi generate --format=json --output="$cdi_out" >/dev/null
 chmod 0644 "$cdi_out"

@@ -10,6 +10,13 @@ truncate -s 32M ArcaOS.raw
 sgdisk -n 1:2048:+8M -t 1:ef00 ArcaOS.raw >/dev/null
 sha256sum ArcaOS.raw >source.sha256
 zstd -q ArcaOS.raw
+for name in empty missing damaged; do echo source >"$name.crun-source.tar"; done
+if "$exporter" --input ArcaOS.raw --target gce --out rejected >log 2>&1; then
+    echo 'exported an image without the source of crun' >&2
+    exit 1
+fi
+grep -q 'missing ./ArcaOS.crun-source.tar' log
+echo source >ArcaOS.crun-source.tar
 
 reject() {
     if "$exporter" --input "$1" --target "$2" --out rejected >log 2>&1; then
@@ -48,8 +55,9 @@ for profile in tpm2 notpm2; do
     "$exporter" --input "$input" --target both --out "$profile" --profile "$profile" --version 1
     (
         cd "$profile"
-        [[ $(find . -mindepth 1 -maxdepth 1 -printf . | wc -c) == 5 && $(wc -l <SHA256SUMS) == 4 ]]
+        [[ $(find . -mindepth 1 -maxdepth 1 -printf . | wc -c) == 6 && $(wc -l <SHA256SUMS) == 5 ]]
         sha256sum -c SHA256SUMS
+        cmp ArcaOS_1.crun-source.tar ../ArcaOS.crun-source.tar
         archive=ArcaOS_1-gce.tar.gz
         aws=ArcaOS_1-aws.raw
         [[ $(tar -tzf "$archive") == disk.raw ]]
@@ -68,7 +76,7 @@ with gzip.open(archive, "rb") as stream:
     header = stream.read(512)
     assert header[156:157] == b"S" and header[257:265] == b"ustar  \0"
 sums = {name: digest for digest, name in (line.split() for line in Path("SHA256SUMS").read_text().splitlines())}
-assert set(sums) == {archive, aws, "ArcaOS_1-gce.manifest.json", "ArcaOS_1-aws.manifest.json"}
+assert set(sums) == {archive, aws, "ArcaOS_1-gce.manifest.json", "ArcaOS_1-aws.manifest.json", "ArcaOS_1.crun-source.tar"}
 for target in ("gce", "aws"):
     manifest = json.loads(Path(f"ArcaOS_1-{target}.manifest.json").read_text())
     assert manifest["target"] == target and manifest["profile"] == profile

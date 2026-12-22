@@ -264,6 +264,7 @@ ipmi_si ipmi_devintf ipmi_ssif ipmi_msghandler tpm_tis tpm_crb efivarfs acpi_ipm
 assert required <= drivers, required - drivers
 assert "drbd-utils" in mkosi["VolatilePackages"].split()
 assert "drbd-utils" not in mkosi["Packages"].split()
+assert "crun" not in mkosi["Packages"].split()
 assert NEEDED <= set(mkosi["Packages"].split() + mkosi["VolatilePackages"].split())
 kernel = set((repo / "kernel/os2.config").read_text().splitlines())
 settings = {
@@ -291,6 +292,11 @@ assert config(nvidia_unit, "Unit")["Before"] == "arca.service"
 assert config(nvidia_unit, "Unit")["ConditionPathExists"] == "/usr/share/nvidia/version"
 assert config(nvidia_unit, "Service")["TimeoutStartSec"] == "2min"
 assert "enable arca-nvidia-init.service" in preset
+# Arca's root helper accepts the CDI spec only at this path, as JSON, and only when root owns it.
+assert "cdi_out=${ARCA_NVIDIA_CDI_OUT:-/run/cdi/nvidia.json}" in (os2 / "mkosi.extra/usr/lib/arca-os2/nvidia-init").read_text().splitlines()
+assert "User" not in config(nvidia_unit, "Service")
+# Only build.sh adds this key, with the NVIDIA driver. An older helper refuses the whole file for it.
+assert "gpuServices" not in json.loads((os2 / "mkosi.extra/usr/lib/arca-os2/firecracker.json").read_text())
 # The in-tree driver is DRBD 8.4; DRBD 9 is LINBIT's out-of-tree module.
 assert not any(line.startswith("CONFIG_BLK_DEV_DRBD=") for line in kernel)
 audit = (scripts / "audit-build.sh").read_text()
@@ -313,7 +319,7 @@ write_manifest("missing.json", NEEDED - {"systemd-repart"})
 for package in ("lvm2", "thin-provisioning-tools", "wireguard-tools", "drbd-utils"):
     write_manifest(f"missing-{package}.json", NEEDED - {package})
 for forbidden in ("incus-osd", "lxc-utils", "docker.io", "containerd", "kubelet", "openssh-server",
-                  "python3-minimal", "qemu-system-x86", "gcc-14", "clang-19"):
+                  "python3-minimal", "qemu-system-x86", "gcc-14", "clang-19", "crun"):
     write_manifest(f"{forbidden}.json", NEEDED | {forbidden})
 PY
 python3 "$here/audit.py" "$tmp/good.json"
@@ -321,7 +327,7 @@ expect_failure 'missing required packages: systemd-repart' python3 "$here/audit.
 for name in lvm2 thin-provisioning-tools wireguard-tools drbd-utils; do
     expect_failure "missing required packages: $name" python3 "$here/audit.py" "$tmp/missing-$name.json"
 done
-for name in incus-osd lxc-utils docker.io containerd kubelet openssh-server python3-minimal qemu-system-x86 gcc-14 clang-19; do
+for name in incus-osd lxc-utils docker.io containerd kubelet openssh-server python3-minimal qemu-system-x86 gcc-14 clang-19 crun; do
     expect_failure "forbidden packages: $name" python3 "$here/audit.py" "$tmp/$name.json"
 done
 mkdir -p "$tmp/image/usr/"{bin,sbin/nested}
@@ -753,7 +759,8 @@ publish_build() {
         printf 'update_ca_sha256=%s\n' "$(openssl x509 -in "$publish/ca/files/update-E1.crt" -outform DER | sha256sum | cut -d' ' -f1)"
         printf 'update_ed25519_sha256=%s\n' "$(openssl pkey -in "$tmp/signing.key" -pubout -outform DER | sha256sum | cut -d' ' -f1)"
     } >"$publish/build/ca.info"
-    (cd "$publish/build" && sha256sum ca.info >SHA256SUMS)
+    echo source >"$publish/build/ArcaOS_202601010001.crun-source.tar"
+    (cd "$publish/build" && sha256sum ca.info ArcaOS_*.crun-source.tar >SHA256SUMS)
 }
 publish() { ARCA_TEST_CA_DIR=$publish/ca "$here/publish-build.sh" "$publish/build" "$publish/$1" testing "$tmp/signing.key"; }
 printf 'required\n' >"$publish/tree-required/.secure-boot-profile"
@@ -765,6 +772,14 @@ expect_failure 'this tree serves required Secure Boot images; publish no-secure-
 [[ $(cat "$publish/tree-legacy/.secure-boot-profile") == required ]]
 publish_build required
 expect_failure 'this tree serves no-secure-boot-opt-in Secure Boot images; publish required builds' publish tree-opt-in
+# A version is published only with the source of its crun, listed in the build's checksums.
+(cd "$publish/build" && sha256sum ca.info >SHA256SUMS)
+expect_failure 'the build has no ArcaOS_202601010001.crun-source.tar' publish tree-required
+publish_build required
+mv "$publish/build/ArcaOS_202601010001.crun-source.tar" "$publish/elsewhere"
+(cd "$publish/build" && sha256sum ca.info >SHA256SUMS)
+expect_failure 'the build has no ArcaOS_202601010001.crun-source.tar' publish tree-required
+grep -qxF 'install -m0644 "$build/$crun_source" "$tree/$version/$crun_source"' "$here/publish-build.sh"
 security_profile mixed no-tpm2-opt-in tpm profile=no-tpm2-opt-in tpm2_present=true \
     volume_root=none-opt-in volume_arca-state=luks2-tpm2 >"$tmp/mixed.json"
 jq -e '.encryption == "mixed" and (.warnings | length) == 1' "$tmp/mixed.json" >/dev/null
@@ -883,6 +898,127 @@ printf 'changed\n' >>"$stage/bundle/arca"
 stage_sums
 expect_failure 'arca SHA-256 differs from the pinned x86-64 release' stage_arca
 [[ ! -e $stage/tree ]]
+
+# crun is built from a pinned, signed upstream source. A throwaway key, source and curl stand in for upstream.
+grep -qxF '"$here/stage-crun.sh" "$media/mkosi.extra" "$work" "$work/crun-source.tar"' "$here/build.sh"
+grep -qxF 'install -m0644 "$work/crun-source.tar" "$work/stage/ArcaOS_$version.crun-source.tar"' "$here/build.sh"
+crun=$tmp/crun
+mkdir -p "$crun/"{scripts,bin,release/crun-1.32/{src,libocispec/{src,runtime-spec}}}
+install -d -m0700 "$crun/key"
+cp "$here/"{stage-crun.sh,common.sh} "$crun/scripts/"
+gpg --homedir "$crun/key" --batch --quiet --passphrase '' --quick-gen-key 'crun test' ed25519 sign never 2>/dev/null
+gpg --homedir "$crun/key" --batch --armor --export >"$crun/scripts/crun.keyring"
+upstream=$crun/release/crun-1.32
+for file in COPYING COPYING.libcrun libocispec/COPYING libocispec/runtime-spec/LICENSE; do echo "text of $file" >"$upstream/$file"; done
+echo '/* Copyright (C) 2017 A. Author */' >"$upstream/src/crun.c"
+cat >"$upstream/configure" <<'EOF'
+#!/bin/sh
+echo "$* $CPPFLAGS $CFLAGS $LDFLAGS" >options
+printf 'crun:\n\tcp /bin/true crun\n' >Makefile
+EOF
+chmod +x "$upstream/configure"
+crun_release() {
+    tar -czf "$crun/release/crun-1.32.tar.gz" -C "$crun/release" crun-1.32
+    sed -i "s/^source_sha=.*/source_sha=$(sha256sum <"$crun/release/crun-1.32.tar.gz" | cut -d' ' -f1)/" "$crun/scripts/stage-crun.sh"
+}
+cat >"$crun/bin/curl" <<EOF
+#!/bin/sh
+while [ "\$1" != -o ]; do shift; done
+cp "$crun/release/\${3##*/}" "\$2"
+EOF
+chmod +x "$crun/bin/curl"
+stage_crun() {
+    out=$(mktemp -d "$crun/out.XXXXXX")
+    mkdir "$out/tree" "$out/work"
+    (umask 077 && PATH="$crun/bin:$PATH" "$crun/scripts/stage-crun.sh" "$out/tree" "$out/work" "$out/source.tar")
+}
+crun_release
+gpg --homedir "$crun/key" --batch --quiet --armor --detach-sign "$crun/release/crun-1.32.tar.gz"
+gpgconf --homedir "$crun/key" --kill all
+stage_crun >"$tmp/stage-crun" 2>&1 || { cat "$tmp/stage-crun" >&2; exit 1; }
+[[ $(cat "$out/work/crun/crun-1.32/options") == *'--disable-criu'*'-D_FORTIFY_SOURCE='*'-z,now'* ]]
+[[ -z $(find "$out/tree/usr" \( -type d ! -perm 0755 \) -o \( -type f -path '*/licenses/*' ! -perm 0644 \) -o \( -name crun -type f ! -perm 0755 \)) ]]
+licences=$out/tree/usr/share/licenses/crun
+[[ $(ls "$licences" | tr '\n' ' ') == 'Apache-2.0 COPYING COPYING.libcrun COPYING.libocispec NOTICE ' ]]
+grep -qF 'Copyright (C) 2017 A. Author' "$licences/NOTICE"
+[[ $(tar -tf "$out/source.tar" | tr '\n' ' ') == \
+   'crun-source/ crun-source/common.sh crun-source/crun-1.32.tar.gz crun-source/crun-1.32.tar.gz.asc crun-source/crun.keyring crun-source/stage-crun.sh ' ]]
+good=$out
+printf '%s\n' '#!/bin/sh' 'echo "export LDFLAGS="' >"$crun/bin/dpkg-buildflags"
+chmod +x "$crun/bin/dpkg-buildflags"
+expect_failure 'dpkg-buildflags gave no hardening flags' stage_crun
+mv "$crun/bin/dpkg-buildflags" "$crun/elsewhere"
+printf changed >"$upstream/src/changed"
+tar -czf "$crun/release/crun-1.32.tar.gz" -C "$crun/release" crun-1.32
+expect_failure 'crun-1.32.tar.gz: FAILED' stage_crun
+[[ ! -e $out/tree/usr && ! -e $out/source.tar ]]
+crun_release
+expect_failure 'bad signature on crun-1.32.tar.gz' stage_crun
+[[ ! -e $out/tree/usr && ! -e $out/source.tar ]]
+
+# The build audit must notice a crun that is missing, replaced, old or unable to run, and a missing source or notice.
+sed -n '/^crun_minimum=/,/build script of crun/p' "$here/audit-build.sh" >"$crun/audit"
+[[ $(tail -n 1 "$crun/audit") == *'missing the build script of crun'* ]]
+cp "$good/work/crun/crun-source/stage-crun.sh" "$crun/stage-crun.sh"
+cat >"$crun/bin/dump.erofs" <<'EOF'
+#!/bin/sh
+# Prints nothing and succeeds for a missing path, as the real one does.
+[ "$1" != --cat ] || { shift; cat "$EROFS${1#--path=}" 2>/dev/null; exit 0; }
+[ ! -e "$EROFS${1#--path=}" ] || echo 'regular file'
+EOF
+cat >"$crun/bin/readelf" <<'EOF'
+#!/bin/sh
+case "$2" in */crun) echo ' 0x01 (NEEDED)  Shared library: [libone.so.1]' ;; */libone.so.1) echo ' 0x01 (NEEDED)  Shared library: [libtwo.so.2]' ;; esac
+EOF
+chmod +x "$crun/bin/"{dump.erofs,readelf}
+# crun_image VERSION prepares a build, crun_audit audits it.
+crun_image() {
+    image=$(mktemp -d "$crun/image.XXXXXX")
+    mkdir -p "$image/"{usr/{bin,share/licenses,lib/x86_64-linux-gnu},build,tmp,media/mkosi.extra}
+    printf '#!/bin/sh\necho "crun version %s"\necho "spec: 1.0.0"\n' "$1" >"$image/usr/bin/crun"
+    cp -a "$licences" "$image/usr/share/licenses/"
+    cp -a "$image/usr" "$image/media/mkosi.extra/"
+    printf '#!/bin/sh\nshift 2\nexec "$@"\n' >"$image/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+    echo library | tee "$image/usr/lib/x86_64-linux-gnu/libone.so.1" >"$image/usr/lib/x86_64-linux-gnu/libtwo.so.2"
+    cp "$good/source.tar" "$image/build/ArcaOS_1.crun-source.tar"
+}
+crun_audit() {
+    # shellcheck disable=SC2016
+    PATH="$crun/bin:$PATH" EROFS=$image/usr media=$image/media audit_tmp=$image/tmp usr=usr.raw build=$image/build prefix=ArcaOS_1 \
+        here=$crun LC_ALL=C bash -euo pipefail -c 'die() { echo "$*" >&2; exit 1; }; . "$1"' _ "$crun/audit"
+}
+crun_image 1.32
+crun_audit
+for version in 1.21 1.31 1.31.9 1.9 0.33; do
+    crun_image "$version"
+    expect_failure "crun $version is older than 1.32" crun_audit
+done
+crun_image UNKNOWN
+expect_failure 'cannot read the crun version' crun_audit
+crun_image 1.33
+expect_failure 'missing the source of crun 1.33' crun_audit
+crun_image 1.32
+mv "$image/usr/bin/crun" "$image/elsewhere"
+expect_failure 'missing /usr/bin/crun' crun_audit
+crun_image 1.32
+echo '# other' >>"$image/usr/bin/crun"
+expect_failure '/usr/bin/crun is not the one this build made' crun_audit
+for library in ld-linux-x86-64.so.2 libone.so.1 libtwo.so.2; do
+    crun_image 1.32
+    mv "$image/usr/lib/x86_64-linux-gnu/$library" "$image/elsewhere"
+    expect_failure "the image lacks $library, which crun needs" crun_audit
+done
+for name in COPYING COPYING.libcrun COPYING.libocispec Apache-2.0 NOTICE; do
+    crun_image 1.32
+    mv "$image/usr/share/licenses/crun/$name" "$image/elsewhere"
+    expect_failure "the image lacks the crun notice $name" crun_audit
+done
+crun_image 1.32
+mv "$image/build/ArcaOS_1.crun-source.tar" "$image/elsewhere"
+expect_failure 'missing the source of crun 1.32' crun_audit
+crun_image 1.32
+tar -cf "$image/build/ArcaOS_1.crun-source.tar" -C "$good/work/crun" crun-source/crun-1.32.tar.gz
+expect_failure 'missing the build script of crun' crun_audit
 
 # The build audit reads loader.conf from the emitted ESP: a GPT disk holding a FAT32 ESP with a long file name.
 if command -v mkfs.fat >/dev/null && command -v fsck.fat >/dev/null; then
@@ -1079,12 +1215,13 @@ for tool in modprobe nvidia-modprobe nvidia-ctk; do
 #!/bin/sh
 echo "$tool \$*" >>"$nv/calls"
 [ "\${NV_FAIL:-}" != "$tool" ] || exit 1
-for arg in "\$@"; do case "\$arg" in --output=*) echo 'cdiVersion: 0.6.0' >"\${arg#--output=}" ;; esac; done
+spec='cdiVersion: 0.6.0'
+for arg in "\$@"; do case "\$arg" in --format=json) spec='{"cdiVersion": "0.6.0"}' ;; --output=*) echo "\$spec" >"\${arg#--output=}" ;; esac; done
 EOF
     chmod +x "$nv/bin/$tool"
 done
 nvidia_init() {
-    PATH="$nv/bin:$PATH" ARCA_NVIDIA_PCI_DIR="$nv/pci" ARCA_NVIDIA_CDI_OUT="$nv/cdi/nvidia.yaml" \
+    PATH="$nv/bin:$PATH" ARCA_NVIDIA_PCI_DIR="$nv/pci" ARCA_NVIDIA_CDI_OUT="$nv/cdi/nvidia.json" \
         sh "$repo/os2/mkosi.extra/usr/lib/arca-os2/nvidia-init"
 }
 pci_device 0000:00:02.0 0x8086 0x030000
@@ -1098,21 +1235,24 @@ for tool in modprobe nvidia-modprobe nvidia-ctk; do
         printf 'nvidia-init ignored a failing %s\n' "$tool" >&2
         exit 1
     fi
-    [[ ! -e $nv/cdi/nvidia.yaml ]]
+    [[ ! -e $nv/cdi/nvidia.json ]]
 done
 rm "$nv/calls"
-nvidia_init
+echo 'cdiVersion: 0.6.0' >"$nv/cdi/nvidia.yaml"
+(umask 000 && nvidia_init)
 printf '%s\n' 'modprobe nvidia' 'modprobe nvidia_modeset' 'modprobe nvidia_drm' 'modprobe nvidia_uvm' \
-    'nvidia-modprobe -c 0 -c 1 -c 255 -m' 'nvidia-modprobe -u -c 0' "nvidia-ctk cdi generate --output=$nv/cdi/nvidia.yaml" | cmp - "$nv/calls"
-[[ $(cat "$nv/cdi/nvidia.yaml") == 'cdiVersion: 0.6.0' && $(stat -c %a "$nv/cdi/nvidia.yaml") == 644 ]]
+    'nvidia-modprobe -c 0 -c 1 -c 255 -m' 'nvidia-modprobe -u -c 0' "nvidia-ctk cdi generate --format=json --output=$nv/cdi/nvidia.json" | cmp - "$nv/calls"
+python3 -m json.tool "$nv/cdi/nvidia.json" >/dev/null
+[[ $(ls "$nv/cdi") == nvidia.json && $(stat -c '%F %a' "$nv/cdi/nvidia.json") == 'regular file 644' ]]
 
 # The build audit must notice a missing NVIDIA file, although dump.erofs exits 0 for one.
-sed -n '/^if \[\[ -d \$media\/nvidia-overlay\/usr/,/^fi/p' "$here/audit-build.sh" >"$tmp/nvidia-audit"
+sed -n '/^gpu_services=null/,/^fi/p' "$here/audit-build.sh" >"$tmp/nvidia-audit"
 [[ -s $tmp/nvidia-audit ]]
 mkdir -p "$tmp/audit-media/nvidia-overlay/usr" "$tmp/audit-bin"
 printf '%s\n' nvidia nvidia_modeset nvidia_drm nvidia_uvm >"$tmp/modules.txt"
 cat >"$tmp/audit-bin/dump.erofs" <<EOF
 #!/bin/sh
+[ "\$1 \$2" != '--cat --path=/lib/arca-os2/firecracker.json' ] || exec cat "$tmp/audit-settings"
 if [ "\$1" = "--path=\$(cat "$tmp/audit-missing")" ]; then
     echo "<E> erofs: read inode failed @ \${1#--path=}" >&2
 else
@@ -1126,12 +1266,23 @@ nvidia_audit() {
     PATH="$tmp/audit-bin:$PATH" media=$tmp/audit-media build=$tmp usr=$tmp/usr.raw \
         bash -euc 'die() { echo "$*" >&2; exit 1; }; . "$1"' _ "$tmp/nvidia-audit"
 }
+echo '{"gpuServices": true}' >"$tmp/audit-settings"
 nvidia_audit none
 for path in /bin/nvidia-smi /bin/nvidia-ctk /share/nvidia/version; do
     expect_failure "missing NVIDIA file /usr$path" nvidia_audit "$path"
 done
 sed -i /nvidia_uvm/d "$tmp/modules.txt"
 expect_failure 'missing NVIDIA module nvidia_uvm' nvidia_audit none
+# gpuServices belongs in an image with the driver, and in no other.
+for settings in '{}' '{"gpuServices": false}' ''; do
+    echo "$settings" >"$tmp/audit-settings"
+    expect_failure 'gpuServices in the helper settings must be true' nvidia_audit none
+done
+mv "$tmp/audit-media/nvidia-overlay" "$tmp/audit-media/no-overlay"
+echo '{"gpuServices": true}' >"$tmp/audit-settings"
+expect_failure 'gpuServices in the helper settings must be null' nvidia_audit none
+cp "$repo/os2/mkosi.extra/usr/lib/arca-os2/firecracker.json" "$tmp/audit-settings"
+nvidia_audit none
 
 # The build audit must notice an image that lacks the microVM boot file unit or a part of it.
 sed -n '/^check_no_awk() {/,/^}/p; /^# MicroVMs start only from/,/^    die /p' "$here/audit-build.sh" >"$tmp/fc-audit"
@@ -1175,15 +1326,31 @@ echo CONFIG_A=y >"$tmp/nv-kernel/kernel.config"
 nvidia_overlay() {
     rm -rf "$tmp/nv-dir" "$tmp/nv-media"
     mkdir -p "$tmp/nv-dir/overlay/usr" "$tmp/nv-media"
+    cp -a "$repo/os2/mkosi.extra" "$tmp/nv-media/"
+    if [[ -n ${4:-} ]]; then touch "$tmp/nv-dir/overlay/usr/$4"; fi
     printf 'version=1\nkernel=%s\nkernel_config_sha256=%s\n' "$1" "$2" >"$tmp/nv-dir/nvidia.info"
     (cd "$tmp/nv-dir" && sha256sum nvidia.info >SHA256SUMS)
     printf '%s' "$3" >>"$tmp/nv-dir/nvidia.info"
     # shellcheck disable=SC2016
-    nvidia=$tmp/nv-dir kernel=$tmp/nv-kernel media=$tmp/nv-media bash -euc 'die() { echo "$*" >&2; exit 1; }; . "$1"' _ "$tmp/nvidia-overlay"
+    nvidia=$tmp/nv-dir kernel=$tmp/nv-kernel media=$tmp/nv-media artifacts=$tmp/nv-arca bash -euc 'die() { echo "$*" >&2; exit 1; }; . "$1"' _ "$tmp/nvidia-overlay"
 }
 nvidia_config=$(sha256sum "$tmp/nv-kernel/kernel.config" | cut -d' ' -f1)
+mkdir "$tmp/nv-arca"
+# A helper with GPU services has both strings, with other text around them.
+gpu_helper=$'\1the spec is /run/cdi/nvidia.jsonmissing\2needs "gpuServices": trueunit\3'
+printf '%s' "$gpu_helper" >"$tmp/nv-arca/arca-fc-helper"
 nvidia_overlay 6.18.0-arca-os2 "$nvidia_config" ''
 [[ -d $tmp/nv-media/nvidia-overlay/usr ]]
+fc=usr/lib/arca-os2/firecracker.json
+jq -e --slurpfile base "$repo/os2/mkosi.extra/$fc" '. == $base[0] + {gpuServices: true}' "$tmp/nv-media/mkosi.extra/$fc" >/dev/null
+[[ $(stat -c %a "$tmp/nv-media/mkosi.extra/$fc") == $(stat -c %a "$repo/os2/mkosi.extra/$fc") ]]
+expect_failure 'the NVIDIA overlay carries nvidia-cdi-refresh' nvidia_overlay 6.18.0-arca-os2 "$nvidia_config" '' nvidia-cdi-refresh.service
+printf '%s' "${gpu_helper/nvidia.json/nvidia.yaml}" >"$tmp/nv-arca/arca-fc-helper"
+expect_failure 'arca-fc-helper does not know /run/cdi/nvidia.json' nvidia_overlay 6.18.0-arca-os2 "$nvidia_config" ''
+printf '%s' "${gpu_helper/gpuServices/}" >"$tmp/nv-arca/arca-fc-helper"
+expect_failure 'arca-fc-helper does not know "gpuServices": true' nvidia_overlay 6.18.0-arca-os2 "$nvidia_config" ''
+[[ $(jq .gpuServices "$tmp/nv-media/mkosi.extra/$fc") == null ]]
+printf '%s' "$gpu_helper" >"$tmp/nv-arca/arca-fc-helper"
 expect_failure 'built for a different kernel release' nvidia_overlay 6.18.1-arca-os2 "$nvidia_config" ''
 expect_failure 'built for a different kernel config' nvidia_overlay 6.18.0-arca-os2 "${nvidia_config//[0-9]/0}" ''
 expect_failure 'nvidia.info: FAILED' nvidia_overlay 6.18.0-arca-os2 "$nvidia_config" '# changed'
