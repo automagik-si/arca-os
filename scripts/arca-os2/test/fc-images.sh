@@ -194,7 +194,7 @@ done
 printf new >"$images/.trial/new.erofs"
 trial_is false
 mounts same_boot || { cat "$tmp/log" >&2; fail 'the confirmed version failed'; }
-[[ $(helper_reads) == "$images" && $(cat "$tmp/firecracker.json") == "$own" && ! -e $images/.trial ]] || fail 'the trial did not end'
+[[ $(helper_reads) == "$images" && $(cat "$tmp/firecracker.json") == "$own" && ! -e $tmp/firecracker.json.under && ! -e $images/.trial ]] || fail 'the trial did not end'
 [[ $(cat "$images/new.erofs") == new ]] || fail 'an app image of the trial is lost'
 rm -f "$images/new.erofs"
 in_step 'confirmed version'

@@ -242,6 +242,10 @@ func TestMediaUpgradesAndKeepsTheRest(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "[Transfer]\nProtectVersion="+versionA+"\n[Source]\nPath="+f.dir+"/run/staging\n[Target]\nPath="+f.image()+"\n", string(usr))
 
+	checks, err := os.ReadFile(filepath.Join(f.dir, "repairs"))
+	require.NoError(t, err)
+	require.Equal(t, "-n\n", string(checks))
+
 	require.Contains(t, f.screen.String(), "version "+versionA)
 	require.Contains(t, f.screen.String(), "arca-engine")
 	require.False(t, f.media.again)
@@ -324,6 +328,8 @@ func TestMediaRefusesBeforeTheFirstWrite(t *testing.T) {
 		"the ESP cannot be checked":       {"boot partition", script("fsck", "exit 4")},
 		"a damaged ESP under the installed version": {"way back", script("fsck",
 			`[ "$1" = -n ] || exit 9; printf '/EFI/Linux/ArcaOS_`+versionA+`.efi\n  Contains a free cluster (5). Assuming EOF.\n'; exit 1`)},
+		"a damaged ESP under the boot loader": {"way back", script("fsck",
+			`[ "$1" = -n ] || exit 9; printf '/EFI/BOOT/BOOTX64.EFI  and\n/EFI/Linux/x.efi\n  share clusters.\n'; exit 1`)},
 		"a damaged folder on the ESP": {"way back", script("fsck",
 			`[ "$1" = -n ] || exit 9; printf '/EFI/Linux\n  Has a large number of bad entries. (4/8)\n'; exit 1`)},
 		"a damaged kernel in the installed boot image": {"way back", func(f *mediaFixture) {
