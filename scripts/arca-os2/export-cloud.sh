@@ -33,6 +33,9 @@ case "$name" in
     *.raw) stem=${name%.raw} ;;
     *) usage ;;
 esac
+# crun in the image is GPL, so its source goes with every copy of the image.
+crun_source=$(dirname -- "$input")/$stem.crun-source.tar
+[[ -s $crun_source ]] || die "missing $crun_source, which must be published with the image"
 if [[ -n $version ]]; then stem=ArcaOS_$version; fi
 [[ $stem =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || die 'invalid image name or version'
 
@@ -41,6 +44,7 @@ out=$(realpath -- "$out")
 scratch=$(mktemp -d "$out/.export-cloud.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 disk=$scratch/disk.raw
+cp -- "$crun_source" "$scratch/$stem.crun-source.tar"
 if [[ $name == *.zst ]]; then
     zstd -qd --sparse -o "$disk" -- "$input"
 else
@@ -91,7 +95,7 @@ print(json.dumps(manifest, indent=2, sort_keys=True))
 PY
 }
 
-artifacts=()
+artifacts=("$stem.crun-source.tar")
 if [[ $target != aws ]]; then
     archive=$stem-gce.tar.gz
     tar --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=0644 --hole-detection=raw \

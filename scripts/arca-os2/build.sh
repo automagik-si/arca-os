@@ -124,7 +124,7 @@ tail -c 32 "$work/update.der" >"$media/mkosi.extra/usr/lib/arca-os2/update-ed255
 chmod 0644 "$media/mkosi.extra/usr/lib/arca-os2/update-ed25519.pub"
 
 "$here/stage-arca.sh" "$artifacts" "$media/mkosi.extra" "$work"
-"$here/stage-crun.sh" "$media/mkosi.extra" "$work"
+"$here/stage-crun.sh" "$media/mkosi.extra" "$work" "$work/crun-source.tar"
 if [[ -z $kernel ]]; then
     kernel=$work/kernel-package
     "$repo/kernel/build-os2-kernel.sh" "$work/kernel-build" "$kernel" "$media/mkosi.crt"
@@ -202,6 +202,7 @@ signature=("$work/stage/ArcaOS_$version.usr-x86-64-verity-sig".*.raw)
 [[ ${#signature[@]} == 1 && -s ${signature[0]} && $(stat -c %s "${signature[0]}") -le $((1024**2)) ]] ||
     die 'unexpected verity signature partition'
 truncate -s 1M "${signature[0]}"
+install -m0644 "$work/crun-source.tar" "$work/stage/ArcaOS_$version.crun-source.tar"
 "$here/audit-build.sh" "$work/stage" "$version" "$media" "$work/initrd-artifacts/initrd.cpio.zst"
 cp -- "$kernel/kernel.info" "$work/stage/kernel.info"
 {

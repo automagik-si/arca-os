@@ -739,7 +739,8 @@ publish_build() {
         printf 'update_ca_sha256=%s\n' "$(openssl x509 -in "$publish/ca/files/update-E1.crt" -outform DER | sha256sum | cut -d' ' -f1)"
         printf 'update_ed25519_sha256=%s\n' "$(openssl pkey -in "$tmp/signing.key" -pubout -outform DER | sha256sum | cut -d' ' -f1)"
     } >"$publish/build/ca.info"
-    (cd "$publish/build" && sha256sum ca.info >SHA256SUMS)
+    echo source >"$publish/build/ArcaOS_202601010001.crun-source.tar"
+    (cd "$publish/build" && sha256sum ca.info ArcaOS_*.crun-source.tar >SHA256SUMS)
 }
 publish() { ARCA_TEST_CA_DIR=$publish/ca "$here/publish-build.sh" "$publish/build" "$publish/$1" testing "$tmp/signing.key"; }
 printf 'required\n' >"$publish/tree-required/.secure-boot-profile"
@@ -751,6 +752,14 @@ expect_failure 'this tree serves required Secure Boot images; publish no-secure-
 [[ $(cat "$publish/tree-legacy/.secure-boot-profile") == required ]]
 publish_build required
 expect_failure 'this tree serves no-secure-boot-opt-in Secure Boot images; publish required builds' publish tree-opt-in
+# A version is published only with the source of its crun, listed in the build's checksums.
+(cd "$publish/build" && sha256sum ca.info >SHA256SUMS)
+expect_failure 'the build has no ArcaOS_202601010001.crun-source.tar' publish tree-required
+publish_build required
+mv "$publish/build/ArcaOS_202601010001.crun-source.tar" "$publish/elsewhere"
+(cd "$publish/build" && sha256sum ca.info >SHA256SUMS)
+expect_failure 'the build has no ArcaOS_202601010001.crun-source.tar' publish tree-required
+grep -qxF 'install -m0644 "$build/$crun_source" "$tree/$version/$crun_source"' "$here/publish-build.sh"
 security_profile mixed no-tpm2-opt-in tpm profile=no-tpm2-opt-in tpm2_present=true \
     volume_root=none-opt-in volume_arca-state=luks2-tpm2 >"$tmp/mixed.json"
 jq -e '.encryption == "mixed" and (.warnings | length) == 1' "$tmp/mixed.json" >/dev/null
@@ -870,78 +879,126 @@ stage_sums
 expect_failure 'arca SHA-256 differs from the pinned x86-64 release' stage_arca
 [[ ! -e $stage/tree ]]
 
-# crun comes from a pinned, signed upstream release. A throwaway key and a local curl stand in for upstream.
+# crun is built from a pinned, signed upstream source. A throwaway key, source and curl stand in for upstream.
+grep -qxF '"$here/stage-crun.sh" "$media/mkosi.extra" "$work" "$work/crun-source.tar"' "$here/build.sh"
+grep -qxF 'install -m0644 "$work/crun-source.tar" "$work/stage/ArcaOS_$version.crun-source.tar"' "$here/build.sh"
 crun=$tmp/crun
-mkdir -p "$crun/"{scripts,bin,release/crun-1.32}
+mkdir -p "$crun/"{scripts,bin,release/crun-1.32/{src,libocispec/{src,runtime-spec}}}
 install -d -m0700 "$crun/key"
 cp "$here/"{stage-crun.sh,common.sh} "$crun/scripts/"
 gpg --homedir "$crun/key" --batch --quiet --passphrase '' --quick-gen-key 'crun test' ed25519 sign never 2>/dev/null
 gpg --homedir "$crun/key" --batch --armor --export >"$crun/scripts/crun.keyring"
-fake_crun() { printf '#!/bin/sh\necho "crun version %s"\necho "spec: 1.0.0"\n' "$1"; }
-fake_crun 1.32 >"$crun/release/crun-1.32-linux-amd64"
-echo GPL >"$crun/release/crun-1.32/COPYING"
-echo LGPL >"$crun/release/crun-1.32/COPYING.libcrun"
-tar -czf "$crun/release/crun-1.32.tar.gz" -C "$crun/release" crun-1.32
-for file in crun-1.32-linux-amd64 crun-1.32.tar.gz; do
-    gpg --homedir "$crun/key" --batch --quiet --armor --detach-sign "$crun/release/$file"
-done
-gpgconf --homedir "$crun/key" --kill all
+upstream=$crun/release/crun-1.32
+for file in COPYING COPYING.libcrun libocispec/COPYING libocispec/runtime-spec/LICENSE; do echo "text of $file" >"$upstream/$file"; done
+echo '/* Copyright (C) 2017 A. Author */' >"$upstream/src/crun.c"
+cat >"$upstream/configure" <<'EOF'
+#!/bin/sh
+echo "$* $CPPFLAGS $CFLAGS $LDFLAGS" >options
+printf 'crun:\n\tcp /bin/true crun\n' >Makefile
+EOF
+chmod +x "$upstream/configure"
+crun_release() {
+    tar -czf "$crun/release/crun-1.32.tar.gz" -C "$crun/release" crun-1.32
+    sed -i "s/^source_sha=.*/source_sha=$(sha256sum <"$crun/release/crun-1.32.tar.gz" | cut -d' ' -f1)/" "$crun/scripts/stage-crun.sh"
+}
 cat >"$crun/bin/curl" <<EOF
 #!/bin/sh
 while [ "\$1" != -o ]; do shift; done
 cp "$crun/release/\${3##*/}" "\$2"
 EOF
 chmod +x "$crun/bin/curl"
-crun_pin() {
-    sed -i -e "s/^binary_sha=.*/binary_sha=$(sha256sum <"$crun/release/crun-1.32-linux-amd64" | cut -d' ' -f1)/" \
-        -e "s/^source_sha=.*/source_sha=$(sha256sum <"$crun/release/crun-1.32.tar.gz" | cut -d' ' -f1)/" "$crun/scripts/stage-crun.sh"
-}
 stage_crun() {
     out=$(mktemp -d "$crun/out.XXXXXX")
     mkdir "$out/tree" "$out/work"
-    (umask 077 && PATH="$crun/bin:$PATH" "$crun/scripts/stage-crun.sh" "$out/tree" "$out/work")
+    (umask 077 && PATH="$crun/bin:$PATH" "$crun/scripts/stage-crun.sh" "$out/tree" "$out/work" "$out/source.tar")
 }
-grep -qxF version=1.32 "$here/stage-crun.sh"
-expect_failure 'crun-1.32-linux-amd64: FAILED' stage_crun
-[[ ! -e $out/tree/usr ]]
-crun_pin
+crun_release
+gpg --homedir "$crun/key" --batch --quiet --armor --detach-sign "$crun/release/crun-1.32.tar.gz"
+gpgconf --homedir "$crun/key" --kill all
 stage_crun >"$tmp/stage-crun" 2>&1 || { cat "$tmp/stage-crun" >&2; exit 1; }
-cmp "$crun/release/crun-1.32-linux-amd64" "$out/tree/usr/bin/crun"
-[[ $(cat "$out/tree/usr/share/licenses/crun/"{COPYING,COPYING.libcrun}) == GPL$'\n'LGPL ]]
+[[ $(cat "$out/work/crun/crun-1.32/options") == *'--disable-criu'*'-D_FORTIFY_SOURCE='*'-z,now'* ]]
 [[ -z $(find "$out/tree/usr" \( -type d ! -perm 0755 \) -o \( -type f -path '*/licenses/*' ! -perm 0644 \) -o \( -name crun -type f ! -perm 0755 \)) ]]
-echo changed >>"$crun/release/crun-1.32-linux-amd64"
-crun_pin
-expect_failure 'bad signature on crun-1.32-linux-amd64' stage_crun
-[[ ! -e $out/tree/usr ]]
+licences=$out/tree/usr/share/licenses/crun
+[[ $(ls "$licences" | tr '\n' ' ') == 'Apache-2.0 COPYING COPYING.libcrun COPYING.libocispec NOTICE ' ]]
+grep -qF 'Copyright (C) 2017 A. Author' "$licences/NOTICE"
+[[ $(tar -tf "$out/source.tar" | tr '\n' ' ') == \
+   'crun-source/ crun-source/common.sh crun-source/crun-1.32.tar.gz crun-source/crun-1.32.tar.gz.asc crun-source/crun.keyring crun-source/stage-crun.sh ' ]]
+good=$out
+printf '%s\n' '#!/bin/sh' 'echo "export LDFLAGS="' >"$crun/bin/dpkg-buildflags"
+chmod +x "$crun/bin/dpkg-buildflags"
+expect_failure 'dpkg-buildflags gave no hardening flags' stage_crun
+mv "$crun/bin/dpkg-buildflags" "$crun/elsewhere"
+printf changed >"$upstream/src/changed"
+tar -czf "$crun/release/crun-1.32.tar.gz" -C "$crun/release" crun-1.32
+expect_failure 'crun-1.32.tar.gz: FAILED' stage_crun
+[[ ! -e $out/tree/usr && ! -e $out/source.tar ]]
+crun_release
+expect_failure 'bad signature on crun-1.32.tar.gz' stage_crun
+[[ ! -e $out/tree/usr && ! -e $out/source.tar ]]
 
-# The build audit must notice a missing, replaced or old crun. dump.erofs exits 0 for a missing path.
-sed -n '/^crun_minimum=/,/^printf .*crun_minimum/p' "$here/audit-build.sh" >"$crun/audit"
-[[ $(tail -n 1 "$crun/audit") == *'sort -VC'* ]]
-mkdir -p "$crun/media/mkosi.extra/usr/bin" "$crun/audit-tmp"
-cat >"$crun/bin/dump.erofs" <<EOF
+# The build audit must notice a crun that is missing, replaced, old or unable to run, and a missing source or notice.
+sed -n '/^crun_minimum=/,/build script of crun/p' "$here/audit-build.sh" >"$crun/audit"
+[[ $(tail -n 1 "$crun/audit") == *'missing the build script of crun'* ]]
+cp "$good/work/crun/crun-source/stage-crun.sh" "$crun/stage-crun.sh"
+cat >"$crun/bin/dump.erofs" <<'EOF'
 #!/bin/sh
-[ "\$*" = '--cat --path=/bin/crun usr.raw' ] || exit 1
-cat "$crun/emitted" 2>/dev/null || :
+# Prints nothing and succeeds for a missing path, as the real one does.
+[ "$1" != --cat ] || { shift; cat "$EROFS${1#--path=}" 2>/dev/null; exit 0; }
+[ ! -e "$EROFS${1#--path=}" ] || echo 'regular file'
 EOF
-chmod +x "$crun/bin/dump.erofs"
+cat >"$crun/bin/readelf" <<'EOF'
+#!/bin/sh
+case "$2" in */crun) echo ' 0x01 (NEEDED)  Shared library: [libone.so.1]' ;; */libone.so.1) echo ' 0x01 (NEEDED)  Shared library: [libtwo.so.2]' ;; esac
+EOF
+chmod +x "$crun/bin/"{dump.erofs,readelf}
+# crun_image VERSION prepares a build, crun_audit audits it.
+crun_image() {
+    image=$(mktemp -d "$crun/image.XXXXXX")
+    mkdir -p "$image/"{usr/{bin,share/licenses,lib/x86_64-linux-gnu},build,tmp,media/mkosi.extra}
+    printf '#!/bin/sh\necho "crun version %s"\necho "spec: 1.0.0"\n' "$1" >"$image/usr/bin/crun"
+    cp -a "$licences" "$image/usr/share/licenses/"
+    cp -a "$image/usr" "$image/media/mkosi.extra/"
+    printf '#!/bin/sh\nshift 2\nexec "$@"\n' >"$image/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+    echo library | tee "$image/usr/lib/x86_64-linux-gnu/libone.so.1" >"$image/usr/lib/x86_64-linux-gnu/libtwo.so.2"
+    cp "$good/source.tar" "$image/build/ArcaOS_1.crun-source.tar"
+}
 crun_audit() {
     # shellcheck disable=SC2016
-    PATH="$crun/bin:$PATH" media=$crun/media audit_tmp=$crun/audit-tmp usr=usr.raw LC_ALL=C \
-        bash -euo pipefail -c 'die() { echo "$*" >&2; exit 1; }; . "$1"' _ "$crun/audit"
+    PATH="$crun/bin:$PATH" EROFS=$image/usr media=$image/media audit_tmp=$image/tmp usr=usr.raw build=$image/build prefix=ArcaOS_1 \
+        here=$crun LC_ALL=C bash -euo pipefail -c 'die() { echo "$*" >&2; exit 1; }; . "$1"' _ "$crun/audit"
 }
-expect_failure 'missing /usr/bin/crun' crun_audit
-for version in 1.31 1.32 2.0; do
-    fake_crun "$version" | tee "$crun/emitted" >"$crun/media/mkosi.extra/usr/bin/crun"
-    crun_audit
+crun_image 1.32
+crun_audit
+for version in 1.21 1.31 1.31.9 1.9 0.33; do
+    crun_image "$version"
+    expect_failure "crun $version is older than 1.32" crun_audit
 done
-for version in 1.21 1.26 1.30.1 1.9 0.32; do
-    fake_crun "$version" | tee "$crun/emitted" >"$crun/media/mkosi.extra/usr/bin/crun"
-    expect_failure "crun $version is older than 1.31" crun_audit
-done
-fake_crun UNKNOWN | tee "$crun/emitted" >"$crun/media/mkosi.extra/usr/bin/crun"
+crun_image UNKNOWN
 expect_failure 'cannot read the crun version' crun_audit
-fake_crun 1.32 >"$crun/emitted"
-expect_failure '/usr/bin/crun is not the pinned release' crun_audit
+crun_image 1.33
+expect_failure 'missing the source of crun 1.33' crun_audit
+crun_image 1.32
+mv "$image/usr/bin/crun" "$image/elsewhere"
+expect_failure 'missing /usr/bin/crun' crun_audit
+crun_image 1.32
+echo '# other' >>"$image/usr/bin/crun"
+expect_failure '/usr/bin/crun is not the one this build made' crun_audit
+for library in ld-linux-x86-64.so.2 libone.so.1 libtwo.so.2; do
+    crun_image 1.32
+    mv "$image/usr/lib/x86_64-linux-gnu/$library" "$image/elsewhere"
+    expect_failure "the image lacks $library, which crun needs" crun_audit
+done
+for name in COPYING COPYING.libcrun COPYING.libocispec Apache-2.0 NOTICE; do
+    crun_image 1.32
+    mv "$image/usr/share/licenses/crun/$name" "$image/elsewhere"
+    expect_failure "the image lacks the crun notice $name" crun_audit
+done
+crun_image 1.32
+mv "$image/build/ArcaOS_1.crun-source.tar" "$image/elsewhere"
+expect_failure 'missing the source of crun 1.32' crun_audit
+crun_image 1.32
+tar -cf "$image/build/ArcaOS_1.crun-source.tar" -C "$good/work/crun" crun-source/crun-1.32.tar.gz
+expect_failure 'missing the build script of crun' crun_audit
 
 # The build audit reads loader.conf from the emitted ESP: a GPT disk holding a FAT32 ESP with a long file name.
 if command -v mkfs.fat >/dev/null && command -v fsck.fat >/dev/null; then

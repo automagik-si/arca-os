@@ -100,14 +100,40 @@ for file in usr/lib/arca-os2/{boot-message,emergency-diag,security-profile,apply
     [[ -n $expected && $(dump.erofs --cat --path="/${file#usr/}" "$usr") == "$expected" ]] ||
         die "EROFS /usr lacks the expected $file"
 done
-# Before 1.31 a hostile image can use published faults, and before 1.26 NVIDIA's hooks fail on a read-only root.
-crun_minimum=1.31
+# Older versions have published faults that a hostile image or container can use, the last one CVE-2026-133553.
+crun_minimum=1.32
 dump.erofs --cat --path=/bin/crun "$usr" >"$audit_tmp/crun" && [[ -s $audit_tmp/crun ]] || die 'missing /usr/bin/crun'
-cmp -s "$audit_tmp/crun" "$media/mkosi.extra/usr/bin/crun" || die '/usr/bin/crun is not the pinned release'
-chmod 0700 "$audit_tmp/crun"
-crun_version=$("$audit_tmp/crun" --version | sed -n 's/^crun version //p') || die 'cannot run /usr/bin/crun'
+cmp -s "$audit_tmp/crun" "$media/mkosi.extra/usr/bin/crun" || die '/usr/bin/crun is not the one this build made'
+# Run it with the loader and the libraries of the image, not with those of the builder.
+mkdir "$audit_tmp/libraries"
+image_library() {
+    local path=/lib/x86_64-linux-gnu/$1 name
+    [[ ! -e $audit_tmp/libraries/$1 ]] || return 0
+    if [[ $(dump.erofs --path="$path" "$usr" 2>/dev/null) == *'symlink file'* ]]; then
+        path=${path%/*}/$(dump.erofs --cat --path="$path" "$usr")
+    fi
+    dump.erofs --cat --path="$path" "$usr" >"$audit_tmp/libraries/$1" 2>/dev/null &&
+        [[ -s $audit_tmp/libraries/$1 ]] || die "the image lacks $1, which crun needs"
+    for name in $(needed "$audit_tmp/libraries/$1"); do image_library "$name"; done
+}
+needed() { readelf -dW "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p'; }
+loader=ld-linux-x86-64.so.2
+for name in "$loader" $(needed "$audit_tmp/crun"); do image_library "$name"; done
+chmod 0700 "$audit_tmp/crun" "$audit_tmp/libraries/$loader"
+crun_version=$("$audit_tmp/libraries/$loader" --library-path "$audit_tmp/libraries" "$audit_tmp/crun" --version | sed -n 's/^crun version //p') || die 'cannot run /usr/bin/crun'
 [[ $crun_version =~ ^[0-9]+(\.[0-9]+)+$ ]] || die 'cannot read the crun version'
 printf '%s\n' "$crun_minimum" "$crun_version" | sort -VC || die "crun $crun_version is older than $crun_minimum"
+# crun is GPL: the image carries its notices, and its source and build script are published beside the image.
+for name in COPYING COPYING.libcrun COPYING.libocispec Apache-2.0 NOTICE; do
+    notice=$media/mkosi.extra/usr/share/licenses/crun/$name
+    [[ -s $notice ]] && dump.erofs --cat --path="/share/licenses/crun/$name" "$usr" | cmp -s - "$notice" ||
+        die "the image lacks the crun notice $name"
+done
+crun_source=$build/$prefix.crun-source.tar
+source_sha=$(sed -n 's/^source_sha=//p' "$here/stage-crun.sh")
+[[ -s $crun_source && $(tar -xOf "$crun_source" "crun-source/crun-$crun_version.tar.gz" | sha256sum) == "$source_sha  -" ]] ||
+    die "missing the source of crun $crun_version"
+tar -xOf "$crun_source" crun-source/stage-crun.sh | cmp -s - "$here/stage-crun.sh" || die 'missing the build script of crun'
 # The signed initrd, the emitted EROFS /usr and the emitted ESP must all carry the requested profiles.
 initrd_file() {
     zstd -dc "$initrd" | cpio --quiet -i --to-stdout "usr/lib/arca-os2/$1" "./usr/lib/arca-os2/$1"
