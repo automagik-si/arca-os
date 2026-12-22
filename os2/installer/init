@@ -54,11 +54,15 @@ fixed_drives() {
     done
 }
 
+holds_arca() { grep -qsE '^PARTNAME=(ArcaOS_[0-9]{12}|usr-[ab]|arca-engine)$' "/sys/block/$1/$1"*/uevent; }
+
 content_of() {
     count=0
     for part in "/sys/block/$1/$1"*; do [ ! -e "$part/partition" ] || count=$((count + 1)); done
     kinds=$(blkid "/dev/$1"* 2>/dev/null | sed -n 's/.* TYPE="\([^"]*\)".*/\1/p' | sort -u | tr '\n' ' ')
-    if [ "$count" = 0 ] && [ -z "$kinds" ]; then
+    if holds_arca "$1"; then
+        echo 'HOLDS ARCA OS'
+    elif [ "$count" = 0 ] && [ -z "$kinds" ]; then
         echo 'no partitions'
     else
         echo "HAS DATA: $count partition(s) $kinds"
@@ -276,6 +280,13 @@ access='setup code on this screen'
 say '' 'SUMMARY' "  Arca OS on   $system" "  data drive   ${data:-none}" "  name         $host" "  cluster      ${cluster:-none}" \
     "  owner access $access" \
     "  network      $method ${address:+$address via $gateway }on $mac"
+for name in $drives; do
+    if [ "$name" != "$system" ] && [ "$name" != "$data" ] && holds_arca "$name"; then
+        say '' "WARNING: $name (serial $(serial_of "$name")) also holds Arca OS and stays as it is." \
+            '  With two such drives this server can stop at boot or start the wrong one.' \
+            '  Remove or erase that drive before the first start.'
+    fi
+done
 confirm_erase "$system"
 [ -z "$data" ] || confirm_erase "$data"
 
