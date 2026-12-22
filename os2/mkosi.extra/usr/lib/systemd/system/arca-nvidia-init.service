@@ -1,0 +1,15 @@
+[Unit]
+Description=Initialize NVIDIA open driver and CDI spec when GPUs are present
+ConditionPathExists=/usr/share/nvidia/version
+After=systemd-modules-load.service systemd-tmpfiles-setup.service
+Before=arca.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/arca-os2/nvidia-init
+# A GPU that hangs must not keep Arca from starting.
+TimeoutStartSec=2min
+
+[Install]
+WantedBy=multi-user.target

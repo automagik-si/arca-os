@@ -11,4 +11,6 @@ OnFailure=emergency.target
 Type=oneshot
 ExecStart=/usr/lib/arca-os2/provision
 TimeoutStartSec=5min
+# The USB installer extends the start timeout through systemd-notify.
+NotifyAccess=all
 RemainAfterExit=yes

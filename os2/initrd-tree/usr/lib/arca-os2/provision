@@ -137,8 +137,168 @@ repart() {
     fi
 }
 layout
+# Copying and waiting for the operator can outlast the unit's start timeout.
+extend_start() { systemd-notify EXTEND_TIMEOUT_USEC=3600000000; }
+# Pass both ends of disk $1, of size $2, through a filter that must keep every byte; a failed read keeps fewer.
+both_ends() {
+    span=16777216
+    source=$1 last=$(($2 - span))
+    shift 2
+    for offset in 0 "$last"; do
+        kept=$(dd if="$source" bs=1M iflag=fullblock,count_bytes,skip_bytes skip="$offset" count="$span" status=none | "$@" | wc -c)
+        [ "$kept" -eq "$span" ] || return 1
+    done
+}
+# dd ends early without an error when a disk disappears, so compare what it reports with the $1 bytes expected.
+write_target() {
+    expected=$1
+    shift
+    report=$(dd of="$target" conv=nocreat,notrunc,fsync "$@" 2>&1) || { printf '%s\n' "$report" >&2; return 1; }
+    [ "$(printf '%s\n' "$report" | sed -n 's/^\([0-9]*\) bytes.*/\1/p')" = "$expected" ]
+}
+# An ESP marker named arca-installer on a USB seed disk copies that disk to one other disk.
+# Every check below runs before the first write; any doubt about the target stops the boot.
+install_from_usb() {
+    esp_probe=/run/arca-os2/esp-probe
+    mkdir -p "$esp_probe"
+    # The by-partuuid link can move to another Arca OS 2 disk; use the partition of the disk resolved above.
+    usb_esp=$(part 1)
+    mount -t vfat -o ro "$usb_esp" "$esp_probe" || die 'cannot read the ESP to look for an installer marker'
+    if [ ! -e "$esp_probe/arca-installer" ]; then
+        umount "$esp_probe" || die 'cannot release the ESP'
+        return 0
+    fi
+    marker=$(tr -d '\r' <"$esp_probe/arca-installer") || die 'cannot read the installer marker'
+    umount "$esp_probe" || die 'cannot release the ESP'
+
+    # A mistyped target must never turn into automatic selection.
+    marker=$(printf '%s\n' "$marker" | grep -Ev '^[[:space:]]*(#.*)?$') ||
+        [ $? -eq 1 ] || die 'cannot read the installer marker'
+    case "$marker" in
+        '') target= ;;
+        *..* | *"
+"*) die 'invalid installer marker' ;;
+        target=/dev/disk/by-id/?* | target=/dev/disk/by-path/?*) target=${marker#target=} ;;
+        *) die 'installer marker needs target=/dev/disk/by-id/NAME or target=/dev/disk/by-path/NAME' ;;
+    esac
+    transport=$(lsblk -dnro TRAN "$disk") || die 'cannot read the installer disk transport'
+    [ "$transport" = usb ] || die 'installer marker found on a disk that is not USB'
+    if [ -n "$target" ]; then
+        udevadm wait --timeout=30 "$target" || die "installer target $target not found"
+    fi
+    # Count only once the target is there: waiting for it can bring up an installed disk.
+    udevadm settle --timeout=30 || die 'could not settle installer disk discovery'
+    # All images share one ESP identity, so only the USB disk may carry it.
+    inventory=$(lsblk -lnpo NAME,PARTUUID) || die 'cannot enumerate installer disks'
+    holders=$(printf '%s\n' "$inventory" | sed -nE "s/^([^[:space:]]+)[[:blank:]]+${uuid}[[:blank:]]*$/\\1/Ip")
+    [ "$holders" = "$usb_esp" ] || die 'another disk already holds Arca OS 2; erase or unplug it before installing'
+
+    named=$target
+    if [ -n "$named" ]; then
+        target=$(readlink -f "$target") || die 'cannot resolve the installer target'
+    else
+        # TRAN comes last because it is empty for some controllers.
+        inventory=$(lsblk -dnpo NAME,TYPE,RM,TRAN) || die 'cannot enumerate installer disks'
+        target=$(printf '%s\n' "$inventory" | while read -r dev type removable transport; do
+            if [ "$type" = disk ] && [ "$removable" = 0 ] && [ "$transport" != usb ] && [ "$dev" != "$disk" ]; then
+                printf '%s\n' "$dev"
+            fi
+        done)
+        case "$target" in
+            '') die 'installer found no internal target disk' ;;
+            *"
+"*) die 'installer found several internal disks; set target= in arca-installer' ;;
+        esac
+    fi
+    [ -b "$target" ] && [ "$target" != "$(readlink -f "$disk")" ] || die "invalid installer target $target"
+    type=$(lsblk -dnro TYPE "$target") || die "cannot inspect installer target $target"
+    [ "$type" = disk ] || die "installer target $target is not a whole disk"
+    # A GPT is only valid at the sector size it was written for.
+    sector=$(lsblk -dnro LOG-SEC "$disk") || die 'cannot read the installer sector size'
+    target_sector=$(lsblk -dnro LOG-SEC "$target") || die 'cannot read the target sector size'
+    [ -n "$sector" ] && [ "$sector" = "$target_sector" ] || die "installer target $target has a different sector size"
+
+    geometry=$(lsblk -bnro TYPE,START,SIZE "$disk") || die 'cannot read the installer partitions'
+    end=0
+    while read -r type start size; do
+        [ "$type" = part ] || continue
+        # The first MiB is written on its own, last.
+        [ "$start" -ge 2048 ] || die 'unexpected installer partitions'
+        if [ $((start * 512 + size)) -gt "$end" ]; then
+            end=$((start * 512 + size))
+        fi
+    done <<GEOMETRY
+$geometry
+GEOMETRY
+    [ "$end" -gt 0 ] || die 'cannot read the installer partitions'
+    esp_geometry=$(lsblk -bdnro START,SIZE "$usb_esp") || die 'cannot read the installer partitions'
+    # Refuse a disk that provisioning could not finish on.
+    need=2097152
+    for conf in /usr/lib/arca-os2/repart.d/*.conf; do
+        size=$(cat "$conf" "$conf.d"/*.conf 2>/dev/null | sed -n 's/^SizeMinBytes=//p' | tail -n 1)
+        size=$(numfmt --from=iec "$size") || die 'cannot read the disk layout'
+        need=$((need + size))
+    done
+    capacity=$(lsblk -bdnro SIZE "$target") || die 'cannot read the target size'
+    [ "$capacity" -ge "$need" ] || die "installer target $target is smaller than the $need bytes Arca OS 2 needs"
+
+    # Sector 0 holds this text from the first write to the last, so an interrupted copy can start over.
+    progress='arca-os2 copy in progress'
+    dd if="$target" of=/run/arca-os2/target-start bs=512 count=1 status=none || die "cannot read installer target $target"
+    reusable=false
+    case "$(tr -d '\0' </run/arca-os2/target-start)" in
+        "$progress")
+            # RAID metadata can be added without touching sector 0. blkid exits 2 for no match, but also for a failed read.
+            status=0
+            blkid -p "$target" >/dev/null 2>&1 || status=$?
+            if [ "$status" -eq 2 ] && both_ends "$target" "$capacity" cat; then
+                reusable=true
+            fi
+            ;;
+        # A disk that was erased by name needs its name again.
+        "$progress, named target") ;;
+        *)
+            # Ask the disk too: its table may be there before udev reports it.
+            if partx -rgo UUID "$target" 2>/dev/null | grep -Fixq "$uuid"; then
+                die "installer target $target already holds Arca OS 2; erase it before installing"
+            fi
+            ;;
+    esac
+    [ -n "$named" ] || $reusable || both_ends "$target" "$capacity" tr -dc '\0' ||
+        die "internal disk $target is not blank; set target= in arca-installer to overwrite it"
+    boot_message "Arca OS 2 installer: erasing $target ($(lsblk -dno SIZE,MODEL "$target")) in 5 seconds; unplug the USB disk to stop."
+    sleep 5
+    [ -b "$disk" ] || die 'installation cancelled; nothing was written'
+    extend_start || die 'could not extend the installer time limit; nothing was written'
+    failed="failed to write Arca OS 2 to $target; boot the USB disk again to retry"
+    printf '%s' "$progress${named:+, named target}" | write_target "$sector" bs="$sector" conv=sync || die "$failed"
+    write_target $((end - 1048576)) if="$disk" bs=4M iflag=fullblock,count_bytes,skip_bytes oflag=seek_bytes \
+        skip=1048576 seek=1048576 count=$((end - 1048576)) || die "$failed"
+    # The copy has no partition table yet, so map its ESP to remove the marker.
+    modprobe dm_mod || die 'could not load the device mapper'
+    dmsetup create arca-install-esp --table "0 $((${esp_geometry#* } / 512)) linear $target ${esp_geometry% *}" || die "$failed"
+    udevadm wait --timeout=30 /dev/mapper/arca-install-esp || die "$failed"
+    mount -t vfat /dev/mapper/arca-install-esp "$esp_probe" || die "cannot mount the ESP on $target"
+    rm -f -- "$esp_probe/arca-installer" || die "cannot finish the ESP on $target"
+    umount "$esp_probe" || die "cannot finish the ESP on $target"
+    dmsetup remove --retry arca-install-esp || die "cannot finish the ESP on $target"
+    # Without a valid sector 0, firmware and kernel ignore the partition table; one sector write completes the disk.
+    write_target $((1048576 - sector)) if="$disk" bs="$sector" skip=1 seek=1 count=$((1048576 / sector - 1)) || die "$failed"
+    write_target "$sector" if="$disk" bs="$sector" count=1 || die "$failed"
+
+    boot_message "Arca OS 2 installed on $target. Unplug the USB disk to restart."
+    # The copy is complete and an hour is already granted, so one missed extension is harmless.
+    while [ -b "$disk" ]; do
+        extend_start || :
+        sleep 2
+    done
+    systemctl --no-block reboot || systemctl --force --force reboot
+    sleep 30
+    die 'restart the machine to boot Arca OS 2'
+}
 case "$numbers" in
     '1 2 3 4')
+        install_from_usb
         if $tpm2; then
             pcr_key=/run/systemd/tpm2-pcr-public-key.pem
             [ -s "$pcr_key" ] || pcr_key=/.extra/tpm2-pcr-public-key.pem

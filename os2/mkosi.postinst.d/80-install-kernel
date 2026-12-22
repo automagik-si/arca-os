@@ -5,3 +5,10 @@ set -euo pipefail
 kernel=("$SRCDIR"/kernel-package/linux-image-*.deb)
 [[ ${#kernel[@]} == 1 && -s ${kernel[0]} ]] || { echo 'missing audited Arca OS 2 kernel package' >&2; exit 1; }
 mkosi-chroot /usr/bin/dpkg --install "$CHROOT_SRCDIR/kernel-package/${kernel[0]##*/}"
+if [[ -d $SRCDIR/nvidia-overlay/usr ]]; then
+    # The overlay may come from an unprivileged build; image files belong to root.
+    cp -a --no-preserve=ownership "$SRCDIR/nvidia-overlay/usr/." "$BUILDROOT/usr/"
+    module_dir=("$BUILDROOT"/usr/lib/modules/6.18.*)
+    [[ ${#module_dir[@]} == 1 && -d ${module_dir[0]} ]] || { echo 'expected one 6.18 module tree' >&2; exit 1; }
+    mkosi-chroot /usr/sbin/depmod -a "${module_dir[0]##*/}"
+fi

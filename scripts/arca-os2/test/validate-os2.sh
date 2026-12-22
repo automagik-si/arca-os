@@ -91,8 +91,8 @@ assert [(p.parent.name, dict(config(p, "Partition"))) for p in opt_in] == [
 assert all((os2 / "repart.d" / p.parent.name.removesuffix(".d")).exists() for p in opt_in)
 assert "--definitions=/usr/lib/arca-os2/repart-no-tpm2.d" in provision
 assert 'die "$name is not encrypted and this image requires TPM 2.0 encryption"' in provision
-assert provision.index("! $tpm2 || die") < provision.index("dmsetup create")
-assert provision.index('[ "$profile" = no-tpm2-opt-in ] || die') < provision.index("dmsetup create")
+assert provision.index("! $tpm2 || die") < provision.index('dmsetup create "$name"')
+assert provision.index('[ "$profile" = no-tpm2-opt-in ] || die') < provision.index('dmsetup create "$name"')
 assert "refusing a disk that mixes encrypted and unencrypted volumes" in provision
 assert provision.index("run_hooks") < provision.index("systemd-cryptsetup attach")
 boot_ok = (os2 / "mkosi.extra/usr/lib/arca-os2/boot-ok").read_text()
@@ -223,6 +223,8 @@ assert (os2 / "initrd-tree/usr/lib/modules-load.d/arca-os2.conf").read_text().sp
 usr_mount = config(os2 / "initrd-tree/usr/lib/systemd/system/sysusr-usr.mount.d/arca-os2.conf", "Unit")
 assert usr_mount["After"] == usr_mount["Wants"] == "systemd-modules-load.service"
 unit = config(os2 / "initrd-tree/usr/lib/systemd/system/arca-os2-provision.service", "Unit")
+service = config(os2 / "initrd-tree/usr/lib/systemd/system/arca-os2-provision.service", "Service")
+assert service["TimeoutStartSec"] == "5min" and service["NotifyAccess"] == "all"
 assert "systemd-modules-load.service" in unit["After"].split()
 assert {"sysusr-usr.mount", "systemd-veritysetup@usr.service"} <= set(unit["Before"].split())
 assert unit["OnFailure"] == "emergency.target"
@@ -261,12 +263,20 @@ settings = {
     "CONFIG_MLX4_CORE_GEN2=y", "CONFIG_MLX4_INFINIBAND=m", "CONFIG_DRM_MGAG200=m",
     "CONFIG_FW_LOADER=y", "CONFIG_FW_LOADER_COMPRESS=y", "CONFIG_FW_LOADER_COMPRESS_XZ=y",
     "CONFIG_FW_LOADER_COMPRESS_ZSTD=y",
+    "CONFIG_USB_RTL8152=m", "CONFIG_USB_NET_CDCETHER=m", "CONFIG_USB_NET_CDC_NCM=m", "CONFIG_USB_NET_AX88179_178A=m",
 }
 assert settings <= kernel, settings - kernel
+# The initrd mounts the ESP before any module for it could load.
+assert {"CONFIG_VFAT_FS=y", "CONFIG_NLS_CODEPAGE_437=y", "CONFIG_NLS_ISO8859_1=y"} <= kernel
+nvidia_unit = os2 / "mkosi.extra/usr/lib/systemd/system/arca-nvidia-init.service"
+assert config(nvidia_unit, "Unit")["Before"] == "arca.service"
+assert config(nvidia_unit, "Unit")["ConditionPathExists"] == "/usr/share/nvidia/version"
+assert config(nvidia_unit, "Service")["TimeoutStartSec"] == "2min"
+assert "enable arca-nvidia-init.service" in preset
 # The in-tree driver is DRBD 8.4; DRBD 9 is LINBIT's out-of-tree module.
 assert not any(line.startswith("CONFIG_BLK_DEV_DRBD=") for line in kernel)
 audit = (scripts / "audit-build.sh").read_text()
-assert 'python3 "$here/microcode.py" "$build/$prefix.efi"' in audit and "rbd amdgpu be2net" in audit
+assert 'python3 "$here/microcode.py" "$build/$prefix.efi"' in audit and "rbd amdgpu be2net r8152 cdc_ether cdc_ncm ax88179_178a" in audit
 assert "mount.usrfstype=erofs" in audit and "usr/lib/modules-load.d/arca-os2.conf" in audit
 assert "modinfo -F firmware" in (os2 / "mkosi.finalize.d/90-audit").read_text()
 
@@ -322,13 +332,14 @@ unit_root=$tmp/unit-root
 mkdir -p "$unit_root/usr/lib/systemd" "$unit_root/etc" "$unit_root/usr/local/bin" "$unit_root/usr/lib/arca-os2"
 cp -a /usr/lib/systemd/system "$unit_root/usr/lib/systemd/"
 cp -a "$repo/os2/"{mkosi.extra,rehearsal-tree}/usr/lib/systemd/system/. "$unit_root/usr/lib/systemd/system/"
-for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,emergency-diag,enrollment-console,link-standalone,rehearsal,perimeter,security-profile,apply-seed,apply-cloud-seed} \
+for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,emergency-diag,enrollment-console,link-standalone,rehearsal,perimeter,security-profile,apply-seed,apply-cloud-seed,nvidia-init} \
     usr/local/bin/arca usr/bin/test; do
     install -D -m0755 /usr/bin/true "$unit_root/$executable"
 done
 printf 'ID=debian\n' >"$unit_root/etc/os-release"
 systemd-analyze --root="$unit_root" verify --man=no --generators=no --recursive-errors=no \
     arca.service arca-link.service arca-boot-ok.service arca-boot-fail-reboot.service arca-console.service arca-os2-emergency-diag.service \
+    arca-nvidia-init.service \
     arca-os2-rehearsal.service arca-perimeter.service arca-security-profile.service arca-os2-seed.service \
     arca-os2-cloud-seed.service boot.mount var-lib-arca.mount 'var-lib-arca\x2dengine.mount'
 # The seed runs between the ESP mount and the perimeter and network without an ordering cycle.
@@ -336,7 +347,7 @@ mkdir -p "$unit_root/usr/lib/systemd/system/sysinit.target.wants"
 ln -sf ../arca-os2-seed.service ../arca-perimeter.service "$unit_root/usr/lib/systemd/system/sysinit.target.wants/"
 python3 "$here/test/unit-order.py" "$unit_root" multi-user.target --expect arca-os2-seed.service arca-os2-cloud-seed.service boot.mount \
     systemd-sysusers.service arca-perimeter.service network-pre.target systemd-networkd.service \
-    systemd-tmpfiles-setup.service var-lib-arca.mount arca.service arca-link.service arca-console.service
+    systemd-tmpfiles-setup.service var-lib-arca.mount arca-nvidia-init.service arca.service arca-link.service arca-console.service
 python3 "$here/test/unit-order.py" "$unit_root" emergency.target --expect arca-os2-emergency-diag.service
 
 # Check the initrd transaction with the mount and verity units produced by systemd's generators.
@@ -1033,6 +1044,106 @@ expect_failure 'usage' "$lib/perimeter" validate
 "$here/test/export-cloud.sh"
 "$here/test/enrollment-console.sh"
 "$here/test/provision.sh"
+
+# nvidia-init does nothing without an NVIDIA display controller and stops at the first failing step.
+nv=$tmp/nvidia-init
+mkdir -p "$nv/bin"
+pci_device() {
+    mkdir -p "$nv/pci/$1"
+    printf '%s\n' "$2" >"$nv/pci/$1/vendor"
+    printf '%s\n' "$3" >"$nv/pci/$1/class"
+}
+for tool in modprobe nvidia-modprobe nvidia-ctk; do
+    cat >"$nv/bin/$tool" <<EOF
+#!/bin/sh
+echo "$tool \$*" >>"$nv/calls"
+[ "\${NV_FAIL:-}" != "$tool" ] || exit 1
+for arg in "\$@"; do case "\$arg" in --output=*) echo 'cdiVersion: 0.6.0' >"\${arg#--output=}" ;; esac; done
+EOF
+    chmod +x "$nv/bin/$tool"
+done
+nvidia_init() {
+    PATH="$nv/bin:$PATH" ARCA_NVIDIA_PCI_DIR="$nv/pci" ARCA_NVIDIA_CDI_OUT="$nv/cdi/nvidia.yaml" \
+        sh "$repo/os2/mkosi.extra/usr/lib/arca-os2/nvidia-init"
+}
+pci_device 0000:00:02.0 0x8086 0x030000
+pci_device 0000:2b:00.1 0x10de 0x040300
+nvidia_init
+[[ ! -e $nv/calls && ! -e $nv/cdi ]]
+pci_device 0000:2b:00.0 0x10de 0x030000
+pci_device 0000:41:00.0 0x10de 0x030200
+for tool in modprobe nvidia-modprobe nvidia-ctk; do
+    if NV_FAIL=$tool nvidia_init; then
+        printf 'nvidia-init ignored a failing %s\n' "$tool" >&2
+        exit 1
+    fi
+    [[ ! -e $nv/cdi/nvidia.yaml ]]
+done
+rm "$nv/calls"
+nvidia_init
+printf '%s\n' 'modprobe nvidia' 'modprobe nvidia_modeset' 'modprobe nvidia_drm' 'modprobe nvidia_uvm' \
+    'nvidia-modprobe -c 0 -c 1 -c 255 -m' 'nvidia-modprobe -u -c 0' "nvidia-ctk cdi generate --output=$nv/cdi/nvidia.yaml" | cmp - "$nv/calls"
+[[ $(cat "$nv/cdi/nvidia.yaml") == 'cdiVersion: 0.6.0' && $(stat -c %a "$nv/cdi/nvidia.yaml") == 644 ]]
+
+# The build audit must notice a missing NVIDIA file, although dump.erofs exits 0 for one.
+sed -n '/^if \[\[ -d \$media\/nvidia-overlay\/usr/,/^fi/p' "$here/audit-build.sh" >"$tmp/nvidia-audit"
+[[ -s $tmp/nvidia-audit ]]
+mkdir -p "$tmp/audit-media/nvidia-overlay/usr" "$tmp/audit-bin"
+printf '%s\n' nvidia nvidia_modeset nvidia_drm nvidia_uvm >"$tmp/modules.txt"
+cat >"$tmp/audit-bin/dump.erofs" <<EOF
+#!/bin/sh
+if [ "\$1" = "--path=\$(cat "$tmp/audit-missing")" ]; then
+    echo "<E> erofs: read inode failed @ \${1#--path=}" >&2
+else
+    printf 'Path : %s\nSize: 1  On-disk size: 1  regular file\n' "\${1#--path=}"
+fi
+EOF
+chmod +x "$tmp/audit-bin/dump.erofs"
+nvidia_audit() {
+    printf '%s\n' "$1" >"$tmp/audit-missing"
+    # shellcheck disable=SC2016
+    PATH="$tmp/audit-bin:$PATH" media=$tmp/audit-media build=$tmp usr=$tmp/usr.raw \
+        bash -euc 'die() { echo "$*" >&2; exit 1; }; . "$1"' _ "$tmp/nvidia-audit"
+}
+nvidia_audit none
+for path in /bin/nvidia-smi /bin/nvidia-ctk /share/nvidia/version; do
+    expect_failure "missing NVIDIA file /usr$path" nvidia_audit "$path"
+done
+sed -i /nvidia_uvm/d "$tmp/modules.txt"
+expect_failure 'missing NVIDIA module nvidia_uvm' nvidia_audit none
+
+# The driver build refuses kernel files and downloads that do not match their checksums.
+mkdir -p "$tmp/nv-kernel" "$tmp/nv-cache" "$tmp/nv-src" "$tmp/nv-stage"
+printf 'release=6.18.0-arca-os2\n' >"$tmp/nv-kernel/kernel.info"
+printf '%064d  kernel.info\n' 0 >"$tmp/nv-kernel/SHA256SUMS"
+sed "s|/var/tmp/arca/tmp-s0-arca-os-2/|$tmp/|" "$here/build-nvidia.sh" >"$tmp/nv-build"
+expect_failure 'kernel.info: FAILED' bash "$tmp/nv-build" "$tmp/nv-work" "$tmp/nv-out" "$tmp/nv-kernel"
+sed -n "/^python3 - .*<<'PY'$/,/^PY$/p" "$here/build-nvidia.sh" | sed '1d;$d' >"$tmp/nv-fetch.py"
+[[ -s $tmp/nv-fetch.py ]]
+nvidia_driver=$tmp/nv-cache/nvidia_driver-linux-x86_64-$(cat "$repo/mkosi.images/nvidia/version")-archive.tar.xz
+echo tampered >"$nvidia_driver"
+expect_failure 'SHA256 mismatch for nvidia_driver' python3 "$tmp/nv-fetch.py" "$repo/mkosi.images/nvidia" "$tmp/nv-cache" "$tmp/nv-src" "$tmp/nv-stage" "$repo/COPYING"
+[[ ! -e $nvidia_driver ]]
+
+# The image build accepts only an intact overlay made for exactly this kernel.
+sed -n '/^if \[\[ -n \$nvidia \]\]; then/,/^fi/p' "$here/build.sh" >"$tmp/nvidia-overlay"
+[[ -s $tmp/nvidia-overlay ]]
+echo CONFIG_A=y >"$tmp/nv-kernel/kernel.config"
+nvidia_overlay() {
+    rm -rf "$tmp/nv-dir" "$tmp/nv-media"
+    mkdir -p "$tmp/nv-dir/overlay/usr" "$tmp/nv-media"
+    printf 'version=1\nkernel=%s\nkernel_config_sha256=%s\n' "$1" "$2" >"$tmp/nv-dir/nvidia.info"
+    (cd "$tmp/nv-dir" && sha256sum nvidia.info >SHA256SUMS)
+    printf '%s' "$3" >>"$tmp/nv-dir/nvidia.info"
+    # shellcheck disable=SC2016
+    nvidia=$tmp/nv-dir kernel=$tmp/nv-kernel media=$tmp/nv-media bash -euc 'die() { echo "$*" >&2; exit 1; }; . "$1"' _ "$tmp/nvidia-overlay"
+}
+nvidia_config=$(sha256sum "$tmp/nv-kernel/kernel.config" | cut -d' ' -f1)
+nvidia_overlay 6.18.0-arca-os2 "$nvidia_config" ''
+[[ -d $tmp/nv-media/nvidia-overlay/usr ]]
+expect_failure 'built for a different kernel release' nvidia_overlay 6.18.1-arca-os2 "$nvidia_config" ''
+expect_failure 'built for a different kernel config' nvidia_overlay 6.18.0-arca-os2 "${nvidia_config//[0-9]/0}" ''
+expect_failure 'nvidia.info: FAILED' nvidia_overlay 6.18.0-arca-os2 "$nvidia_config" '# changed'
 
 # Prod CA material must stay untouched by OS 2 changes when a base revision is given.
 if [[ -n ${ARCA_OS2_UNTOUCHED_BASE:-} ]]; then

@@ -38,10 +38,13 @@ make -j"${ARCA_OS2_KERNEL_JOBS:-4}" bindeb-pkg
 release=$(cat include/config/kernel.release)
 mapfile -t packages < <(find "$work" -maxdepth 1 -type f -name "linux-image-${release}_*_amd64.deb")
 [[ ${#packages[@]} == 1 ]] || { echo 'kernel image package missing or ambiguous' >&2; exit 1; }
+mapfile -t headers < <(find "$work" -maxdepth 1 -type f -name "linux-headers-${release}_*_amd64.deb")
+[[ ${#headers[@]} == 1 ]] || { echo 'kernel headers package missing or ambiguous' >&2; exit 1; }
 install -m644 "${packages[0]}" "$out/"
+install -m644 "${headers[0]}" "$out/"
 install -m644 .config "$out/kernel.config"
 {
     printf 'source_sha256=%s\nrelease=%s\n' "$sha256" "$release"
     openssl x509 -in "$cert" -outform DER | sha256sum | awk '{print "verity_ca_sha256=" $1}'
 } >"$out/kernel.info"
-(cd "$out" && sha256sum -- linux-image-*.deb kernel.config kernel.info > SHA256SUMS)
+(cd "$out" && sha256sum -- linux-image-*.deb linux-headers-*.deb kernel.config kernel.info > SHA256SUMS)

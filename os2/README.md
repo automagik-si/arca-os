@@ -15,6 +15,15 @@ build dependencies, curl, e2fsprogs, erofs-utils, cpio, zstd and
 sbsigntool. Scratch lives under `/var/tmp/arca/tmp-s0-arca-os-2`. Direct outputs
 to a separate artifacts directory.
 
+`kernel/build-os2-kernel.sh` also emits the matching `linux-headers` package.
+To ship the NVIDIA open driver, build an overlay for that exact kernel and
+pass it with `--nvidia-dir`. The image build refuses an overlay made for
+another kernel release or config.
+
+```sh
+scripts/arca-os2/build-nvidia.sh /var/tmp/arca/tmp-s0-arca-os-2/nvidia "$nvidia" "$kernel"
+```
+
 Prepare an artifact directory with `arca` from an Incus-optional revision,
 `arca-fc-helper`, `arca-fc-agent`, guest `vmlinux`, `workload.ext4` containing
 the identical agent at `/usr/local/sbin/arca-fc-agent`, and `empty.ext4`.
@@ -100,6 +109,46 @@ first-passkey setup code and its approval URL. For access from another device, c
 `/etc/arca/node.json` with the site's HTTPS approval origin and proxy or
 tailnet settings. The seed's default listener is loopback. The host uses
 passkey enrollment and has no console login.
+
+## USB installer
+
+A seed image written to a USB disk can install itself. Create an
+`arca-installer` file at the root of the USB disk's ESP and boot from it. The
+initrd copies the seed to one other disk, removes the marker from the copy,
+and asks for the USB disk to be unplugged. It then restarts, and the new disk
+provisions itself as described above. An `arca-seed/` directory on the ESP is
+copied too and also stays on the USB disk, so erase that disk afterwards if
+the seed holds secrets.
+
+An empty marker selects the only internal disk, and only if that disk is
+blank: its first and last 16 MiB must read back as zeros. To overwrite a disk
+that holds data, or to choose between several, name it by a stable path. This
+is the only setting the marker accepts:
+
+```text
+target=/dev/disk/by-id/nvme-EXAMPLE
+```
+
+`/dev/disk/by-path/` also works. Kernel names such as `/dev/sda` are refused
+because they can change between boots. The installer stops before its first
+write if
+
+- the marker holds anything else, or sits on a disk that is not USB
+- another disk already holds Arca OS 2, since all images share one ESP
+  identity. The machine then either stops or boots that disk. Erase or unplug
+  it first
+- the target is a partition or the USB disk itself, uses a different logical
+  sector size, or is smaller than the provisioned layout
+- the USB disk is unplugged during the five-second countdown
+
+If the copy fails or loses power part way, boot the USB disk again to start
+over. A target that was named must still be named in the marker. Until the
+last write, the target's first sector holds a copy in progress mark instead of
+a partition table, so the machine cannot boot from it.
+
+After six minutes the console also shows an emergency mode notice, because the
+root disk does not exist yet. The installer keeps running: wait for the message
+that asks for the USB disk to be unplugged.
 
 ## Encryption profiles
 
@@ -314,6 +363,17 @@ is in the host and initrd module allowlists. The driver declares no
 when an operator flashes the adapter with `ethtool -f`, so the image ships no
 be2net firmware. The final-tree audit fails if the module goes missing or
 starts declaring firmware.
+
+The host includes USB Ethernet drivers for Realtek RTL8152 and RTL8153, ASIX
+AX88179, CDC Ethernet and CDC NCM adapters.
+
+Images built with `--nvidia-dir` carry the NVIDIA open kernel modules, the
+CUDA and NVML libraries, `nvidia-smi` and the NVIDIA container toolkit, using
+the versions pinned in `mkosi.images/nvidia`. When an NVIDIA display
+controller is present, `arca-nvidia-init.service` loads the modules and writes
+the CDI specification to `/run/cdi/nvidia.yaml` before Arca starts. A failure
+marks that unit failed and does not stop Arca or block boot assessment. The
+image also includes `crun`, an OCI runtime for GPU containers.
 
 `MicrocodeHost=no` makes mkosi pack every Intel and AMD microcode file from
 `intel-microcode` and `amd64-microcode` into an uncompressed cpio at

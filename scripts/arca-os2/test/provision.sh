@@ -37,7 +37,7 @@ PY
 loader_fixture terminated
 # Device nodes are plain files here, so block-device tests become existence tests.
 sed -e "s|/sys/firmware|$tmp/sys/firmware|g; s|/run/|$tmp/run/|g; s|/usr/lib/arca-os2/|$tmp/lib/|g" \
-    -e "s|/dev/disk/by-partuuid|$tmp/dev/disk/by-partuuid|g; s|/proc/cmdline|$tmp/cmdline|" \
+    -e "s|/dev/disk/by-|$tmp/dev/disk/by-|g; s|/dev/mapper/arca-install|$tmp/dev/mapper/arca-install|g; s|/proc/cmdline|$tmp/cmdline|" \
     -e 's/\[ -b /[ -e /g' "$lib/provision" >"$tmp/provision"
 sed -e "s|/dev/|$tmp/dev/|g" -e 's/\[ -c /[ -f /g; s/>"\$terminal"/>>"$terminal"/' "$lib/boot-message" >"$tmp/boot-message"
 touch "$tmp/cmdline" "$tmp/dev/tty0" "$tmp/dev/console"
@@ -47,8 +47,13 @@ printf '%s\n' '#!/bin/sh' 'echo "required true"' >"$tmp/lib/secure-boot-mode"
 printf '%s\n' '#!/bin/sh' 'echo "tpm2 true"' >"$tmp/lib/security-mode"
 cat >"$stub/lsblk" <<EOF
 #!/bin/sh
+if [ -e "$tmp/lsblk-refuses" ] && [ "\$*" = "\$(cat "$tmp/lsblk-refuses")" ]; then exit 32; fi
 case "\$*" in
-    '-dnpo PKNAME $tmp/dev/disk/by-partuuid/$uuid' | '-dnpo PKNAME $tmp/part2' | '-dnpo PKNAME $tmp/part5') echo "$tmp/disk" ;;
+    '-dnpo PKNAME $tmp/dev/disk/by-partuuid/$uuid')
+        echo "$tmp/disk"
+        # A disk that appears now takes over the shared link.
+        [ ! -e "$tmp/link-moves" ] || ln -sfn "$tmp/target1" "$tmp/dev/disk/by-partuuid/$uuid" ;;
+    '-dnpo PKNAME $tmp/part2' | '-dnpo PKNAME $tmp/part5') echo "$tmp/disk" ;;
     '-ndro PARTN $tmp/dev/disk/by-partuuid/$uuid' | '-ndro PARTN $tmp/part1') echo 1 ;;
     '-ndro PARTLABEL $tmp/dev/disk/by-partuuid/$uuid' | '-ndro PARTLABEL $tmp/part1') cat "$tmp/esp-label" ;;
     '-ndro PARTTYPE $tmp/dev/disk/by-partuuid/$uuid' | '-ndro PARTTYPE $tmp/part1') cat "$tmp/esp-type" ;;
@@ -56,6 +61,17 @@ case "\$*" in
     '-dnro PARTN,PARTLABEL,PARTTYPE $tmp/part2' | '-dnro PARTN,PARTLABEL,PARTTYPE $tmp/part5') cat "$tmp/slot" ;;
     '-dnro PARTUUID $tmp/part1') echo '$uuid' ;;
     '-ndo PARTLABEL $tmp/part8') echo root ;;
+    '-dnro TRAN $tmp/disk') cat "$tmp/transport" ;;
+    '-lnpo NAME,PARTUUID') cat "$tmp/uuids" ;;
+    '-dnpo NAME,TYPE,RM,TRAN') cat "$tmp/disks" ;;
+    '-dnro TYPE $tmp/target') cat "$tmp/target-type" ;;
+    '-dnro LOG-SEC $tmp/disk') echo 512 ;;
+    '-dnro LOG-SEC $tmp/target') cat "$tmp/target-sector" ;;
+    '-bnro TYPE,START,SIZE $tmp/disk')
+        printf '%s\n' 'disk  8388608' "part \$(cat "$tmp/first-start") 1048576" 'part 6144 1048576' 'part 4096 1048576' ;;
+    '-bdnro SIZE $tmp/target') cat "$tmp/target-size" ;;
+    '-dno SIZE,MODEL $tmp/target') echo '1T Fixture' ;;
+    '-bdnro START,SIZE $tmp/part1') echo '2048 1048576' ;;
     -nrpo*) [ ! -e "$tmp/lsblk-fails" ] || exit 32; cat "$tmp/layout" ;;
     *) exit 1 ;;
 esac
@@ -75,16 +91,81 @@ cat >"$stub/od" <<EOF
 [ ! -e "$tmp/loader-read-fails" ] || exit 1
 exec "$(command -v od)" "\$@"
 EOF
-printf '%s\n' '#!/bin/sh' 'exit 0' >"$stub/udevadm"
+# A slow target appears while it is waited for; only settling publishes its partitions.
+cat >"$stub/udevadm" <<EOF
+#!/bin/sh
+case "\$*" in
+    'wait '*fixture-target)
+        [ ! -e "$tmp/late-target" ] || ln -sfn "$tmp/target" "$tmp/dev/disk/by-id/fixture-target"
+        [ -e "$tmp/dev/disk/by-id/fixture-target" ] || exit 1
+        touch "$tmp/waited" ;;
+    'settle '*)
+        if [ -e "$tmp/late-partuuids" ] && [ -e "$tmp/waited" ]; then cat "$tmp/late-partuuids" >>"$tmp/uuids"; fi
+        if [ -e "$tmp/late-disks" ]; then cat "$tmp/late-disks" >>"$tmp/disks"; fi ;;
+esac
+EOF
 printf '%s\n' '#!/bin/sh' "test ! -e \"$tmp/unmounted-efivars\"" >"$stub/findmnt"
 cat >"$stub/mount" <<EOF
 #!/bin/sh
 echo "mount \$*" >>"$tmp/mounts"
+case "\$*" in
+    *esp-probe)
+        [ ! -e "$tmp/esp-mount-fails" ] || exit 1
+        # Only the USB ESP and its copy hold the marker, whatever the shared link points to.
+        for source; do case "\$source" in "$tmp"/*esp-probe) ;; "$tmp"/*) source=\$(readlink -f "\$source"); break ;; esac; done
+        case "\$source" in
+            "$tmp/part1" | "$tmp/dev/mapper/arca-install-esp")
+                [ ! -e "$tmp/marker" ] || cp "$tmp/marker" "$tmp/run/arca-os2/esp-probe/arca-installer" ;;
+        esac
+        exit 0
+        ;;
+esac
 [ ! -e "$tmp/efivars-mount-fails" ] || exit 1
 rm -f "$tmp/unmounted-efivars"
 EOF
+# Record whether the marker survived on the filesystem being released.
+cat >"$stub/umount" <<EOF
+#!/bin/sh
+if [ -e "\$1/arca-installer" ]; then echo marked; else echo clean; fi >>"$tmp/umounts"
+rm -f "\$1/arca-installer"
+EOF
+# The operator unplugs the USB disk once told to, or during the countdown.
+cat >"$stub/sleep" <<EOF
+#!/bin/sh
+if [ -e "$tmp/unplug-early" ] || grep -q 'Unplug the USB disk to restart' "$tmp/dev/console"; then rm -f "$tmp/disk"; fi
+EOF
+# notify-limit holds how many extensions succeed before a busy manager stops answering.
+cat >"$stub/systemd-notify" <<EOF
+#!/bin/sh
+echo "\$*" >>"$tmp/notify"
+[ ! -e "$tmp/notify-limit" ] || [ "\$(wc -l <"$tmp/notify")" -le "\$(cat "$tmp/notify-limit")" ]
+EOF
+printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>\"$tmp/systemctl\"" >"$stub/systemctl"
+printf '%s\n' '#!/bin/sh' 'exit 0' >"$stub/blockdev"
 printf '%s\n' '#!/bin/sh' "echo \"modprobe \$*\" >>\"$tmp/mounts\"" >"$stub/modprobe"
 printf '%s\n' '#!/bin/sh' 'exit 1' >"$stub/cryptsetup"
+cat >"$stub/dmsetup" <<EOF
+#!/bin/sh
+echo "\$*" >>"$tmp/dmsetup"
+mkdir -p "$tmp/dev/mapper"
+case "\$1" in create) : >"$tmp/dev/mapper/\$2" ;; remove) rm "$tmp/dev/mapper/arca-install-esp" ;; esac
+EOF
+# Reads of the target can fail, and any one of the writes can fail, lose power or end early without an error.
+cat >"$stub/dd" <<EOF
+#!/bin/sh
+case " \$* " in
+    *" if=$tmp/target "*)
+        if [ -e "$tmp/unreadable" ]; then case " \$* " in *" \$(cat "$tmp/unreadable") "*) echo 'dd: Input/output error' >&2; exit 1 ;; esac; fi ;;
+    *" of=$tmp/target "*)
+        echo write >>"$tmp/writes"
+        if [ -e "$tmp/stop-at" ] && [ "\$(wc -l <"$tmp/writes")" = "\$(cut -d' ' -f1 "$tmp/stop-at")" ]; then
+            if grep -q short "$tmp/stop-at"; then exec $(command -v dd) "\$@" if=/dev/null; fi
+            if grep -q power "$tmp/stop-at"; then kill -9 "\$(cat "$tmp/run/pid")" "\$PPID"; fi
+            exit 1
+        fi ;;
+esac
+exec $(command -v dd) "\$@"
+EOF
 chmod +x "$stub"/* "$tmp/lib"/*
 : >"$tmp/disk"
 
@@ -105,7 +186,8 @@ run() {
 }
 # Every case here ends in a failure: the stubs cannot unlock a volume.
 provision() {
-    if PATH="$stub:$PATH" bash "$tmp/provision" >"$tmp/stdout" 2>"$tmp/log"; then
+    # shellcheck disable=SC2016
+    if PATH="$stub:$PATH" bash -c 'echo $$ >"$1/run/pid"; exec bash "$1/provision"' _ "$tmp" >"$tmp/stdout" 2>"$tmp/log"; then
         printf '%s\n' 'provision unexpectedly succeeded' >&2
         exit 1
     fi
@@ -274,5 +356,229 @@ printf 'usrhash=%s usrhash=%s\n' "$hash" "$hash" >"$tmp/cmdline"
 refuses 'no UEFI boot disk'
 printf 'usrhash=%s usrhash=\n' "$hash" >"$tmp/cmdline"
 refuses 'no UEFI boot disk'
+
+# The USB installer writes only to a target that passes every check, and never touches it otherwise.
+printf 'usrhash=%s\n' "$hash" >"$tmp/cmdline"
+cp "$loader.fixture" "$loader"
+mkdir -p "$tmp/lib/repart.d/50-engine.conf.d" "$tmp/dev/disk/by-id" "$tmp/pristine"
+printf '[Partition]\nSizeMinBytes=1M\n' >"$tmp/lib/repart.d/00-esp.conf"
+printf '[Partition]\nSizeMinBytes=200G\n' >"$tmp/lib/repart.d/50-engine.conf"
+printf '[Partition]\nSizeMinBytes=4M\n' >"$tmp/lib/repart.d/50-engine.conf.d/10-size.conf"
+truncate -s 8M "$tmp/pristine/disk"
+printf 'label: gpt\n2048,2048\n4096,2048\n6144,2048\n' | sfdisk -q "$tmp/pristine/disk"
+printf 'payload' | dd of="$tmp/pristine/disk" bs=1 seek=$((8192 * 512 - 7)) conv=notrunc status=none
+by_id=$tmp/dev/disk/by-id/fixture-target
+size=67108864
+installer() {
+    run 1 2 3 4
+    rm -f "$tmp"/{umounts,notify,notify-limit,systemctl,unplug-early,esp-mount-fails,target,dmsetup,writes,stop-at,unreadable} \
+        "$tmp"/{lsblk-refuses,link-moves,late-target,late-partuuids,late-disks,waited}
+    cp "$tmp/pristine/disk" "$tmp/disk"
+    truncate -s "$size" "$tmp/target"
+    : >"$tmp/target1"
+    ln -sfn "$tmp/target" "$by_id"
+    ln -sfn "$tmp/part1" "$tmp/dev/disk/by-partuuid/$uuid"
+    : >"$tmp/marker"
+    echo usb >"$tmp/transport"
+    echo disk >"$tmp/target-type"
+    echo 512 >"$tmp/target-sector"
+    echo "$size" >"$tmp/target-size"
+    echo 2048 >"$tmp/first-start"
+    printf '%s\n' "$tmp/disk " "$tmp/part1 $uuid" "$tmp/target " >"$tmp/uuids"
+    printf '%s\n' "$tmp/disk disk 0 usb" "$tmp/target disk 0 nvme" "$tmp/stick disk 0 usb" "$tmp/card disk 1 " "$tmp/loop loop 0 " >"$tmp/disks"
+}
+put() { printf 'data' | dd of="$tmp/target" bs=1 seek="$1" conv=notrunc status=none; }
+mark() { printf 'arca-os2 copy in progress' | dd of="$tmp/target" conv=notrunc status=none; }
+target_holds_data() { printf 'label: gpt\n2048,2048\n' | sfdisk -q "$tmp/target"; }
+installs() {
+    provision
+    cmp -n $((8192 * 512)) "$tmp/pristine/disk" "$tmp/target" || { cat "$tmp/log" >&2; exit 1; }
+    [[ $(stat -c %s "$tmp/target") == "$size" ]]
+    # The marker is read from the USB ESP, then removed from the installed one.
+    [[ $(xargs <"$tmp/umounts") == 'marked clean' ]]
+    grep -Fxq "create arca-install-esp --table 0 2048 linear $tmp/target 2048" "$tmp/dmsetup"
+    [[ ! -e $tmp/dev/mapper/arca-install-esp ]]
+    grep -Fxq -- '--no-block reboot' "$tmp/systemctl"
+    grep -Fq EXTEND_TIMEOUT_USEC= "$tmp/notify"
+    closed 'installer'
+    [[ ! -e $tmp/calls ]]
+}
+leaves_target() {
+    local before
+    before=$(sha256sum <"$tmp/target")
+    provision
+    grep -Fq -- "arca-os2-provision: $1" "$tmp/log" || { printf 'expected: %s\n' "$1" >&2; cat "$tmp/log" >&2; exit 1; }
+    [[ $(sha256sum <"$tmp/target") == "$before" ]] || { printf 'installer wrote the target: %s\n' "$1" >&2; exit 1; }
+    closed "$1"
+    [[ ! -e $tmp/calls ]]
+}
+installer
+installs
+# Only zeros that were really read count as blank: no signature, or no answer, is not proof.
+for offset in 1048576 $((size - 4)); do
+    installer
+    put "$offset"
+    leaves_target "internal disk $tmp/target is not blank"
+done
+for offset in 0 $((size - 16777216)); do
+    installer
+    echo "skip=$offset" >"$tmp/unreadable"
+    leaves_target "internal disk $tmp/target is not blank"
+done
+installer
+target_holds_data
+leaves_target "internal disk $tmp/target is not blank"
+# A leftover mark does not cover data that was written around it.
+installer
+mkswap -q "$tmp/target"
+mark
+leaves_target "internal disk $tmp/target is not blank"
+# Nor does it help when either end of the disk cannot be read.
+for offset in 0 $((size - 16777216)); do
+    installer
+    mark
+    echo "skip=$offset" >"$tmp/unreadable"
+    leaves_target "internal disk $tmp/target is not blank"
+done
+installer
+echo "target=$by_id" >"$tmp/marker"
+echo count=1 >"$tmp/unreadable"
+leaves_target "cannot read installer target $tmp/target"
+installer
+target_holds_data
+printf '# chosen by hand\r\ntarget=%s\r\n' "$by_id" >"$tmp/marker"
+installs
+for bad_marker in "target=$tmp/target" 'target=' "Target=$by_id" /dev/sda; do
+    installer
+    printf '%s\n' "$bad_marker" >"$tmp/marker"
+    leaves_target 'installer marker needs target='
+done
+for bad_marker in "target=$by_id/../fixture-target" "target=$by_id"$'\n'"target=$by_id"; do
+    installer
+    printf '%s\n' "$bad_marker" >"$tmp/marker"
+    leaves_target 'invalid installer marker'
+done
+installer
+echo nvme >"$tmp/transport"
+leaves_target 'installer marker found on a disk that is not USB'
+installer
+printf '%s\n' "$tmp/target1 ${uuid^^}" >>"$tmp/uuids"
+leaves_target 'another disk already holds Arca OS 2'
+# An installed disk may turn up only while the named target is waited for.
+installer
+echo "target=$by_id" >"$tmp/marker"
+rm "$by_id"
+touch "$tmp/late-target"
+echo "$tmp/target1 $uuid" >"$tmp/late-partuuids"
+leaves_target 'another disk already holds Arca OS 2'
+installer
+echo "target=$by_id" >"$tmp/marker"
+rm "$by_id"
+touch "$tmp/late-target"
+installs
+installer
+echo "target=$by_id" >"$tmp/marker"
+rm "$by_id"
+leaves_target "installer target $by_id not found"
+# The target's own table counts even when udev has not reported it.
+installer
+printf 'label: gpt\nstart=2048, size=2048, uuid=%s\n' "$uuid" | sfdisk -q "$tmp/target"
+echo "target=$by_id" >"$tmp/marker"
+leaves_target "installer target $tmp/target already holds Arca OS 2"
+# The marker is read from the USB disk itself, even if another disk takes over the shared link.
+installer
+touch "$tmp/link-moves"
+printf '%s\n' "$tmp/target1 $uuid" >>"$tmp/uuids"
+leaves_target 'another disk already holds Arca OS 2'
+# A second internal disk counts even when its controller reports no transport, or when it is slow.
+installer
+printf '%s\n' "$tmp/raid disk 0 " >>"$tmp/disks"
+leaves_target 'installer found several internal disks'
+installer
+printf '%s\n' "$tmp/raid disk 0 " >"$tmp/late-disks"
+leaves_target 'installer found several internal disks'
+installer
+printf '%s\n' "$tmp/disk disk 0 usb" "$tmp/stick disk 0 usb" >"$tmp/disks"
+leaves_target 'installer found no internal target disk'
+installer
+ln -sfn "$tmp/disk" "$by_id"
+echo "target=$by_id" >"$tmp/marker"
+leaves_target 'invalid installer target'
+installer
+echo part >"$tmp/target-type"
+leaves_target "installer target $tmp/target is not a whole disk"
+installer
+echo 2047 >"$tmp/first-start"
+leaves_target 'unexpected installer partitions'
+installer
+echo 4096 >"$tmp/target-sector"
+leaves_target "installer target $tmp/target has a different sector size"
+# 1 MiB, the 4 MiB drop-in that replaces 200 GiB, and 2 MiB for the partition tables.
+installer
+echo 7340031 >"$tmp/target-size"
+leaves_target "installer target $tmp/target is smaller than the 7340032 bytes"
+# Every query that fails stops the installer before its first write.
+while IFS='|' read -r query message; do
+    installer
+    echo "$query" >"$tmp/lsblk-refuses"
+    leaves_target "$message"
+done <<EOF
+-dnro TRAN $tmp/disk|cannot read the installer disk transport
+-lnpo NAME,PARTUUID|cannot enumerate installer disks
+-dnpo NAME,TYPE,RM,TRAN|cannot enumerate installer disks
+-dnro TYPE $tmp/target|cannot inspect installer target
+-dnro LOG-SEC $tmp/disk|cannot read the installer sector size
+-dnro LOG-SEC $tmp/target|cannot read the target sector size
+-bnro TYPE,START,SIZE $tmp/disk|cannot read the installer partitions
+-bdnro START,SIZE $tmp/part1|cannot read the installer partitions
+-bdnro SIZE $tmp/target|cannot read the target size
+EOF
+installer
+touch "$tmp/unplug-early"
+leaves_target 'installation cancelled; nothing was written'
+installer
+echo 0 >"$tmp/notify-limit"
+leaves_target 'could not extend the installer time limit; nothing was written'
+installer
+echo 1 >"$tmp/notify-limit"
+installs
+installer
+touch "$tmp/esp-mount-fails"
+leaves_target 'cannot read the ESP to look for an installer marker'
+# After a failed write or a power loss the target shows no partitions, and the next boot starts over.
+for stop in {2..4}' error' {2..4}' short' {2..4}' power'; do
+    installer
+    echo "$stop" >"$tmp/stop-at"
+    # Bash reports the simulated power loss on its own stderr.
+    provision 2>/dev/null
+    if [[ $stop == *power ]]; then
+        if grep -Fq 'failed to write' "$tmp/log"; then exit 1; fi
+    else
+        grep -Fq "failed to write Arca OS 2 to $tmp/target; boot the USB disk again to retry" "$tmp/log"
+    fi
+    [[ $(dd if="$tmp/target" bs=512 count=1 status=none | tr -d '\0') == 'arca-os2 copy in progress' ]]
+    if blkid -p -s PTTYPE "$tmp/target"; then exit 1; fi
+    rm -f "$tmp"/{stop-at,writes,umounts,dmsetup} "$tmp/dev/mapper/arca-install-esp"
+    run 1 2 3 4
+    installs
+done
+[[ $(wc -l <"$tmp/writes") == 4 ]]
+installer
+echo '1 short' >"$tmp/stop-at"
+leaves_target "failed to write Arca OS 2 to $tmp/target"
+# A disk that was erased by name is never picked up without its name.
+installer
+target_holds_data
+echo "target=$by_id" >"$tmp/marker"
+echo '2 error' >"$tmp/stop-at"
+provision
+rm "$tmp"/{stop-at,umounts}
+run 1 2 3 4
+: >"$tmp/marker"
+leaves_target "internal disk $tmp/target is not blank"
+rm "$tmp/umounts"
+run 1 2 3 4
+echo "target=$by_id" >"$tmp/marker"
+installs
 
 printf '%s\n' 'Provisioning gate tests passed'
