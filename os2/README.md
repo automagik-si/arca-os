@@ -383,6 +383,29 @@ passes ahead of the initrd so the kernel loads it at early boot.
 `microcode.py` checks the built UKI, walks every Intel update and AMD patch
 container, and fails the build if either vendor is missing.
 
+## MicroVM boot files
+
+Arca's root helper boots every microVM from the folder that `images` names in
+`firecracker.json`, `/var/lib/arca-engine/images`. It also writes the image of
+each app there and hard-links these files into the jails, so the folder is on
+the engine volume beside them. At every boot, before Arca starts,
+`arca-fc-images.service` compares `vmlinux`, `workload.ext4` and `empty.ext4`
+there with the verified `/usr` and replaces any that differ, for example after
+an update, a rollback or a change by anyone else. App images stay. The compare
+runs at boot only.
+
+If a copy fails, for example on a full volume, the bad file is already gone:
+Arca starts and answers, and microVMs fail to start until a boot succeeds. The
+health check then fails too, so a new version that has not been blessed rolls
+back.
+
+Only root may write the folder. Arca reaches it through the helper, which
+writes app images under names of the form `<sha256>.v<number>.erofs` or
+`.squashfs`, so Arca cannot replace the three files. The helper does not check
+the content of an app image and accepts any file of the folder as a kernel or
+root file. A compromised Arca could therefore boot a microVM from a kernel of
+its own. That microVM runs in the same jail as every other.
+
 ## Storage and the Layer 1 perimeter
 
 The image includes `lvm2`, `thin-provisioning-tools`, `wireguard-tools` and

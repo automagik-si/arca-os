@@ -1,0 +1,44 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Make the microVM boot files on the engine volume match the verified image. App images beside them stay.
+set -eu
+umask 077
+export LC_ALL=C
+
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=boot-message
+. "${0%/*}/boot-message"
+
+# The overrides exist for the test suite; the service sets none of them.
+source=${ARCA_FC_IMAGES_SOURCE:-/usr/share/arca/firecracker}
+settings=${ARCA_FC_IMAGES_SETTINGS:-/etc/arca/firecracker.json}
+files='vmlinux workload.ext4 empty.ext4'
+
+die() { boot_message "arca-fc-images: $*"; exit 1; }
+images=$(jq -er .images "$settings") && jails=$(jq -er .jails "$settings") || die 'cannot read the helper settings'
+[ ! -L "$images" ] && [ -d "$images" ] || die "$images is not a folder"
+[ -w "$images" ] || die "$images is read-only"
+
+# Same bytes as the image, in a file of this user's that nobody may write. For a link, stat gives mode 777.
+matches() {
+    [ -f "$images/$1" ] &&
+        [ "$(stat -c '%u %a' "$images/$1")" = "$(id -u) 444" ] && cmp -s "$source/$1" "$images/$1"
+}
+
+cleanup() { for file in $files; do rm -f -- "$images/.$file.part"; done; }
+trap cleanup EXIT
+
+# Remove every bad file before copying any, so a full volume leaves a file missing and never a stale one.
+wanted=
+for file in $files; do
+    matches "$file" && continue
+    rm -rf -- "${images:?}/$file"
+    wanted="$wanted $file"
+done
+# The helper hard-links these files into the jails.
+[ "$(stat -L -c %d "$images")" = "$(stat -L -c %d "$jails")" ] || die "$images and $jails are on different file systems"
+for file in $wanted; do
+    cp --sparse=always -- "$source/$file" "$images/.$file.part" && chmod 0444 "$images/.$file.part" &&
+        mv -fT -- "$images/.$file.part" "$images/$file" && matches "$file" || die "cannot install $file"
+    printf 'arca-fc-images: installed %s\n' "$file"
+done

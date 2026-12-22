@@ -3,13 +3,13 @@
 set -eu
 umask 077
 
-images=/usr/share/arca/firecracker
+programs=/usr/share/arca/firecracker
 engine=/var/lib/arca-engine
+images=$engine/images
 config=$engine/jails/firecracker/os2proof/root
 install -d -m0750 "$config"
-cp --reflink=auto --sparse=always "$images/workload.ext4" "$engine/test-workload.ext4"
-cp --reflink=always "$engine/test-workload.ext4" "$config/workload.ext4"
-cp --reflink=auto "$images/vmlinux" "$config/vmlinux"
+cp --reflink=always "$images/workload.ext4" "$config/workload.ext4"
+cp --reflink=always "$images/vmlinux" "$config/vmlinux"
 chmod 0600 "$config/workload.ext4"
 cat >"$config/microvm.json" <<'JSON'
 {
@@ -20,7 +20,7 @@ cat >"$config/microvm.json" <<'JSON'
 JSON
 chown -R 100000:874 "$config"
 log=/run/arca-os2/microvm.log
-"$images/jailer" --id os2proof --exec-file "$images/firecracker" --uid 100000 --gid 874 \
+"$programs/jailer" --id os2proof --exec-file "$programs/firecracker" --uid 100000 --gid 874 \
     --chroot-base-dir "$engine/jails" --cgroup-version 2 --parent-cgroup arca-os2-proof \
     -- --no-api --config-file microvm.json >"$log" 2>&1 &
 pid=$!
