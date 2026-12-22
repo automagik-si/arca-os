@@ -62,6 +62,16 @@ func (m *machine) history() *history {
 	return h
 }
 
+// waiting is the staged version that an approved restart starts. Without the record of its release nobody could approve
+// it, so it counts as not staged and can be staged again.
+func (h *history) waiting(s *state) string {
+	if h.Staged == nil || h.Staged.Version != s.pending() {
+		return ""
+	}
+
+	return h.Staged.Version
+}
+
 // remember replaces the file in one step, so a cut leaves the old one or the new one.
 func (m *machine) remember(h *history) error {
 	data, err := json.Marshal(h)

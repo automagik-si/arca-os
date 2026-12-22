@@ -424,4 +424,13 @@ func TestUnreadableRecordsDoNotEndUpdates(t *testing.T) {
 	require.Equal(t, versionA, f.status()["confirmed"])
 	f.put(f.historyFile(), "")
 	require.NoError(t, f.stage(versionB))
+
+	// Nobody can say which release was staged, so it is not started, and the same one can be staged again.
+	f.put(f.historyFile(), "")
+	require.Nil(t, f.status()["pending"])
+
+	_, err := f.run(nil, "reboot", versionB)
+	f.refused(kindState, err)
+	require.NoError(t, f.stage(versionB))
+	require.Equal(t, versionB, f.status()["pending"])
 }

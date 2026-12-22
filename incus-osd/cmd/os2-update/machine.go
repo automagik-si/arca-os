@@ -416,7 +416,7 @@ func (s *state) spare() *entry {
 	return s.entry(s.inactive.version)
 }
 
-// pending is the staged version that an approved restart starts.
+// pending is the newer version whose boot image waits or may start.
 func (s *state) pending() string {
 	e := s.spare()
 	if e == nil || e.version < s.version || (e.counted && e.left == 0 && !e.fresh) {
@@ -478,11 +478,11 @@ func (m *machine) report(s *state) report {
 
 	keys, _ := m.keys(h)
 	r := report{
-		Schema: 1, Version: s.version, Origin: m.origin(), Keys: keys, Trying: s.trying(h), Pending: s.pending(),
+		Schema: 1, Version: s.version, Origin: m.origin(), Keys: keys, Trying: s.trying(h), Pending: h.waiting(s),
 		Previous: s.previous(), Confirmed: h.Confirmed, Failed: append([]attempt{}, h.Failed...), Busy: m.busy(),
 	}
 
-	if r.Pending != "" && h.Staged != nil && h.Staged.Version == r.Pending {
+	if r.Pending != "" {
 		r.PendingDigest = h.Staged.Digest
 	}
 

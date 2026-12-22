@@ -132,7 +132,7 @@ func (s *state) accepts(want request, h *history) error {
 		return fail(kindVersion, "version %s is older than %s, which already ran on this machine", version, h.Confirmed)
 	}
 
-	if version == s.pending() {
+	if version == h.waiting(s) {
 		return fail(kindState, "version %s is already staged", version)
 	}
 
@@ -401,32 +401,26 @@ func (m *machine) restart(version string) error {
 		return err
 	}
 
-	if s.pending() != version {
+	h := m.history()
+	if h.waiting(s) != version {
 		return fail(kindState, "version %s is not staged", version)
 	}
 
-	h := m.history()
-	digest := ""
+	image, err := digestOf(filepath.Join(m.esp, s.spare().file))
+	if err != nil {
+		return err
+	}
 
-	if h.Staged != nil && h.Staged.Version == version {
-		digest = h.Staged.Digest
-
-		image, err := digestOf(filepath.Join(m.esp, s.spare().file))
+	if image != h.Staged.Image {
+		err = m.dropBootImages(s)
 		if err != nil {
 			return err
 		}
 
-		if image != h.Staged.Image {
-			err = m.dropBootImages(s)
-			if err != nil {
-				return err
-			}
-
-			return fail(kindState, "the staged boot image was damaged and is removed: stage version %s again", version)
-		}
+		return fail(kindState, "the staged boot image was damaged and is removed: stage version %s again", version)
 	}
 
-	return m.try(s, h, attempt{Version: version, Digest: digest})
+	return m.try(s, h, h.Staged.attempt)
 }
 
 // rollback takes the running version out of the boot order. The previous one gets three tries too, and if they fail
