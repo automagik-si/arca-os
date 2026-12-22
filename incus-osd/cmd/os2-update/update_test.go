@@ -531,6 +531,16 @@ func TestACutWriteLeavesTheRunningVersionAndStartsOver(t *testing.T) {
 	f.writer("")
 	require.NoError(t, f.stage(versionB))
 	require.Equal(t, versionB, f.status()["pending"])
+
+	// A cut while FAT renames the boot image leaves it empty under its final name, and systemd-boot skips it.
+	require.NoError(t, os.Truncate(filepath.Join(f.esp, "ArcaOS_"+versionB+"+3-0.efi"), 0))
+	require.Nil(t, f.status()["pending"])
+
+	_, err := f.run(nil, "reboot", versionB)
+	f.refused(kindState, err)
+	require.NoError(t, f.stage(versionB))
+	require.Equal(t, versionB, f.status()["pending"])
+	require.Equal(t, []string{versionA + ".efi", versionB + "+3-0.efi"}, f.images())
 }
 
 func TestAFailedBootNeedsTheOwnersRetry(t *testing.T) {

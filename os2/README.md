@@ -472,7 +472,10 @@ hash the kernel booted with, removes the boot image of the inactive slot, and
 empties that slot's labels. `systemd-sysupdate` writes the data, hash and
 signature partitions and installs a three-try UKI on the ESP last. A boot image
 therefore always has a complete slot, and a power cut at any point leaves the
-running version bootable. The next attempt starts over. The transfers match only
+running version bootable. The next attempt starts over. A cut while the boot image
+gets its name on the FAT volume leaves an empty file. systemd-boot skips it and
+the helper counts it as not staged. A complete staged version also starts when the
+machine restarts for any other reason. The transfers match only
 the two `/usr` slots, and the helper compares the partition table afterwards. A
 refusal prints `{"error": KIND, "message": TEXT}` and exits with 1.
 

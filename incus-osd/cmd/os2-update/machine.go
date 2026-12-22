@@ -341,6 +341,17 @@ func (m *machine) entries() ([]entry, error) {
 			continue
 		}
 
+		info, err := file.Info()
+		if err != nil {
+			return nil, fail(kindState, "cannot read the boot images")
+		}
+
+		// A power cut while FAT renames an image leaves it empty under its new name. systemd-boot skips it, so it does
+		// not count here either, and the next update removes it.
+		if info.Size() == 0 {
+			continue
+		}
+
 		e := entry{file: file.Name(), version: match[1], counted: match[2] != ""}
 		if e.counted {
 			e.left, _ = strconv.Atoi(match[2])
