@@ -1,5 +1,7 @@
 [Unit]
 Description=Arca OS EFI System Partition
+Wants=arca-os2-esp-check.service
+After=arca-os2-esp-check.service
 
 [Mount]
 What=/dev/arca-os2-esp

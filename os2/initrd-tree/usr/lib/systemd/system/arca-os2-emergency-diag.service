@@ -8,6 +8,9 @@ Before=emergency.service emergency.target
 [Service]
 Type=oneshot
 ExecStart=/usr/lib/arca-os2/emergency-diag
+# This runs also when the report hangs, so that a version on trial always uses up its tries.
+ExecStopPost=/usr/lib/arca-os2/emergency-diag restart
 StandardOutput=journal
 StandardError=journal
-TimeoutStartSec=15s
+TimeoutStartSec=30s
+TimeoutStopSec=6min

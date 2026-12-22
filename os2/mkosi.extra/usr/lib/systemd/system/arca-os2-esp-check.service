@@ -1,0 +1,13 @@
+[Unit]
+Description=Repair the EFI System Partition after a power cut
+DefaultDependencies=no
+Wants=dev-arca\x2dos2\x2desp.device
+After=dev-arca\x2dos2\x2desp.device
+Before=boot.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Exit code 1 means repaired, and a volume that cannot be repaired may still hold the boot images.
+ExecStart=-/usr/sbin/fsck.fat -a /dev/arca-os2-esp
+TimeoutStartSec=5min

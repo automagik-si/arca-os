@@ -41,7 +41,8 @@ sed -e "s|/sys/firmware|$tmp/sys/firmware|g; s|/run/|$tmp/run/|g; s|/usr/lib/arc
     -e 's/\[ -b /[ -e /g; s|/usr/lib/systemd/systemd-cryptsetup|systemd-cryptsetup|' "$lib/provision" >"$tmp/provision"
 sed -e "s|/dev/|$tmp/dev/|g" -e 's/\[ -c /[ -f /g; s/>"\$terminal"/>>"$terminal"/' "$lib/boot-message" >"$tmp/boot-message"
 sed "s|/dev/disk/by-|$tmp/dev/disk/by-|g" "$lib/drives" >"$tmp/drives"
-touch "$tmp/cmdline" "$tmp/dev/tty0" "$tmp/dev/console"
+touch "$tmp/dev/tty0" "$tmp/dev/console"
+printf 'usrhash=%s\n' "$hash" >"$tmp/cmdline"
 ln -s "$tmp/part1" "$tmp/dev/disk/by-partuuid/$uuid"
 ln -s "$tmp/part2" "$tmp/dev/disk/by-partuuid/$usr_uuid"
 printf '%s\n' '#!/bin/sh' 'echo "required true"' >"$tmp/lib/secure-boot-mode"
@@ -49,6 +50,14 @@ printf '%s\n' '#!/bin/sh' 'echo "tpm2 true"' >"$tmp/lib/security-mode"
 cat >"$stub/lsblk" <<EOF
 #!/bin/sh
 if [ -e "$tmp/lsblk-refuses" ] && [ "\$*" = "\$(cat "$tmp/lsblk-refuses")" ]; then exit 32; fi
+# The loader can name partition 1 of the disk of another loader.
+if [ "\$(readlink "$tmp/dev/disk/by-partuuid/$uuid")" = "$tmp/front1" ]; then
+    case "\$*" in
+        "-dnpo PKNAME "*/$uuid) echo "$tmp/front"; exit ;;
+        "-ndro PARTN "*/$uuid) cut -d' ' -f1 "$tmp/front"; exit ;;
+        "-ndro PARTLABEL "*/$uuid) cut -d' ' -f2 "$tmp/front"; exit ;;
+    esac
+fi
 case "\$*" in
     '-dnpo PKNAME $tmp/dev/disk/by-partuuid/$uuid')
         echo "$tmp/disk"
@@ -61,6 +70,8 @@ case "\$*" in
     '-lnpo NAME,TYPE,PARTUUID') cat "$tmp/inventory" ;;
     '-dnro PARTN,PARTLABEL,PARTTYPE $tmp/part2' | '-dnro PARTN,PARTLABEL,PARTTYPE $tmp/part5') cat "$tmp/slot" ;;
     '-dnro PARTUUID $tmp/part1') echo '$uuid' ;;
+    '-nro PARTUUID $tmp/disk') printf '\n%s\n' '$uuid' '$usr_uuid' ;;
+    '-nro PARTUUID $tmp/front') printf '\n%s\n' '$uuid' ;;
     '-ndo PARTLABEL $tmp/part8') echo root ;;
     '-dnro TRAN $tmp/disk') cat "$tmp/transport" ;;
     '-lnpo NAME,PARTUUID') cat "$tmp/uuids" ;;
@@ -377,6 +388,7 @@ CASES
 rm "$tmp/repart-last"
 
 mv "$loader" "$loader.fixture"
+: >"$tmp/cmdline"
 run 1 2 3 4
 provision
 for output in "$tmp/log" "$tmp/dev/tty0" "$tmp/dev/console"; do
@@ -419,6 +431,7 @@ provision
 [[ -e $tmp/run/arca-os2/first-boot ]]
 if grep -Fq 'resolved boot disk from signed UKI usrhash' "$tmp/log"; then exit 1; fi
 
+other='Arca OS 2: LoaderDevicePartUUID names another disk; resolved boot disk from signed UKI usrhash'
 refuses() {
     run 1 2 3 4
     provision
@@ -438,6 +451,20 @@ refuses 'invalid ESP identity'
 if grep -Fq 'resolved boot disk from signed UKI usrhash' "$tmp/log"; then exit 1; fi
 chmod 644 "$loader"
 rm "$tmp/loader-read-fails"
+
+# A loader before systemd-boot can leave the name of its own disk there, which may be gone by now or an Arca OS 2 disk too.
+for front in '1 EFI' '2 esp' '1 esp' gone; do
+    ln -sfn "$tmp/front1" "$tmp/dev/disk/by-partuuid/$uuid"
+    printf '%s\n' "$front" >"$tmp/front"
+    : >"$tmp/front1"
+    if [[ $front == gone ]]; then rm "$tmp/front1"; fi
+    run 1 2 3 4 5 6 7 8 9 10
+    provision
+    grep -Fxq "$other" "$tmp/log"
+    grep -Fxq "$tmp/disk" "$tmp/run/arca-os2/disk"
+    [[ ! -e $tmp/calls ]]
+done
+ln -sfn "$tmp/part1" "$tmp/dev/disk/by-partuuid/$uuid"
 
 # Both discovery paths reject the wrong GPT type and any variation of the label.
 for identity in loader fallback; do

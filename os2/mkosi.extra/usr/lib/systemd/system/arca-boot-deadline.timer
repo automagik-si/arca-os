@@ -1,0 +1,10 @@
+[Unit]
+Description=Give up on a version on trial that never finishes its start
+
+[Timer]
+OnBootSec=15min
+AccuracySec=1s
+Unit=arca-boot-fail-reboot.service
+
+[Install]
+WantedBy=timers.target

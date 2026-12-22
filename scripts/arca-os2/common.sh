@@ -35,6 +35,11 @@ esp_start() { sfdisk --dump "$1" | sed -nE 's/^[^:]*[^0-9]1 : start= *([0-9]+),.
 
 valid_version() { [[ $1 =~ ^[0-9]{12}$ ]]; }
 
+# A machine takes only newer versions, so one from the future would keep every real release away from it.
+publishable_version() {
+    valid_version "$1" && [[ ! $1 > $(date -u -d '10 minutes' +%Y%m%d%H%M) ]]
+}
+
 cert_hash() { openssl x509 -in "$1" -outform DER | sha256sum | awk '{print $1}'; }
 
 ca_check() {

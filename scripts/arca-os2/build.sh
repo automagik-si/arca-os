@@ -11,7 +11,7 @@ source "$here/common.sh"
 usage() {
     cat <<'USAGE'
 Usage: build.sh [--ca test|prod] [--prod-fingerprints FILE] --check
-       build.sh --version YYYYMMDDHHMM --artifacts DIR --out DIR --update-ed25519-pub PEM
+       build.sh --version YYYYMMDDHHMM --artifacts DIR --out DIR --update-ed25519-pub PEM --offline-ed25519-pub PEM
                 [--ca test|prod] [--prod-fingerprints FILE] [--kernel-dir DIR] [--nvidia-dir DIR]
                 [--rehearsal | --rehearsal-fail] [--encryption-profile tpm2|no-tpm2-opt-in]
                 [--secure-boot-profile required|no-secure-boot-opt-in]
@@ -23,7 +23,7 @@ Run image builds as root in the Debian Trixie arcaos-builder. See os2/README.md.
 USAGE
 }
 
-ca=test pin='' version='' artifacts='' out='' kernel='' nvidia='' pub='' profile=bare-metal check=false encryption=tpm2
+ca=test pin='' version='' artifacts='' out='' kernel='' nvidia='' pub='' offline='' retired=() profile=bare-metal check=false encryption=tpm2
 secure=required
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -31,8 +31,8 @@ while [[ $# -gt 0 ]]; do
         --check) check=true; shift ;;
         --rehearsal) profile=rehearsal; shift ;;
         --rehearsal-fail) profile=rehearsal-fail; shift ;;
-        --ca|--prod-fingerprints|--version|--artifacts|--out|--kernel-dir|--nvidia-dir|--update-ed25519-pub|--encryption-profile|\
-        --secure-boot-profile)
+        --ca|--prod-fingerprints|--version|--artifacts|--out|--kernel-dir|--nvidia-dir|--update-ed25519-pub|--offline-ed25519-pub|--retire-ed25519-pub|\
+        --encryption-profile|--secure-boot-profile)
             [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 needs a value"
             case "$1" in
                 --ca) ca=$2 ;;
@@ -43,6 +43,8 @@ while [[ $# -gt 0 ]]; do
                 --kernel-dir) kernel=$2 ;;
                 --nvidia-dir) nvidia=$2 ;;
                 --update-ed25519-pub) pub=$2 ;;
+                --offline-ed25519-pub) offline=$2 ;;
+                --retire-ed25519-pub) retired+=("$2") ;;
                 --encryption-profile) encryption=$2 ;;
                 --secure-boot-profile) secure=$2 ;;
             esac
@@ -71,12 +73,15 @@ if $check; then
 fi
 
 valid_version "$version" || die '--version must be YYYYMMDDHHMM'
-[[ -n $artifacts && -n $out && -n $pub ]] || die '--artifacts, --out and --update-ed25519-pub are required'
+[[ -n $artifacts && -n $out && -n $pub && -n $offline ]] ||
+    die '--artifacts, --out, --update-ed25519-pub and --offline-ed25519-pub are required'
 artifacts=$(realpath -e "$artifacts")
 for input in arca arca-fc-helper arca-fc-agent vmlinux workload.ext4 empty.ext4 ARCA_COMMIT SHA256SUMS; do
     [[ -s $artifacts/$input && ! -L $artifacts/$input ]] || die "missing pinned artifact $input"
 done
 pub=$(realpath -e "$pub")
+offline=$(realpath -e "$offline")
+for i in "${!retired[@]}"; do retired[i]=$(realpath -e "${retired[i]}"); done
 out=$(realpath -m "$out")
 [[ $out != "$repo" && $out != "$repo/"* && ! -e $out ]] || die 'use a new output directory outside the checkout'
 [[ $(id -u) == 0 && $(uname -m) == x86_64 ]] || die 'run as root in the amd64 builder'
@@ -117,11 +122,13 @@ if [[ $secure == required ]]; then
     enroll=force
 fi
 printf '\nsecure-boot-enroll %s\n' "$enroll" >>"$media/mkosi.extra/boot/loader/loader.conf"
-openssl pkey -pubin -in "$pub" -outform DER >"$work/update.der"
-[[ $(od -An -v -tx1 -N12 "$work/update.der" | tr -d ' \n') == 302a300506032b6570032100 &&
-   $(stat -c %s "$work/update.der") == 44 ]] || die 'expected an Ed25519 public key'
-tail -c 32 "$work/update.der" >"$media/mkosi.extra/usr/lib/arca-os2/update-ed25519.pub"
-chmod 0644 "$media/mkosi.extra/usr/lib/arca-os2/update-ed25519.pub"
+"$here/update-keys.sh" "$media/mkosi.extra/usr/lib/arca-os2/update-keys" "$pub" "$offline" "${retired[@]}"
+
+# Everything in /usr is signed, so the root step of an update is built from this checkout.
+(cd "$repo/incus-osd" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' \
+    -o "$media/mkosi.extra/usr/lib/arca-os2/os-update" ./cmd/os2-update)
+chmod 0755 "$media/mkosi.extra/usr/lib/arca-os2/os-update"
 
 "$here/stage-arca.sh" "$artifacts" "$media/mkosi.extra" "$work"
 "$here/stage-crun.sh" "$media/mkosi.extra" "$work" "$work/crun-source.tar"
@@ -202,6 +209,7 @@ signature=("$work/stage/ArcaOS_$version.usr-x86-64-verity-sig".*.raw)
 [[ ${#signature[@]} == 1 && -s ${signature[0]} && $(stat -c %s "${signature[0]}") -le $((1024**2)) ]] ||
     die 'unexpected verity signature partition'
 truncate -s 1M "${signature[0]}"
+"$here/fit-slots.sh" "$work/stage" "$version"
 install -m0644 "$work/crun-source.tar" "$work/stage/ArcaOS_$version.crun-source.tar"
 "$here/audit-build.sh" "$work/stage" "$version" "$media" "$work/initrd-artifacts/initrd.cpio.zst"
 cp -- "$kernel/kernel.info" "$work/stage/kernel.info"
@@ -209,7 +217,8 @@ cp -- "$kernel/kernel.info" "$work/stage/kernel.info"
     printf 'ca_mode=%s\nprofile=%s\nimage_version=%s\n' "$ca" "$profile" "$version"
     printf 'encryption_profile=%s\nsecure_boot_profile=%s\n' "$encryption" "$secure"
     printf 'update_ca_sha256=%s\n' "$(cert_hash "$certs/update-E1.crt")"
-    printf 'update_ed25519_sha256=%s\n' "$(sha256sum "$work/update.der" | awk '{print $1}')"
+    printf 'update_ed25519_sha256=%s\n' "$(openssl pkey -pubin -in "$pub" -outform DER | sha256sum | cut -d' ' -f1)"
+    printf 'update_offline_ed25519_sha256=%s\n' "$(openssl pkey -pubin -in "$offline" -outform DER | sha256sum | cut -d' ' -f1)"
     if [[ -n $nvidia_version ]]; then
         printf 'nvidia_version=%s\n' "$nvidia_version"
     fi

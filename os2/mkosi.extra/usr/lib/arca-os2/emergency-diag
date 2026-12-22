@@ -20,14 +20,34 @@ diagnostics() {
             -e '^arca-os2-provision: (cannot read the ESP to look for an installer marker|cannot release the ESP|cannot read the installer (marker|disk transport|partitions|sector size)|cannot create the blank pool marker|cannot read (storage.conf in the seed|the boot disk size)|cannot prepare a layout without a pool|provisioning did not create the data volumes)$' \
             -e '^arca-os2-provision: (installer marker found on a disk that is not USB|another disk already holds Arca OS 2; erase or unplug it before installing|installer found (no internal target disk|several internal disks; set target= in arca-installer)|installation cancelled; nothing was written)$' \
             -e '^arca-os2-provision: (invalid (storage.conf|installer (marker|target))|installer marker needs|installer target|internal disk|erase= names|failed to write Arca OS 2 to) ?[]A-Za-z0-9 ,:;=/._+-]*$' \
-            -e '^arca-boot-ok: (engine is not mounted as XFS|the Layer 1 perimeter is not loaded|Arca socket did not answer|the storage pools were not checked|this version cannot open the storage pool arca-pool[01])$' \
+            -e '^arca-boot-ok: (engine is not mounted as XFS|the Layer 1 perimeter is not loaded|Arca socket did not answer|the microVM boot files do not match this image|the machine is not as reachable as before this version|the storage pools were not checked|this version cannot open the storage pool arca-pool[01])$' \
             -e '^Failed to (start (Provision and unlock the Arca OS system disk|Integrity Protection Setup for usr|Apply the Arca OS first-boot commissioning seed)|mount /sysusr/usr)\.$' || :
 }
 
+action=${1:-report}
 set --
 for terminal in /dev/tty0 /dev/ttyS0; do
     if [ -c "$terminal" ] && [ -w "$terminal" ]; then
         set -- "$@" "$terminal"
     fi
 done
-diagnostics 2>&1 | tee --output-error=warn-nopipe "$@"
+if [ "$action" = report ]; then
+    diagnostics 2>&1 | tee --output-error=warn-nopipe "$@"
+    exit 0
+fi
+
+# A version on trial must use up its tries, or systemd-boot can never return to the previous one.
+variables=/sys/firmware/efi/efivars/ vendor=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+if [ -e "${variables}LoaderBootCountPath-$vendor" ]; then
+    wait=10 words='10 seconds: this version is on trial'
+elif [ ! -e "${variables}LoaderInfo-$vendor" ] && [ "$(systemctl is-active arca-os2-provision.service)" != activating ]; then
+    # Firmware that hides what systemd-boot said hides the trial too. The long wait leaves time to read the screen, and
+    # the USB installer, which can outlast the wait for the root volume, is left alone.
+    wait=300 words='5 minutes: this machine does not say whether this version is on trial'
+else
+    exit 0
+fi
+printf '%s\n' "Arca OS 2 restarts in $words" | tee --output-error=warn-nopipe "$@"
+sleep "$wait"
+# The failed mount leaves an irreversible job for emergency.target, and systemd refuses a clean restart over it.
+systemctl --no-block reboot || systemctl --force reboot

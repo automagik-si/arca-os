@@ -7,44 +7,73 @@ set -eu
 . "${0%/*}/boot-message"
 
 die() { boot_message "arca-boot-ok: $*"; exit 1; }
+
+# `boot-ok faults` names what is wrong right before an approved restart. The version on trial reads those names and is not
+# refused for a fault that was there before it, so a name keeps its meaning in every later version.
+list=${1:-}
+fault() {
+    if [ "$list" = faults ]; then
+        printf '%s\n' "$1"
+    elif /usr/lib/arca-os2/os-update known "$1" >/dev/null 2>&1; then
+        boot_message "arca-boot-ok: $2, and so it was before this version"
+    else
+        die "$2"
+    fi
+}
+
 engine=/var/lib/arca-engine
-options=$(findmnt -n -M "$engine" -t xfs -o OPTIONS) || die 'engine is not mounted as XFS'
-case ",$options," in *,noexec,* | *,nodev,*) die 'engine requires exec,dev' ;; esac
-case ",$options," in *,nosuid,*) ;; *) die 'engine requires nosuid' ;; esac
-nft list table inet arca_perimeter >/dev/null || die 'the Layer 1 perimeter is not loaded'
-geometry=$(xfs_info "$engine") || die 'cannot read XFS geometry'
-printf '%s\n' "$geometry" | grep -Eq '(^|[[:space:]])reflink=1([[:space:],]|$)' || die 'engine requires XFS reflink=1'
+if options=$(findmnt -n -M "$engine" -t xfs -o OPTIONS); then
+    case ",$options," in *,noexec,* | *,nodev,*) fault engine-exec 'engine requires exec,dev' ;; esac
+    case ",$options," in *,nosuid,*) ;; *) fault engine-nosuid 'engine requires nosuid' ;; esac
+    if geometry=$(xfs_info "$engine"); then
+        printf '%s\n' "$geometry" | grep -Eq '(^|[[:space:]])reflink=1([[:space:],]|$)' ||
+            fault engine-reflink 'engine requires XFS reflink=1'
+    else
+        fault engine-geometry 'cannot read XFS geometry'
+    fi
+else
+    fault engine-mount 'engine is not mounted as XFS'
+fi
+nft list table inet arca_perimeter >/dev/null || fault perimeter 'the Layer 1 perimeter is not loaded'
 
 if grep -Eq '^(flags|Features)[[:space:]]*:.*[[:space:]](vmx|svm)([[:space:]]|$)' /proc/cpuinfo; then
     if grep -Eq '^flags[[:space:]]*:.*[[:space:]]vmx([[:space:]]|$)' /proc/cpuinfo; then
-        modprobe kvm_intel
+        modprobe kvm_intel || :
     else
-        modprobe kvm_amd
+        modprobe kvm_amd || :
     fi
     [ -c /dev/kvm ] && runuser -u arca -- test -r /dev/kvm && runuser -u arca -- test -w /dev/kvm ||
-        die 'KVM is advertised but /dev/kvm is unavailable to arca'
+        fault kvm 'KVM is advertised but /dev/kvm is unavailable to arca'
 fi
 
-systemctl is-active --quiet arca-fc-images.service || die 'the microVM boot files do not match this image'
+systemctl is-active --quiet arca-fc-images.service || fault microvm-files 'the microVM boot files do not match this image'
+systemctl is-active --quiet arca-os2-storage-pools.service || fault pools 'the storage pools were not checked'
 # storage-pools marks a pool that another version opened and this one cannot.
-systemctl is-active --quiet arca-os2-storage-pools.service || die 'the storage pools were not checked'
-for pool in pool0 pool1; do
-    [ ! -e "/run/arca-os2/pools/$pool/regression" ] || die "this version cannot open the storage pool arca-$pool"
-done
+[ ! -e /run/arca-os2/pools/pool0/regression ] || fault system-pool 'this version cannot open the storage pool arca-pool0'
+[ ! -e /run/arca-os2/pools/pool1/regression ] || fault data-pool 'this version cannot open the storage pool arca-pool1'
 
 # The helper's read-only list verb checks its root-owned settings and jail store.
-answer=$(runuser -u arca -- sudo -n /usr/local/sbin/arca-fc-helper list os2-health) ||
-    die 'Firecracker helper self-test failed'
-[ "$answer" = '[]' ] || die 'unexpected Firecracker helper self-test response'
+if answer=$(runuser -u arca -- sudo -n /usr/local/sbin/arca-fc-helper list os2-health); then
+    [ "$answer" = '[]' ] || fault helper-answer 'unexpected Firecracker helper self-test response'
+else
+    fault helper 'Firecracker helper self-test failed'
+fi
 
+[ "$list" != faults ] || exit 0
+
+# Arca's socket is the only way to the next update, so nothing excuses a version whose Arca does not answer.
 # Arca resets socket peers other than its own user, root included; -q skips the account's .curlrc.
-for _ in $(seq 1 30); do
+answered=
+for _ in $(seq 1 60); do
     if status=$(runuser -u arca -- curl -q --silent --max-time 1 --unix-socket /run/arca/arca.sock --output /dev/null \
         --write-out '%{http_code}' http://localhost/); then
         case "$status" in
-            [234][0-9][0-9]) exit 0 ;;
+            [234][0-9][0-9]) answered=1; break ;;
         esac
     fi
     sleep 1
 done
-die 'Arca socket did not answer'
+[ -n "$answered" ] || die 'Arca socket did not answer'
+
+# Only a version on trial has to be as reachable as the one before it.
+/usr/lib/arca-os2/os-update check >/dev/null || die 'the machine is not as reachable as before this version'
