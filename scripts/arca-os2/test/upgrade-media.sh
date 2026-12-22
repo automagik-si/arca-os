@@ -57,10 +57,14 @@ make stable "$tmp/usb" start=auto disk=/dev/disk/by-id/nvme-EXAMPLE || { cat "$t
 iso=$tmp/usb/arca-upgrade.iso
 [[ $(ls -A "$tmp/usb") == arca-upgrade.iso ]] || fail 'files were left beside the ISO'
 isoinfo -R -x "/arca-upgrade/ArcaOS_$version.release" -i "$iso" | cmp - "$tmp/stream" || fail 'the ISO holds another release'
-start=$(sfdisk --json "$iso" | jq '.partitiontable.partitions[0].start')
-efi=$iso@@$((start * 512))
-mtype -i "$efi" ::/EFI/BOOT/BOOTX64.EFI | cmp - "$tmp/boot.efi" || fail 'the signed boot image changed'
-mtype -i "$efi" ::/EFI/BOOT/BOOTX64.EFI.extra.d/arca-upgrade.cred >"$tmp/settings"
+# What firmware starts from an ISO: the signed boot image as it is, and the settings beside it.
+starts() {
+    local efi
+    efi=$1@@$(($(sfdisk --json "$1" | jq '.partitiontable.partitions[0].start') * 512))
+    mtype -i "$efi" ::/EFI/BOOT/BOOTX64.EFI | cmp - "$tmp/boot.efi" || fail 'the signed boot image changed'
+    mtype -i "$efi" ::/EFI/BOOT/BOOTX64.EFI.extra.d/arca-upgrade.cred >"$tmp/settings"
+}
+starts "$iso"
 diff - "$tmp/settings" <<SETTINGS || fail 'the settings are wrong'
 version=$version
 channel=stable
@@ -72,6 +76,10 @@ SETTINGS
 make stable "$tmp/net" release=http://192.0.2.1:8000/arca.release address=192.0.2.4/24 gateway=192.0.2.1 card=02:00:00:00:00:01 ||
     { cat "$tmp/log" >&2; fail 'no network start was made'; }
 cmp "$tmp/net/ArcaOS_$version.release" "$tmp/stream" || fail 'the release to serve is wrong'
+# A slow virtual CD holds only what the machine starts. The rest comes from the address in the settings.
+starts "$tmp/net/arca-upgrade.iso"
+grep -qxF 'release=http://192.0.2.1:8000/arca.release' "$tmp/settings" || fail 'the small ISO has no address'
+! isoinfo -R -f -i "$tmp/net/arca-upgrade.iso" | grep -q 'release$' || fail 'the small ISO holds the release'
 grep -q sbsign "$tmp/log" || fail 'nothing says that the boot image needs its signature again'
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$here python3 - "$tmp/net/arca-upgrade.efi" "$tmp/initrd" <<'PY'
 import sys

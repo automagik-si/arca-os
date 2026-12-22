@@ -499,7 +499,111 @@ rejected and the previous sets stay in force. Boot assessment requires the
 perimeter table. See
 `mkosi.extra/usr/lib/arca-os2/nftables/ingress-ports.nft.example`.
 
+## Install once, update for ever
+
+A machine is installed once in its life. Everything after that is an update, and an
+update never touches your data: not your virtual machines, not the state of Arca, not
+the network settings.
+
+A machine has two places for the system. One is in use. An update goes to the other
+one, and the machine then starts from there. If the new version does not start, or the
+network does not work any more, the machine goes back to the version before it by
+itself. See [Updates and rehearsal](#updates-and-rehearsal) for how it works inside.
+
+- **Every day:** Arca shows a card when a new version is ready. You approve it, and the
+  machine restarts once.
+- **An image that is too old to update itself:** use the rescue media below, once. After
+  that the machine updates itself like every other one.
+- **A machine that no longer starts:** the rescue media can also bring back a machine
+  whose data and installed version are intact. They refuse a machine that is damaged,
+  and never erase anything.
+
+The USB installer is not an update. It is for a new and empty disk.
+
+### Rescue media
+
+The rescue media are the new release itself, with a small file of settings. They start
+the machine from a USB stick, a virtual CD or the network, write the release to the place
+that is not in use, and restart.
+
+They change only the place that is not in use and the boot partition: the new boot image,
+the settings of the boot loader, and a report. The partitions 8 and up hold the data.
+They are never written and never unlocked. The whole release is read into memory and
+checked before the first write, and the medium is not needed any more from then on.
+
+1. Download the files of the release for the profile of the machine into one folder, and
+   make the media:
+
+   ```sh
+   scripts/arca-os2/upgrade-media.sh RELEASE_DIR stable NEW_DIR start=check
+   ```
+
+   This writes `NEW_DIR/arca-upgrade.iso`. Write it to a USB stick, or give it to the
+   server as a virtual CD.
+2. Choose the medium for the next start only, in the boot menu of the server. With
+   `start=check` it says what it found and what it would do, and writes only its report.
+   The virtual machines are off during this time. Step 3 checks the same things again, so
+   leave this one out where every restart counts.
+3. Make the media again with `start=auto`, or without `start` if somebody is at the screen
+   to type `UPGRADE`. Start the server from it once more, and remove the medium.
+4. The machine restarts into the new version. The old one stays until the update after
+   this one. Arca shows the running version. The result stays on the screen for a while,
+   and in `arca-upgrade.txt` on the boot partition, which is `/boot` on the running machine.
+
+| Setting | Meaning |
+| --- | --- |
+| `start=ask` | Wait until somebody types `UPGRADE`. This is the default. |
+| `start=auto` | Start after ten seconds, for a server without a screen. |
+| `start=check` | Only look, and write the report. |
+| `disk=/dev/disk/by-id/NAME` | The disk to upgrade. It is needed only when more than one disk holds Arca OS 2. |
+| `network=no` | This machine has no network. Otherwise the new version must reach its gateway, or the machine goes back. |
+| `retry=yes` | Try a version again that did not stay on this machine. |
+| `finish=poweroff` | Switch off at the end, for a server that would start from the medium again. |
+| `release=http://ADDRESS/FILE` | Fetch the release from there. The medium then holds only what the machine starts. |
+| `address=`, `gateway=`, `card=` | A fixed address such as `192.0.2.4/24`, its gateway, and the hardware address of the network card. Without them the machine asks a DHCP server. |
+
+A virtual CD of a management card is often slow, and the whole release is about 600 MiB.
+With `release=` the ISO has only about 110 MiB. The script also writes the release file: serve
+it from a web server that the machine reaches. A transfer that breaks off goes on where it
+was, from a CD and from a server. The release is signed, so plain HTTP is enough.
+
+For firmware that starts from an address by itself (UEFI HTTP) there is `arca-upgrade.efi`.
+Serve it too, and type its address into the firmware. Its settings are inside, which breaks
+its signature: a machine with Secure Boot takes it only after it was signed again, and the
+script says how. The ISO keeps the signature.
+
+The media stop with one sentence, before the first write, when something is not exactly as
+expected:
+
+- no disk or more than one holds Arca OS 2, or the named one does not,
+- the partitions, their names or their types are not those of Arca OS 2,
+- the installed version is damaged or was never confirmed, so there would be no way back,
+- the profile is another one: TPM or not, Secure Boot or not,
+- the TPM would not open the data for this release, because another key signed it,
+- the release is damaged, not signed by a key of the image, or older than the installed one,
+- the boot partition has no room.
+
+A power cut at any point leaves the old version startable. Start the media again to go on.
+The media need no boot entry in the firmware and make none.
+
 ## Updates and rehearsal
+
+Before a build is published, prove that the machines in use can take it:
+
+```sh
+python3 scripts/arca-os2/lifecycle-test.py BUILD_DIR NEXT_BUILD_DIR ED25519_PRIVATE_KEY \
+    OVMF_CODE OVMF_VARS INSTALLED_IMAGE_DIR...
+```
+
+It needs KVM, QEMU, mtools, about 10 GB of disk, and swtpm for a `tpm2` build.
+`NEXT_BUILD_DIR` is a build of the same source with a newer version, which is never
+published. `os2/installed-images` lists every image that machines were installed with. The
+test installs each of them in a virtual machine, puts data on it, upgrades it with the
+[rescue media](#rescue-media), and checks that the build starts, takes the next signed
+release, goes back from it, and gives up by itself when its network does not work, always
+with the data intact. It then writes `lifecycle.proof` into `BUILD_DIR`. Without a proof for
+every image in the list, nothing is published. Add a line whenever a new image is given out
+to install machines, and keep that image for as long as one of those machines exists.
 
 `publish-build.sh BUILD_DIR TREE testing|stable ED25519_PRIVATE_KEY` produces
 the shared update tree with S/MIME `.sjson` and raw 64-byte Ed25519 `.json.sig`
@@ -678,9 +782,8 @@ reads this feed has the root step but looks for nothing.
 
 Images built before `os-update` existed cannot take a remote update. They have no
 root step that Arca may run, `/usr` is read-only and signed, and their
-`loader.conf` keeps a new version from starting. Such a machine needs one last
-installation from USB with a newer image, which erases it, so do it before the
-machine holds data.
+`loader.conf` keeps a new version from starting. Such a machine needs the
+[rescue media](#rescue-media) once.
 
 Run `scripts/arca-os2/test/validate-os2.sh` locally and in the builder. As
 root it also syntax-checks the perimeter with `nft -c` and exercises it in

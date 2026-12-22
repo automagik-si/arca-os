@@ -11,13 +11,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -132,6 +135,8 @@ func newMediaFixture(t *testing.T) *mediaFixture {
 		mount: f.mount, unmount: os.Remove,
 		settleFor: time.Millisecond, giveUp: 50 * time.Millisecond, countdown: time.Millisecond,
 	}
+
+	f.media.openMedium = f.media.fromMedium
 
 	require.NoError(t, os.MkdirAll(path("transfers"), 0o700))
 	f.put(path("transfers/10-usr.transfer"), "[Transfer]\nProtectVersion=%A\n[Source]\nPath=/var/lib/arca-os2/update\n[Target]\nPath=auto\n")
@@ -539,22 +544,33 @@ func TestMediaDoesNotArmASlotThatReadsBackWrong(t *testing.T) {
 	require.Equal(t, []string{versionA + ".efi"}, f.images())
 }
 
+// The way to a remote server is slow and breaks off, so nothing may start from the beginning again.
 func TestMediaFetchesTheRelease(t *testing.T) {
 	t.Parallel()
 
 	f := newMediaFixture(t)
-	requests := 0
+	stream := f.release.stream(f.key)
+	ranges := []string{}
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests++
-		stream := f.release.stream(f.key)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ranges = append(ranges, r.Header.Get("Range"))
+		rest := stream
 
-		// The first download breaks off.
-		if requests == 1 {
-			stream = stream[:len(stream)/2]
+		switch len(ranges) {
+		case 1: // A server that breaks off.
+			w.Header().Set("Content-Length", strconv.Itoa(len(rest)))
+			_, _ = w.Write(rest[:1000])
+			w.(http.Flusher).Flush() //nolint:forcetypeassert
+			panic(http.ErrAbortHandler)
+		case 2: // One that goes on, and breaks off again.
+			w.Header().Set("Content-Length", strconv.Itoa(len(rest)-1000))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(rest[1000:3000])
+			w.(http.Flusher).Flush() //nolint:forcetypeassert
+			panic(http.ErrAbortHandler)
+		default: // One that knows no ranges.
+			_, _ = w.Write(rest)
 		}
-
-		_, _ = w.Write(stream)
 	}))
 
 	defer server.Close()
@@ -563,12 +579,93 @@ func TestMediaFetchesTheRelease(t *testing.T) {
 	f.settings["release"] = server.URL + "/ArcaOS.release"
 	f.settings["address"], f.settings["gateway"], f.settings["card"] = "192.0.2.4/24", "192.0.2.1", "02:00:00:00:00:01"
 	require.NoError(t, f.upgrade(), f.screen)
-	require.Equal(t, 2, requests)
+	require.Equal(t, []string{"", "bytes=1000-", "bytes=3000-"}, ranges)
 	require.Equal(t, []string{versionA + ".efi", versionB + "+3-0.efi"}, f.images())
 
 	network, err := os.ReadFile(filepath.Join(f.dir, "run/network/05-arca-upgrade.network"))
 	require.NoError(t, err)
 	require.Equal(t, "[Match]\nMACAddress=02:00:00:00:00:01\n\n[Network]\nAddress=192.0.2.4/24\nGateway=192.0.2.1\n", string(network))
+}
+
+// A virtual CD can go away and come back as another device. Once the release is checked, it is not needed any more.
+func TestMediaOutlivesItsMedium(t *testing.T) {
+	t.Parallel()
+
+	f := newMediaFixture(t)
+	stream := f.release.stream(f.key)
+	starts := []int64{}
+	closed := filepath.Join(f.dir, "closed")
+	f.media.openMedium = func(_ string, offset int64) (io.ReadCloser, error) {
+		starts = append(starts, offset)
+		if len(starts) == 2 {
+			return nil, os.ErrNotExist
+		}
+
+		require.NoError(t, os.RemoveAll(closed))
+
+		rest := io.Reader(bytes.NewReader(stream[offset:]))
+		if len(starts) == 1 {
+			rest = io.MultiReader(io.LimitReader(rest, 2000), iotest.ErrReader(syscall.EIO))
+		}
+
+		return struct {
+			io.Reader
+			io.Closer
+		}{rest, closer(func() { f.put(closed, "") })}, nil
+	}
+	f.writer("[ -e " + closed + " ] || exit 9")
+
+	require.NoError(t, f.upgrade(), f.screen)
+	require.Equal(t, []int64{0, 2000, 2000}, starts)
+}
+
+// closer runs a function when a reader is closed.
+type closer func()
+
+func (c closer) Close() error {
+	c()
+
+	return nil
+}
+
+// An owner of a remote server may never see the screen, so its text is also on the boot partition.
+func TestMediaLeavesItsReport(t *testing.T) {
+	t.Parallel()
+
+	f := newMediaFixture(t)
+	report := filepath.Join(f.dir, "volume/arca-upgrade.txt")
+	f.settings["start"] = "check"
+	require.NoError(t, f.upgrade(), f.screen)
+	f.media.report()
+
+	text, err := os.ReadFile(report)
+	require.NoError(t, err)
+	require.Contains(t, string(text), "Only a check was asked for.")
+	require.Empty(t, f.media.mounted)
+
+	f.settings["start"], f.settings["channel"] = "auto", "testing"
+	err = f.upgrade()
+	require.Error(t, err)
+	f.media.sayf("STOPPED: %v.", err)
+	f.media.report()
+
+	text, err = os.ReadFile(report)
+	require.NoError(t, err)
+	require.Contains(t, string(text), "STOPPED: ")
+	require.Equal(t, []string{versionA + ".efi"}, f.images())
+
+	// A damaged volume is not written to.
+	require.NoError(t, os.Remove(report))
+	f.script(f.media.fsck, "exit 4")
+	f.media.report()
+	require.NoFileExists(t, report)
+
+	// Without a disk that was recognized there is no place for it.
+	f = newMediaFixture(t)
+	f.settings["disk"] = "/dev/disk/by-id/another"
+	require.Error(t, f.upgrade())
+	f.media.report()
+	require.NoFileExists(t, filepath.Join(f.dir, "volume/arca-upgrade.txt"))
 }
 
 func TestMediaRunsOnlyWithItsSettings(t *testing.T) {

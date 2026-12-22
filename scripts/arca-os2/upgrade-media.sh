@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Makes rescue media that bring an installed Arca OS 2 to a release and keep its data.
 # RELEASE_DIR is what release-assets.sh wrote for one version, or the same files downloaded from its release page.
-# Without a release= setting it writes arca-upgrade.iso, for a USB stick or a virtual CD. With one it writes
-# arca-upgrade.efi, for UEFI HTTP boot, and the release that the machine fetches from that address.
+# It writes arca-upgrade.iso, for a USB stick or a virtual CD, with the whole release on it. With a release= setting that
+# file stays small, for a slow virtual CD: the machine fetches the release from that address. Then it also writes the
+# release to serve there, and arca-upgrade.efi for firmware that starts from an address itself.
 set -euo pipefail
 umask 022
 
@@ -68,24 +69,9 @@ trap 'rm -rf -- "$work"' EXIT
 gzip -dc "$boot" >"$work/boot.efi"
 printf '%s\n' "$settings" >"$work/arca-upgrade.cred"
 
-if [[ $net ]]; then
-    # A network start has no folder beside the boot image, so the settings go into it.
-    mkdir -p "$work/initrd/.extra/credentials"
-    cp "$work/arca-upgrade.cred" "$work/initrd/.extra/credentials/"
-    (cd "$work/initrd" && find .extra | LC_ALL=C sort | cpio --quiet -o -H newc -R 0:0) >"$work/settings.cpio"
-    python3 "$here/uki-settings.py" "$work/boot.efi" "$work/settings.cpio" "$out/arca-upgrade.efi"
-    printf '%s\n' "$out: serve ArcaOS_$version.release at the address in release=, and start arca-upgrade.efi by UEFI HTTP."
-    if jq -e '.origin | endswith("/required")' "$meta" >/dev/null; then
-        printf '%s\n' 'This release is for Secure Boot, and the settings broke the signature of arca-upgrade.efi. Sign it again:' \
-            "  sbsign --key KEY --cert CERT --output $out/arca-upgrade.efi $out/arca-upgrade.efi" \
-            'Without the key, use the USB stick or the CD: they keep the signed boot image as it is.'
-    fi
-    exit
-fi
-
 iso=$out/arca-upgrade.iso tree=$work/tree/arca-upgrade efi=$work/tree/arca-upgrade/efi.img
 mkdir -p "$tree"
-mv "$stream" "$tree/"
+[[ $net ]] || mv "$stream" "$tree/"
 sectors=$((($(stat -c %s "$work/boot.efi") / 1048576 + 8) * 2048))
 truncate -s $((sectors * 512)) "$efi"
 mformat -i "$efi" -F -T "$sectors" -h 16 -s 32 ::
@@ -100,3 +86,16 @@ start=$(isoinfo -R -l -i "$iso" | sed -n 's/^.*\[ *\([0-9]*\) [0-9]*\] *efi\.img
 printf 'label: dos\nstart=%s, size=%s, type=ef, bootable\n' $((start * 4)) "$sectors" | sfdisk --quiet --no-reread --wipe never "$iso"
 cmp <(tail -c +$((start * 2048 + 1)) "$iso" | head -c $((sectors * 512))) "$efi" || die 'the USB partition misses the EFI image'
 printf '%s\n' "$iso: write it to a USB stick, or give it to the server as a virtual CD."
+[[ $net ]] || exit 0
+
+# An address has no folder beside the boot image, so the settings go into it.
+mkdir -p "$work/initrd/.extra/credentials"
+cp "$work/arca-upgrade.cred" "$work/initrd/.extra/credentials/"
+(cd "$work/initrd" && find .extra | LC_ALL=C sort | cpio --quiet -o -H newc -R 0:0) >"$work/settings.cpio"
+python3 "$here/uki-settings.py" "$work/boot.efi" "$work/settings.cpio" "$out/arca-upgrade.efi"
+printf '%s\n' "$stream: serve it at the address in release=." "$out/arca-upgrade.efi: for a start by UEFI HTTP from its own address."
+if jq -e '.origin | endswith("/required")' "$meta" >/dev/null; then
+    printf '%s\n' 'This release is for Secure Boot, and the settings broke the signature of arca-upgrade.efi. Sign it again:' \
+        "  sbsign --key KEY --cert CERT --output $out/arca-upgrade.efi $out/arca-upgrade.efi" \
+        'Without the key, use the ISO: it keeps the signed boot image as it is.'
+fi

@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // The boot loader puts the settings beside the boot image of the medium here, which happens on no installed disk.
@@ -36,16 +38,20 @@ type media struct {
 	udevadm      string
 	screen       io.Writer
 	answers      chan string
-	// volumes lists the devices that can hold the release, less those of a disk.
-	volumes func(disk string) []string
-	mount   func(kind string, source string, target string, write bool) error
-	unmount func(target string) error
+	// volumes lists the devices that can hold the release, less those of a disk. openMedium opens the release on them.
+	volumes    func(disk string) []string
+	openMedium func(version string, offset int64) (io.ReadCloser, error)
+	mount      func(kind string, source string, target string, write bool) error
+	unmount    func(target string) error
 	// How long the list of disks must stay the same, how long to look for a disk or a server, and the time to stop.
 	settleFor time.Duration
 	giveUp    time.Duration
 	countdown time.Duration
 
 	mounted []string
+	// node is the boot partition of the disk, once it was recognized. told is what the screen has shown.
+	node string
+	told bytes.Buffer
 }
 
 func installedMedia() *media {
@@ -55,7 +61,7 @@ func installedMedia() *media {
 		screen: screens{"/dev/console", "/dev/tty0"}, answers: make(chan string),
 		mount: mountVolume, unmount: unmountVolume, settleFor: 10 * time.Second, giveUp: 3 * time.Minute, countdown: 10 * time.Second,
 	}
-	m.volumes = m.removable
+	m.volumes, m.openMedium = m.removable, m.fromMedium
 
 	return m
 }
@@ -76,7 +82,32 @@ func (s screens) Write(text []byte) (int, error) {
 }
 
 func (m *media) sayf(format string, args ...any) {
-	_, _ = fmt.Fprintf(m.screen, format+"\n", args...)
+	_, _ = fmt.Fprintf(io.MultiWriter(m.screen, &m.told), format+"\n", args...)
+}
+
+// quiet keeps the screen for this program. Kernel, audit and unit messages would push the result away.
+func quiet() {
+	const hideUnits = unix.Signal(34 + 21) // SIGRTMIN+21, see systemd(1).
+
+	_ = os.WriteFile("/proc/sys/kernel/printk", []byte("1"), 0)
+	_ = unix.Kill(1, hideUnits)
+}
+
+// report leaves what the screen shows on the boot partition too, for an owner who was not there to see it.
+func (m *media) report() {
+	if m.node == "" {
+		return
+	}
+
+	err := m.reopen()
+	if err == nil {
+		err = m.replace(filepath.Join(m.boot, "arca-upgrade.txt"), m.told.Bytes())
+	}
+
+	err = errors.Join(err, m.close())
+	if err == nil {
+		m.sayf("This text is also in arca-upgrade.txt on the boot partition.")
+	}
 }
 
 // start runs once per start of the medium and always ends in a restart, since nobody may be there to press a key.
@@ -92,6 +123,7 @@ func (m *media) start() int {
 		go listen(console, m.answers)
 	}
 
+	quiet()
 	m.sayf("\nARCA OS 2 UPGRADE\nNothing on the disks changes before all checks have passed.\n")
 
 	action, wait := "reboot", 30*time.Second
@@ -109,6 +141,8 @@ func (m *media) start() int {
 		wait = 2 * time.Minute
 	}
 
+	m.report()
+	m.eject()
 	m.sayf("Remove the medium. The machine does a %s in %s.", action, wait)
 	time.Sleep(wait)
 
@@ -302,9 +336,7 @@ func (m *media) upgrade() (err error) {
 		return err
 	}
 
-	m.ready = func(image string) error { return m.fits(s, want, sealed, image) }
-
-	err = m.receive(want)
+	err = m.receive(want, func(image string) error { return m.fits(s, want, sealed, image) })
 	if err != nil {
 		return err
 	}
@@ -454,7 +486,7 @@ func (m *media) arm(before *state, want mediaRequest) error {
 }
 
 // receive stages the release from the medium or from the server that the settings name.
-func (m *media) receive(want mediaRequest) error {
+func (m *media) receive(want mediaRequest, fits func(image string) error) error {
 	staging := filepath.Join(m.run, "staging")
 
 	err := m.attach("tmpfs", "tmpfs", staging, true)
@@ -463,61 +495,35 @@ func (m *media) receive(want mediaRequest) error {
 	}
 
 	m.staging = staging
+	in := &source{giveUp: m.giveUp, pause: m.pause, say: m.sayf}
 
-	if want.release == "" {
-		in, err := m.fromMedium(want.version)
+	in.open = func(offset int64) (io.ReadCloser, error) { return m.openMedium(want.version, offset) }
+	if want.release != "" {
+		in.open = func(offset int64) (io.ReadCloser, error) { return fetch(want.release, offset) }
+
+		m.sayf("Reading the release from %s.", want.release)
+
+		err = m.connect(want)
 		if err != nil {
 			return err
 		}
-
-		defer func() { _ = in.Close() }()
-
-		return m.stage(want.request, &progress{Reader: in, say: m.sayf})
 	}
 
-	err = m.connect(want)
-	if err != nil {
-		return err
+	// Everything is in memory before the first write, so the medium may go away from then on.
+	m.ready = func(image string) error {
+		_ = in.Close()
+
+		return fits(image)
 	}
 
-	for until := time.Now().Add(m.giveUp); ; time.Sleep(m.pause) {
-		in, err := fetch(want.release)
-		if err == nil {
-			err = m.stage(want.request, &progress{Reader: in, say: m.sayf})
-			_ = in.Close()
+	err = m.stage(want.request, in)
+	_ = in.Close()
 
-			// Only a transfer that broke off is worth another one.
-			var known *failure
-			if !errors.As(err, &known) || known.Kind != kindInput {
-				return err
-			}
-		}
-
-		if time.Now().After(until) {
-			return fail(kindInput, "the release could not be read from %s: %v", want.release, err)
-		}
-	}
-}
-
-// progress tells the screen that a slow medium is still being read.
-type progress struct {
-	io.Reader
-
-	say  func(format string, args ...any)
-	read int64
-}
-
-func (p *progress) Read(block []byte) (int, error) {
-	const step = 100 << 20
-
-	n, err := p.Reader.Read(block)
-	if (p.read+int64(n))/step > p.read/step {
-		p.say("Reading and checking the release: %d MiB", (p.read+int64(n))>>20)
+	if in.failed != nil {
+		return in.failed
 	}
 
-	p.read += int64(n)
-
-	return n, err
+	return err
 }
 
 // definitions points the writer at a disk that is not the one the system runs from.

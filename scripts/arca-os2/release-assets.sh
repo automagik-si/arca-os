@@ -17,6 +17,7 @@ jq -e --arg channel "$channel" '.channels | index($channel) != null' "$meta" >/d
     die "$version is not in the $channel channel"
 origin=$(jq -er .origin "$meta")
 [[ $origin =~ ^arca-os2/[a-z0-9-]+/[a-z0-9-]+$ ]] || die 'this is not an Arca OS 2 release'
+[[ -s $tree/$version/lifecycle.proof ]] || die 'nothing proves that installed machines can take this version: publish it with its lifecycle.proof'
 # The GPL asks for the sources of crun next to its binary.
 sources=$tree/$version/ArcaOS_$version.crun-source.tar
 [[ -s $sources ]] || die "the tree has no ${sources##*/}"

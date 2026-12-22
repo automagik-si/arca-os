@@ -269,6 +269,8 @@ func (m *media) open(disk string) (*state, error) {
 		return nil, fail(kindState, "the boot partition of %s cannot be read", disk)
 	}
 
+	m.node = table[0].Node
+
 	entries, err := m.entries()
 	if err != nil {
 		return nil, err
@@ -532,19 +534,14 @@ func (m *media) intact(s slot) error {
 
 // reopen repairs the boot partition after a power cut and mounts it for writing.
 func (m *media) reopen() error {
-	node := ""
-
-	table, err := m.table(m.read1(m.disk))
-	if err == nil {
-		node = table[0].Node
-		err = m.detach(m.boot)
+	if slices.Contains(m.mounted, m.boot) {
+		err := m.detach(m.boot)
+		if err != nil {
+			return err
+		}
 	}
 
-	if err != nil {
-		return err
-	}
-
-	err = command(m.fsck, "-a", node).Run()
+	err := command(m.fsck, "-a", m.node).Run()
 
 	// fsck.fat exits with 1 when it has repaired something.
 	var exit *exec.ExitError
@@ -552,7 +549,7 @@ func (m *media) reopen() error {
 		return fail(kindState, "the boot partition is damaged and cannot be repaired")
 	}
 
-	return m.attach("vfat", node, m.boot, true)
+	return m.attach("vfat", m.node, m.boot, true)
 }
 
 func (m *media) attach(kind string, source string, target string, write bool) error {

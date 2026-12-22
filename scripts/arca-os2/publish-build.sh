@@ -46,6 +46,15 @@ grep -qxE "update_(offline_)?ed25519_sha256=$signer" "$build/ca.info" ||
 crun_source=ArcaOS_$version.crun-source.tar
 [[ -s $build/$crun_source ]] && grep -Eq "^[0-9a-f]{64}  ${crun_source//./\\.}$" "$build/SHA256SUMS" ||
     die "the build has no $crun_source"
+# A machine is installed once, so nothing is published that the machines in use could not take, start and leave again.
+proof=$build/lifecycle.proof
+[[ -s $proof ]] && grep -qxF "sums=$(sha256sum <"$build/SHA256SUMS" | cut -d' ' -f1)" "$proof" ||
+    die 'the build has no lifecycle.proof of its own: run lifecycle-test.py first'
+profiles="$(sed -n 's/^encryption_profile=//p' "$build/ca.info") $(sed -n 's/^secure_boot_profile=//p' "$build/ca.info")"
+while read -r installed encryption secure sum; do
+    [[ "$encryption $secure" != "$profiles" ]] || grep -qxF "upgraded=$installed $sum" "$proof" ||
+        die "nothing proves that a machine installed with $installed can take this build and keep its data"
+done < <(grep -v '^#' "$repo/os2/installed-images")
 mkdir -p "$tree"
 exec 9>"$tree/.publish.lock"
 flock -n 9 || die 'another publisher owns this tree'
@@ -138,6 +147,7 @@ else
     check_published
 fi
 install -m0644 "$build/$crun_source" "$tree/$version/$crun_source"
+install -m0644 "$proof" "$tree/$version/lifecycle.proof"
 jq -e --arg version "$version" --arg channel "$channel" \
     '.updates | any(.version == $version and (.channels | index($channel)) != null)' "$tree/index.json" >/dev/null
 openssl pkey -in "$edkey" -pubout -out "$work/update.pub"

@@ -659,6 +659,9 @@ jq -n --arg sha256 "$(printf part | sha256sum | cut -d' ' -f1)" '{version: "2026
 expect_failure 'publish and sign the version first' "$here/release-assets.sh" "$tmp/release" 202601010001 testing "$tmp/assets"
 "$here/sign-metadata.sh" "$tmp/signing.key" "$tmp/signing.pub" "$release/update.json"
 expect_failure 'not in the stable channel' "$here/release-assets.sh" "$tmp/release" 202601010001 stable "$tmp/assets"
+expect_failure 'nothing proves that installed machines can take this version' \
+    "$here/release-assets.sh" "$tmp/release" 202601010001 testing "$tmp/assets"
+echo proof >"$release/lifecycle.proof"
 expect_failure 'the tree has no ArcaOS_202601010001.crun-source.tar' \
     "$here/release-assets.sh" "$tmp/release" 202601010001 testing "$tmp/assets"
 [[ ! -e $tmp/assets ]]
@@ -864,15 +867,30 @@ publish_build() {
     echo source >"$publish/build/ArcaOS_202601010001.crun-source.tar"
     (cd "$publish/build" && sha256sum ca.info ArcaOS_*.crun-source.tar >SHA256SUMS)
 }
+# What lifecycle-test.py writes after it has upgraded every image in use.
+publish_proof() {
+    printf 'sums=%s\n' "$(sha256sum <"$publish/build/SHA256SUMS" | cut -d' ' -f1)"
+    sed -n 's/^\([0-9]*\) tpm2 required \(.*\)$/upgraded=\1 \2/p' "$repo/os2/installed-images"
+}
 publish() { ARCA_TEST_CA_DIR=$publish/ca "$here/publish-build.sh" "$publish/build" "$publish/$1" testing "$tmp/signing.key"; }
 printf 'required\n' >"$publish/tree-required/.secure-boot-profile"
 printf '{}\n' >"$publish/tree-legacy/index.json"
 printf 'no-secure-boot-opt-in\n' >"$publish/tree-opt-in/.secure-boot-profile"
+publish_build required
+expect_failure 'the build has no lifecycle.proof of its own' publish tree-opt-in
+publish_proof >"$publish/build/lifecycle.proof"
+grep -q '^upgraded=' "$publish/build/lifecycle.proof"
+expect_failure 'this tree serves no-secure-boot-opt-in' publish tree-opt-in
+sed -i '$d' "$publish/build/lifecycle.proof"
+expect_failure 'nothing proves that a machine installed with' publish tree-opt-in
 publish_build no-secure-boot-opt-in
+expect_failure 'the build has no lifecycle.proof of its own' publish tree-required
+publish_proof >"$publish/build/lifecycle.proof"
 expect_failure 'this tree serves required Secure Boot images; publish no-secure-boot-opt-in builds' publish tree-required
 expect_failure 'this tree serves required Secure Boot images; publish no-secure-boot-opt-in builds' publish tree-legacy
 [[ $(cat "$publish/tree-legacy/.secure-boot-profile") == required ]]
 publish_build required
+publish_proof >"$publish/build/lifecycle.proof"
 expect_failure 'this tree serves no-secure-boot-opt-in Secure Boot images; publish required builds' publish tree-opt-in
 # A version is published only with the source of its crun, listed in the build's checksums.
 (cd "$publish/build" && sha256sum ca.info >SHA256SUMS)
@@ -902,6 +920,7 @@ publish_build required
 sed -i '/ed25519/d' "$publish/build/ca.info"
 printf 'update_ed25519_sha256=%s\nupdate_offline_ed25519_sha256=%s\n' "$(pin release)" "$(pin offline)" >>"$publish/build/ca.info"
 (cd "$publish/build" && sha256sum ca.info ArcaOS_*.crun-source.tar >SHA256SUMS)
+publish_proof >"$publish/build/lifecycle.proof"
 publish_as() { ARCA_TEST_CA_DIR=$publish/ca "$here/publish-build.sh" "$publish/build" "$publish/tree-opt-in" testing "$keys/$1.key"; }
 expect_failure 'Ed25519 signer does not match the image update trust' publish_as other
 for name in release offline; do expect_failure 'publish required builds to a separate tree' publish_as "$name"; done
