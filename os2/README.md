@@ -394,10 +394,13 @@ there with the verified `/usr` and replaces any that differ, for example after
 an update, a rollback or a change by anyone else. App images stay. The compare
 runs at boot only.
 
-If a copy fails, for example on a full volume, the bad file is already gone:
-Arca starts and answers, and microVMs fail to start until a boot succeeds. The
-health check then fails too, so a new version that has not been blessed rolls
-back.
+All copies are finished and checked before the first file is swapped, and each
+swap is one rename. If a copy fails, for example on a full volume, the current
+set stays complete. The health check then fails, so a new version that has not
+been blessed falls back to the version that this set belongs to. The previous
+version of each file stays beside it as `.<file>.old`, so going back needs no
+free space. The folder therefore holds two sets, as `/usr` has two slots. The
+unit gives up after two minutes, and Arca starts either way.
 
 The three files belong to root and are checked against the running version at
 every boot. This does not yet guarantee which kernel runs.

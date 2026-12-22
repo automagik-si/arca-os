@@ -204,6 +204,10 @@ assert config(fc_unit, "Unit")["Before"] == "arca.service"
 assert config(fc_unit, "Unit")["After"] == "systemd-tmpfiles-setup.service"
 assert "User" not in config(fc_unit, "Service") and config(fc_unit, "Service")["RemainAfterExit"] == "yes"
 assert "enable arca-fc-images.service" in preset
+# A disk that hangs must not keep Arca and the health check from starting, so the unit ends and nothing requires it.
+assert config(fc_unit, "Service")["TimeoutStartSec"] == "2min" and config(fc_unit, "Service")["TimeoutStopSec"] == "10s"
+assert not [path for path in units.rglob("*") if path.is_file() and re.search(
+    rf"^(Requires|Requisite|BindsTo|PartOf)=.*{re.escape(fc_unit.name)}", path.read_text(), re.M)]
 # An update keeps /etc, so nodes installed from an earlier image start the unit through the link in /usr.
 assert (units / "multi-user.target.wants" / fc_unit.name).readlink() == Path("..") / fc_unit.name
 usr = units.parents[2]
@@ -1128,6 +1132,28 @@ for path in /bin/nvidia-smi /bin/nvidia-ctk /share/nvidia/version; do
 done
 sed -i /nvidia_uvm/d "$tmp/modules.txt"
 expect_failure 'missing NVIDIA module nvidia_uvm' nvidia_audit none
+
+# The build audit must notice an image that lacks the microVM boot file unit or a part of it.
+sed -n '/^check_no_awk() {/,/^}/p; /^# MicroVMs start only from/,/^    die /p' "$here/audit-build.sh" >"$tmp/fc-audit"
+grep -Fq 'does not start arca-fc-images.service' "$tmp/fc-audit"
+mkdir "$tmp/fc-bin"
+cat >"$tmp/fc-bin/dump.erofs" <<'EOF'
+#!/bin/sh
+file=$FC_ROOT/${2#--path=/}
+[ "${file##*/lib/}" != "$FC_MISSING" ] || exit 0
+if [ -L "$file" ]; then readlink "$file"; else cat "$file"; fi
+EOF
+chmod +x "$tmp/fc-bin/dump.erofs"
+fc_audit() {
+    # shellcheck disable=SC2016
+    FC_ROOT=$repo/os2/mkosi.extra/usr FC_MISSING=$1 PATH="$tmp/fc-bin:$PATH" media=$repo/os2 usr=$tmp/usr.raw \
+        bash -euc 'die() { echo "$*" >&2; exit 1; }; . "$1"' _ "$tmp/fc-audit"
+}
+fc_audit none
+for file in arca-os2/fc-images arca-os2/firecracker.json systemd/system/arca-fc-images.service; do
+    expect_failure "lacks the expected usr/lib/$file" fc_audit "$file"
+done
+expect_failure 'does not start arca-fc-images.service' fc_audit systemd/system/multi-user.target.wants/arca-fc-images.service
 
 # The driver build refuses kernel files and downloads that do not match their checksums.
 mkdir -p "$tmp/nv-kernel" "$tmp/nv-cache" "$tmp/nv-src" "$tmp/nv-stage"

@@ -6,7 +6,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
 script=${ARCA_TEST_FC_IMAGES:-$repo/os2/mkosi.extra/usr/lib/arca-os2/fc-images}
 tmp=$(mktemp -d)
-trap 'chmod -R u+w "$tmp"; rm -rf "$tmp"' EXIT
+trap 'chmod -R u+w "$tmp"; python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$tmp"' EXIT
 src=$tmp/usr
 images=$tmp/engine/images
 files=(vmlinux workload.ext4 empty.ext4)
@@ -29,8 +29,30 @@ in_step() {
         rm -f "$tmp/engine/jails/link"
     done
     [[ $(cat "$app") == app ]] || fail "$1: the app image did not survive"
-    [[ $(find "$images" -mindepth 1 | wc -l) == 4 ]] || fail "$1: files were left behind"
+    # The previous version's files stay under a name that the helper refuses.
+    [[ $(find "$images" -mindepth 1 ! -name '.*.old' | wc -l) == 4 ]] || fail "$1: files were left behind"
 }
+image_is() { for file in "${files[@]}"; do printf 'version %s of %s\n' "$1" "$file" >"$src/$file"; done; }
+
+# These stand in for a full volume, a copy that comes out short, and a power cut before step CUT.
+real_path=$PATH
+mkdir "$tmp/bin"
+cat >"$tmp/bin/cp" <<'STUB'
+#!/bin/sh
+name=${0##*/}
+for target; do :; done
+step=$(($(cat "$STEPS") + 1))
+echo "$step" >"$STEPS"
+if [ "$step" = "${CUT:-}" ]; then kill -9 "$PPID"; exit 1; fi
+if [ "$name" = cp ]; then
+    case "$target" in ${NO_SPACE:-none}) echo half >"$target"; exit 1 ;; esac
+    if [ -n "${SHORT:-}" ]; then echo half >"$target"; exit 0; fi
+fi
+PATH=$REAL_PATH exec "$name" "$@"
+STUB
+chmod +x "$tmp/bin/cp"
+for tool in mv rm ln chmod sync; do ln -s cp "$tmp/bin/$tool"; done
+with_stubs() { echo 0 >"$tmp/steps"; STEPS=$tmp/steps REAL_PATH=$real_path PATH=$tmp/bin:$real_path "$@"; }
 
 mkdir -p "$src" "$images" "$tmp/engine/jails"
 for file in "${files[@]}"; do printf 'version 1 of %s\n' "$file" >"$src/$file"; done
@@ -46,7 +68,7 @@ sync_images
 
 # An update or a rollback changes the image; same size, so only the content tells.
 for version in 2 1; do
-    for file in "${files[@]}"; do printf 'version %s of %s\n' "$version" "$file" >"$src/$file"; done
+    image_is "$version"
     sync_images
     in_step "change to version $version"
 done
@@ -68,16 +90,69 @@ printf half >"$images/.empty.ext4.part"
 sync_images
 in_step 'writable kernel'
 
-# A copy that fails, as on a full volume, leaves no bad file for the helper to boot.
-mkdir "$tmp/bin"
-printf '%s\n' '#!/bin/sh' 'for target; do :; done' 'echo half >"$target"' 'exit 1' >"$tmp/bin/cp"
-chmod +x "$tmp/bin/cp"
-for file in "${files[@]}"; do chmod 0644 "$images/$file"; done
-printf 'altered\n' | tee "$images/vmlinux" >"$images/workload.ext4"
-PATH=$tmp/bin:$PATH refuses 'cannot install vmlinux'
-[[ $(ls -A "$images") == "${app##*/}" ]] || fail 'a failed copy left a boot file'
+# On a full volume, with a jail that still holds the old kernel, a failed update leaves the old set as it was.
+ln "$images/vmlinux" "$tmp/engine/jails/running"
+before=$(stat -c '%i %Y' "${files[@]/#/$images/}")
+for full in '*' '*workload*' '*empty*'; do
+    image_is 3
+    NO_SPACE=$full with_stubs refuses 'cannot install'
+    [[ $(stat -c '%i %Y' "${files[@]/#/$images/}") == "$before" ]] || fail 'a failed update changed the old set'
+    image_is 1
+    NO_SPACE='*' with_stubs sync_images || fail 'the old version did not come back on a full volume'
+    in_step 'fallback after a failed update'
+done
+image_is 3
+SHORT=1 with_stubs refuses 'cannot install'
+[[ $(stat -c '%i %Y' "${files[@]/#/$images/}") == "$before" ]] || fail 'a short copy was installed'
+
+# After a finished update the previous version comes back without a copy.
 sync_images
-in_step 'after a failed copy'
+in_step 'update to version 3'
+for version in 1 3 1; do
+    image_is "$version"
+    NO_SPACE='*' with_stubs sync_images || { cat "$tmp/log" >&2; fail "version $version needed space"; }
+    in_step "return to version $version on a full volume"
+done
+
+# A power cut before any step, of an update that copies and of a return that only renames.
+for update in copy rename; do
+    cut=0
+    while :; do
+        cut=$((cut + 1))
+        [[ $cut -lt 100 ]] || fail 'the update never finished'
+        next=3 space=none
+        if [[ $update == copy ]]; then next=1$cut; else space='*'; fi
+        image_is "$next"
+        if [[ $update == rename ]]; then
+            sync_images
+            image_is 1
+            sync_images
+            image_is 3
+        fi
+        # The shell reports the kill on stderr.
+        if { CUT=$cut NO_SPACE=$space with_stubs sync_images; } 2>/dev/null; then break; fi
+        [[ $(cat "$tmp/steps") == "$cut" ]] || { cat "$tmp/log" >&2; fail "$update: failed before the cut at step $cut"; }
+        image_is 1
+        NO_SPACE='*' with_stubs sync_images || { cat "$tmp/log" >&2; fail "$update: no fallback after a cut at step $cut"; }
+        in_step "$update cut at step $cut"
+    done
+    [[ $cut -gt 6 ]] || fail "$update: only $cut steps were cut"
+    in_step "$update finished"
+    image_is 1
+    sync_images
+done
+
+# A half copy from an earlier boot goes first, because it may hold the space that the new copy needs.
+printf half >"$images/.vmlinux.part"
+image_is 4
+NO_SPACE='*' with_stubs refuses 'cannot install'
+[[ -z $(find "$images" -name '*.part') ]] || fail 'a half copy was left'
+printf half >"$images/.vmlinux.part"
+CUT=2 with_stubs sync_images 2>/dev/null || :
+[[ ! -e $images/.vmlinux.part ]] || fail 'the old half copy was not removed first'
+image_is 1
+sync_images
+in_step 'half copy'
 
 settings /proc
 refuses 'are on different file systems'
