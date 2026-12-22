@@ -38,13 +38,15 @@ type machine struct {
 	link        []string
 	log         string
 	health      string
-	free        func(path string) (int64, error)
-	flush       func(path string) error
-	sync        func(node string) error
-	forget      func(file *os.File, start int64, size int64)
-	started     func() time.Time
-	knock       func(address string)
-	place       func(path string) int
+	// trouble says what is wrong with the boot partition since the start of the machine.
+	trouble string
+	free    func(path string) (int64, error)
+	flush   func(path string) error
+	sync    func(node string) error
+	forget  func(file *os.File, start int64, size int64)
+	started func() time.Time
+	knock   func(address string)
+	place   func(path string) int
 	// ready runs between the last check of a release and the first write.
 	ready func(image string) error
 	// How long a gateway may take to answer before a restart, how long a version on trial may take, and between two looks.
@@ -78,6 +80,7 @@ func installed() *machine {
 		link:     []string{"/usr/sbin/runuser", "-u", "arca", "--", "/usr/local/bin/arca", "link", "peers", "--config", "/etc/arca/node.json"},
 		health:   "/usr/lib/arca-os2/boot-ok",
 		log:      "/dev/kmsg",
+		trouble:  "/run/arca-os2/boot-trouble",
 		free:     freeSpace,
 		flush:    syncVolume,
 		sync:     syncDevice,
@@ -141,6 +144,7 @@ type state struct {
 	running  slot
 	inactive slot
 	entries  []entry
+	trouble  string
 }
 
 var (
@@ -337,6 +341,9 @@ func (m *machine) read() (*state, error) {
 	default:
 		return nil, fail(kindState, "cannot tell which slot is running")
 	}
+
+	trouble, _ := os.ReadFile(m.trouble)
+	s.trouble = string(trouble)
 
 	s.entries, err = m.entries()
 	if err != nil {

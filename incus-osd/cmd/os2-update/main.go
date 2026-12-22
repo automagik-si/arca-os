@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"time"
 )
 
 const usage = `Usage: os-update status
@@ -78,6 +79,22 @@ func main() {
 		_ = os.Setenv("PATH", "/usr/sbin:/usr/bin")
 
 		os.Exit(installedMedia().start())
+	}
+
+	// A unit calls this one before it mounts /boot.
+	if len(os.Args) == 2 && os.Args[1] == "check-boot" {
+		_ = os.Setenv("PATH", "/usr/sbin:/usr/bin")
+
+		err := installed().checkBoot(&bootVolume{
+			fsck: "/usr/sbin/fsck.fat", run: "/run/arca-os2/check-boot", node: "/dev/arca-os2-esp", mount: mountVolume, unmount: unmountVolume,
+		}, time.Minute)
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "arca-os2-update: %v\n", err)
+
+			os.Exit(1)
+		}
+
+		os.Exit(0)
 	}
 
 	os.Exit(start(installed(), os.Args[1:]))

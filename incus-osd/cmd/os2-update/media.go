@@ -26,45 +26,39 @@ const mediaSettings = "/.extra/credentials/arca-upgrade.cred"
 // writes with the code that a running machine uses, and only to the slot that is not in use and to the ESP.
 type media struct {
 	machine
+	bootVolume
 
 	settingsFile string
-	run          string
 	sys          string
 	dev          string
 	transfers    string
 	networks     string
 	veritysetup  string
-	fsck         string
 	udevadm      string
 	screen       io.Writer
 	answers      chan string
 	// volumes lists the devices that can hold the release, less those of a disk. openMedium opens the release on them.
 	volumes    func(disk string) []string
 	openMedium func(version string, offset int64) (io.ReadCloser, error)
-	mount      func(kind string, source string, target string, write bool) error
-	unmount    func(target string) error
 	// How long the list of disks must stay the same, how long to look for a disk or a server, and the time to stop.
 	settleFor time.Duration
 	giveUp    time.Duration
 	countdown time.Duration
 
-	mounted []string
-	// node is the boot partition of the disk, once it was recognized. told is what the screen has shown.
-	node string
-	told bytes.Buffer
-	// broken is set while the boot partition needs a repair, and kept has the digest of each file that starts this machine.
-	broken bool
-	kept   map[string]string
+	// told is what the screen has shown, and faults what the installed version lacks already.
+	told   bytes.Buffer
+	faults []string
 	// again is set when the disk already had this version, so a restart could lead back here for ever.
 	again bool
 }
 
 func installedMedia() *media {
 	m := &media{
-		machine: *installed(), settingsFile: mediaSettings, run: "/run/arca-os2/media", sys: "/sys", dev: "/dev", transfers: "/usr/lib/sysupdate.d", networks: "/run/systemd/network",
-		veritysetup: "/usr/sbin/veritysetup", fsck: "/usr/sbin/fsck.fat", udevadm: "/usr/bin/udevadm",
+		machine: *installed(), bootVolume: bootVolume{fsck: "/usr/sbin/fsck.fat", run: "/run/arca-os2/media", mount: mountVolume, unmount: unmountVolume},
+		settingsFile: mediaSettings, sys: "/sys", dev: "/dev", transfers: "/usr/lib/sysupdate.d", networks: "/run/systemd/network",
+		veritysetup: "/usr/sbin/veritysetup", udevadm: "/usr/bin/udevadm",
 		screen: screens{"/dev/console", "/dev/tty0"}, answers: make(chan string),
-		mount: mountVolume, unmount: unmountVolume, settleFor: 10 * time.Second, giveUp: 3 * time.Minute, countdown: 10 * time.Second,
+		settleFor: 10 * time.Second, giveUp: 3 * time.Minute, countdown: 10 * time.Second,
 	}
 	m.volumes, m.openMedium = m.removable, m.fromMedium
 
@@ -434,9 +428,18 @@ func (m *media) fits(before *state, want mediaRequest, image string) error {
 		return fail(kindMetadata, "the boot image of the release belongs to another /usr")
 	}
 
-	err = m.repair()
-	if err != nil {
-		return err
+	if m.broken {
+		m.sayf("Repairing the boot partition.")
+
+		err = m.detach(m.boot)
+		if err != nil {
+			return err
+		}
+
+		err = m.repair()
+		if err != nil {
+			return err
+		}
 	}
 
 	err = m.reopen(true)
@@ -444,7 +447,7 @@ func (m *media) fits(before *state, want mediaRequest, image string) error {
 		return err
 	}
 
-	if !m.unchanged(m.boot, before) {
+	if !m.unchanged(m.boot, before.version) {
 		return fail(kindState, "the boot files of the installed version %s are not what they were during the checks", before.version)
 	}
 
@@ -481,8 +484,7 @@ func (m *media) arm(before *state, want mediaRequest) error {
 		probes = append(probes, probe{Kind: "network"})
 	}
 
-	// The health checks of the installed version cannot run here, so nobody knows which of them fail already.
-	record, err := json.Marshal(trial{attempt: attempt{Version: want.version, Digest: want.digest}, Probes: probes, Faults: []string{unlisted}})
+	record, err := json.Marshal(trial{attempt: attempt{Version: want.version, Digest: want.digest}, Probes: probes, Faults: m.faults})
 	if err != nil {
 		return err
 	}
@@ -504,7 +506,7 @@ func (m *media) arm(before *state, want mediaRequest) error {
 		return err
 	}
 
-	if !m.unchanged(m.boot, before) {
+	if !m.unchanged(m.boot, before.version) {
 		return fail(kindInternal, "version %s is written and starts next, but the boot files of version %s were damaged on the way: there may be no way back", want.version, before.version)
 	}
 

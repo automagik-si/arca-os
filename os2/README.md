@@ -641,8 +641,8 @@ it. The media treat it by this rule:
 4. The partition itself is repaired last, after every other check has passed. The same files
    are compared again after that, and once more after the last write.
 
-An installed version checks the boot partition at each start too, so damage that the media
-left alone would be repaired there without this comparison.
+An installed version checks the boot partition at each start by the same rule, see
+[A damaged boot partition](#a-damaged-boot-partition).
 
 If the media stop because the installed boot image is damaged, and the machine still starts
 from its disk, update it through Arca instead. That writes a new boot image.
@@ -758,10 +758,32 @@ The name of a boot image says what systemd-boot does with it:
 | `+0` | A rollback set it aside. |
 
 FAT has no atomic rename. A cut in the middle can leave an empty file, or two names
-for one file. `arca-os2-esp-check.service` checks the ESP before it is mounted,
+for one file. `arca-os2-esp-check.service` checks the ESP before it is mounted
+(see [A damaged boot partition](#a-damaged-boot-partition)),
 systemd-boot skips an empty file, and every command of the helper first repairs the
 names it finds or refuses with a sentence that says what to do. This includes slot
 labels that a cut left half changed.
+
+### A damaged boot partition
+
+`arca-os2-esp-check.service` looks at the ESP at each start, before anything opens it. It
+changes nothing when it is intact or has only marks in its header, such as "not closed" after
+a power cut. Otherwise it tries the repair on a copy in `/var/lib/arca-os2`, and compares
+every boot loader and every boot image there with the ESP. Only if they are all the same does
+it repair the ESP itself. If not, if there is no room for the copy, or after one minute, it
+leaves the ESP alone, and the machine starts as before. Arca then says what is wrong and
+takes no update.
+
+To solve it, write the boot partition anew on the running machine, and restart. Keep the
+power on during this time, because in between the machine cannot start:
+
+```sh
+cp -a /boot /var/lib/arca-os2/boot-files && diff -r /boot/EFI /var/lib/arca-os2/boot-files/EFI && sync &&
+    umount /boot && mkfs.fat -F 32 -n ESP /dev/arca-os2-esp && mount /dev/arca-os2-esp /boot &&
+    cp -a /var/lib/arca-os2/boot-files/. /boot/ && sync && diff -r /boot/EFI /var/lib/arca-os2/boot-files/EFI && echo DONE
+```
+
+Restart only after `DONE`. Delete `/var/lib/arca-os2/boot-files` when the machine is back.
 
 ### The trial
 
@@ -780,10 +802,14 @@ perimeter, the Firecracker helper and the microVM boot files: right before the r
 fault that is on this list. Otherwise a machine with such a fault could never take the
 version that repairs it. A name keeps its meaning in every later version. If the list is
 not finished in 30 seconds, it ends with `unlisted`, which stands for every fault. A
-record without a list excuses nothing. The rescue media cannot run the checks of the
-installed version, so they write `unlisted`: a machine with an old fault takes its repair,
-and only Arca and the network decide whether the new version stays. Look at the health of
-the machine after such an upgrade.
+record without a list excuses nothing.
+
+The rescue media cannot run the checks of the installed version, so their list has only
+`perimeter`, which has no part in the virtual machines, and what they see on partition 10
+before the upgrade: `engine-mount` if it holds no XFS, and `engine-reflink` if that XFS
+cannot share blocks. They cannot look into an encrypted volume. A new version that lacks
+anything else that the virtual machines need goes back, also when the old one lacked it
+already: that has to be solved first.
 
 Arca's socket is the exception. It is always asked for, even where Arca did not answer
 before the restart, because it is the only way to the next update. If Arca answered

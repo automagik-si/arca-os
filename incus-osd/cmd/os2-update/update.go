@@ -225,6 +225,10 @@ func (s *state) accepts(want request, h *history) error {
 
 // settled refuses every update while the other slot is still needed.
 func (s *state) settled() error {
+	if s.trouble != "" {
+		return fail(kindState, "%s", s.trouble)
+	}
+
 	// Until the running version is confirmed, the other slot is what the machine falls back to.
 	current := s.entry(s.version)
 	if current == nil && s.previous() != "" {

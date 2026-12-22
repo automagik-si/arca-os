@@ -193,7 +193,10 @@ assert deadline["OnBootSec"] == "15min" and deadline["Unit"] == "arca-boot-fail-
 assert (units / "timers.target.wants/arca-boot-deadline.timer").readlink() == Path("../arca-boot-deadline.timer")
 for key in ("Wants", "After"):
     assert config(units / "boot.mount", "Unit")[key] == "arca-os2-esp-check.service"
-assert config(units / "arca-os2-esp-check.service", "Service")["ExecStart"] == "-/usr/sbin/fsck.fat -a /dev/arca-os2-esp"
+# Not fsck.fat -a: a repair can destroy the boot loader, so the helper tries it on a copy first. It never holds up a start.
+esp_check = config(units / "arca-os2-esp-check.service", "Service")
+assert esp_check["ExecStart"] == "-/usr/lib/arca-os2/os-update check-boot"
+assert esp_check["TimeoutStartSec"] == "90s" and esp_check["PrivateMounts"] == "yes"
 assert "boot-complete.target" in health["Before"].split()
 assert config(units / "arca-boot-ok.service", "Install")["WantedBy"] == "multi-user.target"
 # An update keeps /etc, so the link ships in /usr for nodes enabled before WantedBy existed.
