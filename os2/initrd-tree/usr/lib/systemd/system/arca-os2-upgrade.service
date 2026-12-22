@@ -1,0 +1,11 @@
+[Unit]
+Description=Upgrade the installed Arca OS 2 and keep its data
+Wants=systemd-modules-load.service
+After=basic.target systemd-udev-trigger.service systemd-modules-load.service
+# Nobody may be there to restart a machine whose upgrade ended in an unexpected way.
+FailureAction=reboot-force
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/arca-os2/os-update media
+TimeoutStartSec=infinity

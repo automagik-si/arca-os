@@ -1,0 +1,6 @@
+# The images that machines were installed with: VERSION ENCRYPTION_PROFILE SECURE_BOOT_PROFILE SHA256_OF_ITS_RAW_FILE
+# Every release must upgrade each of them with the data kept (lifecycle-test.py), so a line stays as long as one machine
+# that was installed with it exists. Add a line for every image that is given out, and keep the image.
+# "none ENCRYPTION_PROFILE SECURE_BOOT_PROFILE" says on purpose that no machine has these profiles yet.
+202612132210 no-tpm2-opt-in no-secure-boot-opt-in 163f7f826fa2b2d0e0bbf1a4f58dae5330cb6c2ca26d128537bf6044ad107e92
+202612132210 tpm2 required 2cdd2897d742c5257468111ee66b827f8c4c247898399ac0f16a3d7fa2646480

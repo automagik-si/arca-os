@@ -79,7 +79,9 @@ files=(usr/lib/arca-os2/provision usr/lib/arca-os2/security-mode usr/lib/arca-os
        usr/lib/arca-os2/mkfs/mkfs.xfs usr/lib/arca-os2/repart.d/30-root.conf
        usr/lib/modules-load.d/arca-os2.conf usr/lib/systemd/system/sysusr-usr.mount.d/arca-os2.conf
        usr/lib/arca-os2/boot-message usr/lib/arca-os2/emergency-diag "$diagnostics" "$emergency_link"
-       usr/bin/partx)
+       usr/bin/partx usr/lib/arca-os2/os-update usr/lib/systemd/system/arca-os2-upgrade.service
+       usr/lib/systemd/system-generators/arca-os2-upgrade usr/lib/systemd/systemd-{sysupdate,import,networkd}
+       usr/sbin/{sfdisk,fsck.fat,veritysetup} usr/lib/sysupdate.d/{10-usr,20-usr-verity,30-usr-verity-sig,90-uki}.transfer)
 case "$(cat "$media/initrd-tree/usr/lib/arca-os2/encryption-profile")" in
     tpm2) ! grep -qF repart-no-tpm2.d "$build/initrd-contents.txt" || die 'tpm2 image carries unencrypted layouts' ;;
     no-tpm2-opt-in) files+=("$opt_in") ;;
@@ -104,11 +106,15 @@ done
 helper=$media/mkosi.extra/usr/lib/arca-os2/os-update
 [[ -s $helper ]] || die 'the build has no os-update'
 dump.erofs --cat --path=/lib/arca-os2/os-update "$usr" | cmp -s - "$helper" || die 'EROFS /usr lacks the expected os-update'
+zstd -dc "$initrd" | cpio --quiet -i --to-stdout usr/lib/arca-os2/os-update ./usr/lib/arca-os2/os-update |
+    cmp -s - "$helper" || die 'UKI initrd lacks the expected os-update'
 keys=$media/mkosi.extra/usr/lib/arca-os2/update-keys
 [[ $(find "$keys" -maxdepth 1 -name '*.pub' -size 32c | wc -l) == 2 ]] || die 'the build needs exactly two update keys'
 while read -r key; do
     dump.erofs --cat --path="/lib/arca-os2/update-keys/$key" "$usr" | cmp -s - "$keys/$key" ||
         die "EROFS /usr lacks the update key $key"
+    zstd -dc "$initrd" | cpio --quiet -i --to-stdout "usr/lib/arca-os2/update-keys/$key" "./usr/lib/arca-os2/update-keys/$key" |
+        cmp -s - "$keys/$key" || die "UKI initrd lacks the update key $key"
 done < <(find "$keys" -name '*.pub' -printf '%P\n')
 # Older versions have published faults that a hostile image or container can use, the last one CVE-2026-133553.
 crun_minimum=1.32
@@ -177,7 +183,7 @@ done
 grep -qxF erofs "$build/initrd-modules.txt" || die 'UKI initrd lacks the erofs module for /usr'
 [[ $(zstd -dc "$initrd" | cpio --quiet -i --to-stdout usr/lib/modules-load.d/arca-os2.conf \
     ./usr/lib/modules-load.d/arca-os2.conf) == erofs ]] || die 'UKI initrd does not load erofs early'
-for name in secure-boot-profile encryption-profile; do
+for name in secure-boot-profile encryption-profile ca-mode; do
     expected=$(cat "$media/initrd-tree/usr/lib/arca-os2/$name") || die "cannot read the requested $name"
     [[ -n $expected ]] || die "empty requested $name"
     actual=$(initrd_file "$name") || die "cannot read $name from the UKI initrd"
@@ -185,6 +191,8 @@ for name in secure-boot-profile encryption-profile; do
     actual=$(dump.erofs --cat --path="/lib/arca-os2/$name" "$usr") || die "cannot read $name from the EROFS /usr"
     [[ $actual == "$expected" ]] || die "EROFS /usr carries a different $name"
 done
+[[ $(PYTHONDONTWRITEBYTECODE=1 python3 "$here/uki-ca-mode.py" "$build/$prefix.efi") == "$(cat "$media/initrd-tree/usr/lib/arca-os2/ca-mode")" ]] ||
+    die 'the boot image does not say which keys it was built with, so nobody could make rescue media from it'
 secure=$(cat "$media/initrd-tree/usr/lib/arca-os2/secure-boot-profile")
 grep -qxF "secure_boot_profile=$secure" "$build/profiles.info" || die '/usr carries a different Secure Boot profile'
 case "$secure" in

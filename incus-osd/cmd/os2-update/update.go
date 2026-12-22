@@ -80,6 +80,10 @@ func (m *machine) stage(want request, in io.Reader) error {
 	}
 
 	err = m.opens(s, image)
+	if err == nil && m.ready != nil {
+		err = m.ready(image)
+	}
+
 	if err != nil {
 		return err
 	}
@@ -221,6 +225,10 @@ func (s *state) accepts(want request, h *history) error {
 
 // settled refuses every update while the other slot is still needed.
 func (s *state) settled() error {
+	if s.trouble != "" {
+		return fail(kindState, "%s", s.trouble)
+	}
+
 	// Until the running version is confirmed, the other slot is what the machine falls back to.
 	current := s.entry(s.version)
 	if current == nil && s.previous() != "" {
@@ -269,6 +277,10 @@ func (m *machine) write(s *state, h *history) error {
 
 	// systemd-sysupdate writes the three partitions, then the boot image with no tries, so nothing starts it yet.
 	writer := command(m.sysupdate, "update", version)
+	if m.definitions != "" {
+		writer.Args = append(writer.Args, "--definitions="+m.definitions)
+	}
+
 	writer.Stdout = os.Stderr
 	writer.Stderr = os.Stderr
 	writer.ExtraFiles = []*os.File{m.held}
@@ -477,6 +489,11 @@ func (m *machine) restart(version string) error {
 	s, err := m.read()
 	if err != nil {
 		return err
+	}
+
+	// From here on a boot image can go, and with it blocks that another one shares. A way back and a confirmation only rename.
+	if s.trouble != "" {
+		return fail(kindState, "%s", s.trouble)
 	}
 
 	h := m.history(s)
