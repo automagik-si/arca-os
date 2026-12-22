@@ -196,7 +196,7 @@ assert watchdog["RuntimeWatchdogSec"] == "60s" and watchdog["RebootWatchdogSec"]
 fc = json.loads((units.parents[1] / "arca-os2/firecracker.json").read_text())
 engine_mount = config(units / r"var-lib-arca\x2dengine.mount", "Mount")["Where"]
 assert [Path(fc[key]).parent for key in ("images", "jails", "store")] == [Path(engine_mount)] * 3, fc
-# Only root may write the folder: Arca reads it through its group and must not replace the kernel.
+# Only root may write the folder; Arca reads it through its group.
 assert [line for line in tmpfiles if line.split()[1] == fc["images"]] == [f"d {fc['images']} 0750 root arca -"]
 fc_unit = units / "arca-fc-images.service"
 assert config(fc_unit, "Unit")["RequiresMountsFor"] == engine_mount

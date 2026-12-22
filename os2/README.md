@@ -399,12 +399,8 @@ Arca starts and answers, and microVMs fail to start until a boot succeeds. The
 health check then fails too, so a new version that has not been blessed rolls
 back.
 
-Only root may write the folder. Arca reaches it through the helper, which
-writes app images under names of the form `<sha256>.v<number>.erofs` or
-`.squashfs`, so Arca cannot replace the three files. The helper does not check
-the content of an app image and accepts any file of the folder as a kernel or
-root file. A compromised Arca could therefore boot a microVM from a kernel of
-its own. That microVM runs in the same jail as every other.
+The three files belong to root and are checked against the running version at
+every boot. This does not yet guarantee which kernel runs.
 
 ## Storage and the Layer 1 perimeter
 
