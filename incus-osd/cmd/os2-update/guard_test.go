@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -19,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lxc/incus-os/incus-osd/internal/arca/petest"
+	osutil "github.com/lxc/incus-os/incus-osd/internal/util"
 )
 
 // TestMain lets a test run this helper as a process of its own, against its own machine.
@@ -91,7 +93,7 @@ func TestStageComparesTheDiskWithWhatItWas(t *testing.T) {
 	for name, change := range map[string]string{
 		"the running slot was renumbered": "sfdisk --quiet --part-uuid @disk@ 4 11111111-1111-1111-1111-111111111111",
 		"the state partition was renamed": "sfdisk --quiet --part-label @disk@ 9 other",
-		"the state partition is gone":     "sfdisk --quiet --delete @disk@ 9",
+		"the last partition is gone":      "sfdisk --quiet --delete @disk@ 10",
 		"the engine changed its type":     "sfdisk --quiet --part-type @disk@ 10 4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709",
 		"there is no boot image":          "rm @esp@/ArcaOS_" + versionB + "+0-0.efi",
 		"the boot image is empty":         ": >@esp@/ArcaOS_" + versionB + "+0-0.efi",
@@ -188,6 +190,9 @@ func TestEitherKeyOfTheImageSignsUntilAReleaseRetiresOne(t *testing.T) {
 
 	f.healthy()
 
+	require.NoError(t, f.stage(versionB))
+	require.NoError(t, os.Remove(f.file(versionB+"+0-0.efi")))
+
 	f.key = offline
 	require.NoError(t, f.stage(versionB))
 
@@ -234,13 +239,18 @@ func (f *fixture) firmware(secure byte, allowed []byte, denied []byte) {
 		f.put(filepath.Join(f.efivars, name+"-"+vendor), string(append([]byte{7, 0, 0, 0}, value...)))
 	}
 
-	list := func(cert []byte) []byte {
-		if cert == nil {
+	list := func(entry []byte) []byte {
+		if entry == nil {
 			return nil
 		}
 
+		kind := signature.CERT_X509_GUID
+		if len(entry) == sha256.Size {
+			kind = signature.CERT_SHA256_GUID
+		}
+
 		database := signature.NewSignatureDatabase()
-		require.NoError(f.t, database.Append(signature.CERT_X509_GUID, util.EFIGUID{}, cert))
+		require.NoError(f.t, database.Append(kind, util.EFIGUID{}, entry))
 
 		return database.Bytes()
 	}
@@ -258,6 +268,9 @@ func TestABootImageThatTheFirmwareWouldRefuseIsNotStaged(t *testing.T) {
 	changed := bytes.Clone(image)
 	changed[0x210] ^= 1
 
+	parsed, err := osutil.ParseAuthenticode(bytes.NewReader(image))
+	require.NoError(t, err)
+
 	for name, test := range map[string]struct {
 		image   []byte
 		secure  byte
@@ -268,6 +281,7 @@ func TestABootImageThatTheFirmwareWouldRefuseIsNotStaged(t *testing.T) {
 		"signed by a key of the firmware": {image: image, secure: 1, allowed: cert.Raw},
 		"signed by another key":           {image: image, secure: 1, allowed: other.Raw, refused: true},
 		"signed by a revoked key":         {image: image, secure: 1, allowed: cert.Raw, denied: cert.Raw, refused: true},
+		"a revoked image":                 {image: image, secure: 1, allowed: cert.Raw, denied: parsed.Hash(crypto.SHA256), refused: true},
 		"changed after signing":           {image: changed, secure: 1, allowed: cert.Raw, refused: true},
 		"not signed":                      {image: petest.Unsigned(), secure: 1, allowed: cert.Raw, refused: true},
 		"without Secure Boot":             {image: petest.Unsigned(), allowed: cert.Raw},
@@ -309,4 +323,17 @@ func TestAnErrorIsOneLineOfJSON(t *testing.T) {
 	require.NoError(t, json.Unmarshal(out, &answer))
 	require.Equal(t, kindInput, answer["error"])
 	require.Contains(t, answer["message"], "Usage")
+
+	for _, args := range [][]string{
+		{},
+		{"install"},
+		{"status", versionB},
+		{"reboot", "../" + versionB},
+		{"rollback", "1"},
+		{"stage", versionB, "../stable", newRelease(versionB).digest()},
+		{"stage", versionB, "stable", "0"},
+	} {
+		_, err = f.run(nil, args...)
+		f.refused(kindInput, err)
+	}
 }

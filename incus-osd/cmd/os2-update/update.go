@@ -219,14 +219,14 @@ func (m *machine) write(s *state, h *history) error {
 // were told apart without them, so every name that differs is set again.
 func (m *machine) relabel(s *state) error {
 	for index, p := range s.running.partitions() {
-		err := relabel(s.disk, p, "ArcaOS_"+s.version+slotSuffixes[index])
+		err := m.label(s.disk, p, "ArcaOS_"+s.version+slotSuffixes[index])
 		if err != nil {
 			return err
 		}
 	}
 
 	for _, p := range s.inactive.partitions() {
-		err := relabel(s.disk, p, "_empty")
+		err := m.label(s.disk, p, "_empty")
 		if err != nil {
 			return err
 		}
@@ -381,12 +381,12 @@ func (m *machine) dropBootImages(s *state) error {
 	return m.flush(m.esp)
 }
 
-func relabel(disk string, p partition, label string) error {
-	if p.Name == label {
+func (m *machine) label(disk string, p partition, name string) error {
+	if p.Name == name {
 		return nil
 	}
 
-	out, err := command("sfdisk", "--no-reread", "--no-tell-kernel", "--part-label", disk, strconv.Itoa(p.number), label).CombinedOutput()
+	out, err := command(m.sfdisk, "--no-reread", "--no-tell-kernel", "--part-label", disk, strconv.Itoa(p.number), name).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("cannot label partition %d: %w: %s", p.number, err, strings.TrimSpace(string(out)))
 	}
@@ -527,9 +527,9 @@ func (m *machine) settle(s *state, version string, name string) error {
 		}
 
 		path := filepath.Join(m.esp, file.Name())
-		shared := place(path)
+		shared := m.place(path)
 
-		if shared > 0 && shared == place(filepath.Join(m.esp, keep.file)) {
+		if shared > 0 && shared == m.place(filepath.Join(m.esp, keep.file)) {
 			return fail(kindState, "the boot partition is damaged: restart the machine, which repairs it, and try again")
 		}
 

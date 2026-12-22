@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func (f *fixture) label(number int, label string) {
+func (f *fixture) name(number int, label string) {
 	f.t.Helper()
 	require.NoError(f.t, command("sfdisk", "--part-label", f.image(), strconv.Itoa(number), label).Run())
 }
@@ -45,7 +45,7 @@ func TestAnInterruptedRenameIsFinishedByTheNextUpdate(t *testing.T) {
 			before := f.digests()
 
 			for i, label := range []string{current, current + "-verity", current + "-verity-sig", "_empty", "_empty", "_empty"}[:done] {
-				f.label(i+2, label)
+				f.name(i+2, label)
 			}
 
 			require.NoError(t, f.stage(versionB))
@@ -60,4 +60,18 @@ func TestAnInterruptedRenameIsFinishedByTheNextUpdate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The writer goes by the labels, so it must not start on a disk that kept the old ones.
+func TestTheWriterDoesNotStartWithoutItsLabels(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	before := f.digests()
+	f.sfdisk = filepath.Join(f.dir, "sfdisk")
+	f.script(f.sfdisk, `case "$*" in *--part-label*) ;; *) exec /usr/sbin/sfdisk "$@" ;; esac`)
+	f.refused(kindInternal, f.stage(versionB))
+	require.NoFileExists(t, f.calls)
+	require.Equal(t, before, f.digests())
+	require.Equal(t, []string{versionA + ".efi"}, f.images())
 }

@@ -389,6 +389,20 @@ func TestARenameThatWasCutIsRepaired(t *testing.T) {
 	}
 }
 
+// Two names with the same blocks are for the check at the next start: removing one here would free the blocks of the other.
+func TestTwoNamesOfOneBootImageAreLeftToTheBootCheck(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.place = func(string) int { return 7 }
+	f.put(f.file(versionA+"+3-0.efi"), "boot image "+versionA)
+
+	_, err := f.run(nil, "confirm")
+	f.refused(kindState, err)
+	require.ErrorContains(t, err, "restart the machine")
+	require.Equal(t, []string{versionA + "+3-0.efi", versionA + ".efi"}, f.images())
+}
+
 func TestALostBootImageDoesNotEndUpdates(t *testing.T) {
 	t.Parallel()
 
@@ -422,6 +436,18 @@ func TestUnreadableRecordsDoNotEndUpdates(t *testing.T) {
 	f.put(f.historyFile(), `{"confirmed":`)
 	f.healthy()
 	require.Equal(t, versionA, f.status()["confirmed"])
+
+	// A cut leaves the old record or the new one, so the old one is never written to.
+	record, err := os.ReadFile(f.historyFile())
+	require.NoError(t, err)
+	require.NoError(t, os.Link(f.historyFile(), filepath.Join(f.dir, "old")))
+	require.NoError(t, f.stage(versionB))
+
+	old, err := os.ReadFile(filepath.Join(f.dir, "old"))
+	require.NoError(t, err)
+	require.Equal(t, string(record), string(old))
+	require.NoError(t, os.Remove(f.file(versionB+"+0-0.efi")))
+
 	f.put(f.historyFile(), "")
 	require.NoError(t, f.stage(versionB))
 
@@ -429,7 +455,7 @@ func TestUnreadableRecordsDoNotEndUpdates(t *testing.T) {
 	f.put(f.historyFile(), "")
 	require.Nil(t, f.status()["pending"])
 
-	_, err := f.run(nil, "reboot", versionB)
+	_, err = f.run(nil, "reboot", versionB)
 	f.refused(kindState, err)
 	require.NoError(t, f.stage(versionB))
 	require.Equal(t, versionB, f.status()["pending"])

@@ -41,7 +41,7 @@ func (m *machine) keys(h *history) ([][]byte, error) {
 		return nil, fail(kindState, "this image has no update key")
 	}
 
-	kept := without(image, append(m.retiredKeys(), h.Retired...))
+	kept := without(image, h.Retired)
 	if len(kept) == 0 {
 		return image, nil
 	}

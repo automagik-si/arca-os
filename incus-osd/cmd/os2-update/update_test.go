@@ -81,9 +81,9 @@ func testMachine(root string) *machine {
 
 	return &machine{
 		image: path("image"), osRelease: path("os-release"), cmdline: path("cmdline"), disk: path("disk"), boot: path("boot"), esp: path("esp"),
-		efivars: path("efivars"), loader: path("loader.conf"), staging: path("staging"), lock: path("lock"), sysupdate: path("sysupdate"), systemctl: path("systemctl"),
+		efivars: path("efivars"), loader: path("loader.conf"), staging: path("staging"), lock: path("lock"), sysupdate: path("sysupdate"), systemctl: path("systemctl"), sfdisk: "/usr/sbin/sfdisk",
 		records: path("records"), ip: path("ip"), nft: path("nft"), link: []string{path("link")},
-		free: func(string) (int64, error) { return 1 << 40, nil }, flush: syncVolume, started: bootTime, knock: func(string) {},
+		free: func(string) (int64, error) { return 1 << 40, nil }, flush: syncVolume, started: bootTime, knock: func(string) {}, place: place,
 		limit: 20 * time.Millisecond, pause: time.Millisecond,
 	}
 }
@@ -92,7 +92,7 @@ func testMachine(root string) *machine {
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 
-	_, err := exec.LookPath("sfdisk")
+	_, err := exec.LookPath("/usr/sbin/sfdisk")
 	if err != nil {
 		t.Skip("sfdisk is not installed")
 	}
@@ -458,14 +458,12 @@ func TestStageRefusesWhatItCannotTrust(t *testing.T) {
 
 			return s[:len(s)-100]
 		}},
-		"cut metadata":     {kind: kindInput, stream: func(r *release, key ed25519.PrivateKey) []byte { return r.stream(key)[:200] }},
-		"nothing":          {kind: kindInput, stream: func(*release, ed25519.PrivateKey) []byte { return nil }},
-		"endless metadata": {kind: kindMetadata, stream: func(*release, ed25519.PrivateKey) []byte { return bytes.Repeat([]byte{0xff}, 100) }},
-		"older version":    {kind: kindVersion, version: "202512310000"},
-		"running version":  {kind: kindVersion, version: versionA},
-		"older version under a newer name": {kind: kindVersion, version: versionB, stream: func(_ *release, key ed25519.PrivateKey) []byte {
-			return newRelease("202512310000").stream(key)
-		}},
+		"cut metadata":                        {kind: kindInput, stream: func(r *release, key ed25519.PrivateKey) []byte { return r.stream(key)[:200] }},
+		"nothing":                             {kind: kindInput, stream: func(*release, ed25519.PrivateKey) []byte { return nil }},
+		"endless metadata":                    {kind: kindMetadata, stream: func(*release, ed25519.PrivateKey) []byte { return bytes.Repeat([]byte{0xff}, 100) }},
+		"older version":                       {kind: kindVersion, version: "202512310000"},
+		"running version":                     {kind: kindVersion, version: versionA},
+		"older version under a newer name":    {kind: kindVersion, change: func(r *release) { r.update.Version = "202512310000" }},
 		"another profile":                     {kind: kindMetadata, change: func(r *release) { r.update.Origin = "arca-os2/no-tpm2-opt-in/required" }},
 		"an OS 1 tree":                        {kind: kindMetadata, change: func(r *release) { r.update.Origin = "arca-os" }},
 		"another channel":                     {kind: kindMetadata, change: func(r *release) { r.update.Channels = []string{"testing"} }},
@@ -474,7 +472,7 @@ func TestStageRefusesWhatItCannotTrust(t *testing.T) {
 			r.update.Files[0].Size = maxUKI + gzipOverhead + 1
 		}},
 		"a missing part":  {kind: kindMetadata, change: func(r *release) { r.update.Files = r.update.Files[1:] }},
-		"a part twice":    {kind: kindMetadata, change: func(r *release) { r.update.Files = append(r.update.Files, r.update.Files[0]) }},
+		"a part twice":    {kind: kindMetadata, change: func(r *release) { r.update.Files[3] = r.update.Files[0] }},
 		"a path":          {kind: kindMetadata, change: func(r *release) { r.update.Files[0].Filename = "x86_64/../../boot/x.efi.gz" }},
 		"a negative size": {kind: kindMetadata, change: func(r *release) { r.update.Files[0].Size = -1 }},
 		"more than the slot holds": {kind: kindMetadata, change: func(r *release) {

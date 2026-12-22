@@ -28,6 +28,7 @@ type machine struct {
 	records   string
 	lock      string
 	held      *os.File
+	sfdisk    string
 	sysupdate string
 	systemctl string
 	ip        string
@@ -37,6 +38,7 @@ type machine struct {
 	flush     func(path string) error
 	started   func() time.Time
 	knock     func(address string)
+	place     func(path string) int
 	// How long a gateway may take to answer before a restart, how long a version on trial may take, and between two looks.
 	patience time.Duration
 	limit    time.Duration
@@ -59,6 +61,7 @@ func installed() *machine {
 		staging:   "/var/lib/arca-os2/update",
 		records:   "/var/lib/arca-os2",
 		lock:      "/run/arca-os2/os-update.lock",
+		sfdisk:    "/usr/sbin/sfdisk",
 		sysupdate: "/usr/lib/systemd/systemd-sysupdate",
 		systemctl: "/usr/bin/systemctl",
 		ip:        "/usr/bin/ip",
@@ -69,6 +72,7 @@ func installed() *machine {
 		flush:    syncVolume,
 		started:  bootTime,
 		knock:    knock,
+		place:    place,
 		patience: 10 * time.Second,
 		limit:    3 * time.Minute,
 		pause:    2 * time.Second,
@@ -206,8 +210,8 @@ func (m *machine) origin() string {
 }
 
 // table reads the partition table from the disk itself, since udev's copy can be older than the last label change.
-func (*machine) table(disk string) ([]partition, error) {
-	out, err := command("sfdisk", "--json", disk).Output()
+func (m *machine) table(disk string) ([]partition, error) {
+	out, err := command(m.sfdisk, "--json", disk).Output()
 	if err != nil {
 		return nil, fail(kindState, "cannot read the partition table of the boot disk")
 	}
