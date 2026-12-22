@@ -171,7 +171,9 @@ case " \$* " in
         echo write >>"$tmp/writes"
         if [ -e "$tmp/stop-at" ] && [ "\$(wc -l <"$tmp/writes")" = "\$(cut -d' ' -f1 "$tmp/stop-at")" ]; then
             if grep -q short "$tmp/stop-at"; then exec $(command -v dd) "\$@" if=/dev/null; fi
-            if grep -q power "$tmp/stop-at"; then kill -9 "\$(cat "$tmp/run/pid")" "\$PPID"; fi
+            if grep -q power "$tmp/stop-at"; then
+                python3 -IS "$repo/scripts/arca-os2/test/signal-own.py" KILL "$tmp/provision" "\$(cat "$tmp/run/pid")"
+            fi
             exit 1
         fi ;;
 esac
