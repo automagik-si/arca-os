@@ -21,18 +21,30 @@ diagnostics() {
             -e '^Failed to (start (Provision and unlock the Arca OS system disk|Integrity Protection Setup for usr|Apply the Arca OS first-boot commissioning seed)|mount /sysusr/usr)\.$' || :
 }
 
+action=${1:-report}
 set --
 for terminal in /dev/tty0 /dev/ttyS0; do
     if [ -c "$terminal" ] && [ -w "$terminal" ]; then
         set -- "$@" "$terminal"
     fi
 done
-diagnostics 2>&1 | tee --output-error=warn-nopipe "$@"
+if [ "$action" = report ]; then
+    diagnostics 2>&1 | tee --output-error=warn-nopipe "$@"
+    exit 0
+fi
 
 # A version on trial must use up its tries, or systemd-boot can never return to the previous one.
-if [ -e /sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f ]; then
-    printf '%s\n' 'Arca OS 2 restarts in 10 seconds: this version is on trial' | tee --output-error=warn-nopipe "$@"
-    sleep 10
-    # The failed mount leaves an irreversible job for emergency.target, and systemd refuses a clean restart over it.
-    systemctl --no-block reboot || systemctl --force reboot
+variables=/sys/firmware/efi/efivars/ vendor=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+if [ -e "${variables}LoaderBootCountPath-$vendor" ]; then
+    wait=10 words='10 seconds: this version is on trial'
+elif [ ! -e "${variables}LoaderInfo-$vendor" ] && [ "$(systemctl is-active arca-os2-provision.service)" != activating ]; then
+    # Firmware that hides what systemd-boot said hides the trial too. The long wait leaves time to read the screen, and
+    # the USB installer, which can outlast the wait for the root volume, is left alone.
+    wait=300 words='5 minutes: this machine does not say whether this version is on trial'
+else
+    exit 0
 fi
+printf '%s\n' "Arca OS 2 restarts in $words" | tee --output-error=warn-nopipe "$@"
+sleep "$wait"
+# The failed mount leaves an irreversible job for emergency.target, and systemd refuses a clean restart over it.
+systemctl --no-block reboot || systemctl --force reboot

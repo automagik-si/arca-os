@@ -82,8 +82,9 @@ opt-in profile described below.
 
 The seed disk contains the 2 GiB ESP and the signed A slot. The initrd
 resolves the ESP's parent using the UEFI boot-loader device UUID. If firmware
-does not expose that variable, the initrd uses the signed UKI's `usrhash=` to
-identify a unique A or B slot and find the ESP on that same disk. It appends
+does not expose that variable, or it names a disk without the `/usr` of this image,
+the initrd uses the signed UKI's `usrhash=` to identify a unique A or B slot and find
+the ESP on that same disk. It appends
 the 4 GiB B slot and its verity partitions and creates the encrypted root,
 state and engine partitions exclusively on that parent. Provision
 using a target large enough for the 8 GiB root, 64 GiB state, 200 GiB minimum
@@ -93,11 +94,16 @@ enough. Padding remains unallocated. Rehearsal reduces state and the engine
 minimum to 4 GiB each.
 
 A machine keeps these sizes for its whole life, since an update never moves a
-partition:
+partition. A machine is installed once and takes every later release, so the smallest
+sizes in use are a fixed contract: the machines installed first have 3 GiB for each
+`/usr` and a 1 GiB ESP. `fit-slots.sh` holds every build to that. It cuts the `/usr` file
+of a release to what dm-verity covers, so that one release fits every slot, and refuses
+more than 3 GiB of `/usr` or a boot image of more than 480 MiB. New machines get more
+room, for the day when the first ones are gone:
 
 | Partition | Size | Why |
 | --- | --- | --- |
-| ESP | 2 GiB | A boot image is about 95 MiB now, and an update accepts one of up to 600 MiB. The volume holds three of that size, so a set-aside or damaged one never stands in the way. |
+| ESP | 2 GiB | A boot image is about 95 MiB now. The volume holds four of 480 MiB, so a set-aside or damaged one never stands in the way. |
 | `/usr`, twice | 4 GiB | The compressed tree is about 450 MiB now, and drivers and tools will be added. More than 4 GiB would not help: an update is unpacked on the 8 GiB root volume first and checked there. |
 | verity hashes, twice | 256 MiB | The hash tree of 4 GiB needs 33 MiB. |
 | verity signature, twice | 1 MiB | See below. |
@@ -584,6 +590,20 @@ three failures. That also covers a kernel that panics, a start that ends in emer
 mode in the initrd or later, and a start that does not finish in 15 minutes. A kernel
 that hangs without a panic needs the hardware watchdog of the server. The reason is
 kept in `status`, and the version is offered again only as a retry.
+
+Nothing here needs a boot entry in the firmware. Where the firmware cannot start the
+system disk itself, another boot loader on a USB stick can start
+`EFI/BOOT/BOOTX64.EFI` from the ESP of that disk. It must start that file, which is
+systemd-boot, and never a boot image: only systemd-boot counts the tries. Where the
+firmware hides the variables of systemd-boot from Linux, every start that ends in
+emergency mode restarts after five minutes, since nothing says whether it is a trial.
+
+Rescue media can put a version on trial without this helper. It leaves the record in
+`/arca-os2-trial.json` on the ESP before it installs the boot image:
+`{"version": "...", "digest": "...", "probes": [{"kind": "network"}]}`, with the
+SHA-256 of the signed `update.json`. The probe `network` asks for any gateway that
+answers. A failed `check` adds the `reason`, and the next confirmation or approved
+restart removes the file.
 
 What is stored on the data partitions must stay usable for the version before, until
 the new one is confirmed. Arca holds its migrations back for that. The helper's own

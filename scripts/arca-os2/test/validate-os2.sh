@@ -433,7 +433,8 @@ for command in lsblk sleep; do
     printf '%s\n' '#!/bin/sh' 'exit 0' >"$diag/bin/$command"
 done
 # In emergency mode systemd refuses the clean restart.
-printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$*" >>"$SYSTEMCTL_CALLS"' '[ "$*" != "--no-block reboot" ]' >"$diag/bin/systemctl"
+printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$*" >>"$SYSTEMCTL_CALLS"' 'case "$1" in is-active) echo "${PROVISION:-failed}" ;; esac' \
+    '[ "$*" != "--no-block reboot" ]' >"$diag/bin/systemctl"
 printf '%s\n' '#!/bin/sh' \
     "echo 'arca-os2-provision: unexpected ESP partition'" \
     "echo 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal'" \
@@ -444,12 +445,17 @@ printf '%s\n' 'synthetic-efi-content' >"$diag/efivars/LoaderFixture"
 for tree in initrd-tree mkosi.extra; do
     sed -e "s|/dev/|$diag/|g; s|/sys/firmware/efi/efivars/|$diag/efivars/|g" -e 's/\[ -c /[ -f /g' \
         "$repo/os2/$tree/usr/lib/arca-os2/emergency-diag" >"$diag/run"
-    # Only a version on trial restarts by itself, so systemd-boot can fall back.
+    # A version on trial restarts by itself, so systemd-boot can fall back, and so does one that may be on trial.
     counter=$diag/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
     touch "$counter"
-    SYSTEMCTL_CALLS=$diag/trial PATH="$diag/bin:$no_awk" /bin/sh "$diag/run" >/dev/null
+    SYSTEMCTL_CALLS=$diag/trial PATH="$diag/bin:$no_awk" /bin/sh "$diag/run" restart >/dev/null
     [[ $(tail -n 2 "$diag/trial") == $'--no-block reboot\n--force reboot' ]]
     rm "$counter"
+    SYSTEMCTL_CALLS=$diag/hidden PATH="$diag/bin:$no_awk" /bin/sh "$diag/run" restart | grep -Fq 'restarts in 5 minutes'
+    [[ $(tail -n 2 "$diag/hidden") == $'--no-block reboot\n--force reboot' ]]
+    PROVISION=activating SYSTEMCTL_CALLS=$diag/calls PATH="$diag/bin:$no_awk" /bin/sh "$diag/run" restart
+    touch "$diag/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+    SYSTEMCTL_CALLS=$diag/calls PATH="$diag/bin:$no_awk" /bin/sh "$diag/run" restart
     SYSTEMCTL_CALLS=$diag/calls PATH="$diag/bin:$no_awk" /bin/sh "$diag/run" >"$diag/journal"
     if grep -q reboot "$diag/calls"; then
         echo 'emergency diagnostics restarted a version that is not on trial' >&2
@@ -465,7 +471,38 @@ for tree in initrd-tree mkosi.extra; do
             exit 1
         fi
     done
+    rm "$diag/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 done
+for tree in initrd-tree mkosi.extra; do
+    unit=$repo/os2/$tree/usr/lib/systemd/system/arca-os2-emergency-diag.service
+    grep -qxF 'ExecStopPost=/usr/lib/arca-os2/emergency-diag restart' "$unit"
+    grep -qxF 'TimeoutStopSec=6min' "$unit"
+done
+
+# One release has to fit the 3 GiB slots and the 1 GiB ESP of the machines installed first.
+fit=$tmp/fit
+fits() {
+    mkdir -p "$fit"
+    truncate -s 0 "$fit/ArcaOS_1.usr-x86-64.a.raw" "$fit/ArcaOS_1.efi"
+    truncate -s 4G "$fit/ArcaOS_1.usr-x86-64.a.raw"
+    truncate -s "$2" "$fit/ArcaOS_1.efi"
+    python3 - "$fit/ArcaOS_1.usr-x86-64-verity.b.raw" "$1" <<'PY'
+import struct, sys
+header = struct.pack("<8sII16s32sIIQ", b"verity", 1, 1, bytes(16), b"sha256", 4096, 4096, int(sys.argv[2]))
+open(sys.argv[1], "wb").write(header.ljust(4096, b"\0"))
+PY
+    "$here/fit-slots.sh" "$fit" 1
+}
+fits 786432 480M
+[[ $(stat -c %s "$fit/ArcaOS_1.usr-x86-64.a.raw") == $((3 * 1024**3)) ]]
+expect_failure '/usr needs 3072 MiB, and installed machines have 3072 MiB for it' fits 786433 1M
+expect_failure 'the boot image has 480 MiB, and only two' fits 1 $((480 * 1024**2 + 1))
+expect_failure 'dm-verity does not cover this /usr' fits 0 1M
+expect_failure 'dm-verity does not cover this /usr' fits 1048577 1M
+fits 1 1M
+printf data >>"$fit/ArcaOS_1.usr-x86-64.a.raw"
+expect_failure 'dm-verity does not cover all of /usr' "$here/fit-slots.sh" "$fit" 1
+grep -qxF '"$here/fit-slots.sh" "$work/stage" "$version"' "$here/build.sh"
 
 # boot-ok's socket probe ignores the arca account's .curlrc and fails on a truncated reply.
 ok=$tmp/boot-ok

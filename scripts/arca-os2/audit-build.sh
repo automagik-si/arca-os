@@ -26,7 +26,7 @@ for name in usr-x86-64 usr-x86-64-verity usr-x86-64-verity-sig; do
     files=("$build/$prefix.$name".*.raw)
     [[ ${#files[@]} == 1 && -s ${files[0]} ]] || die "missing split partition $name"
     case "$name" in
-        usr-x86-64) limit=$((4 * 1024**3)); usr=${files[0]} ;;
+        usr-x86-64) usr=${files[0]}; continue ;;
         usr-x86-64-verity) limit=$((256 * 1024**2)) ;;
         *) limit=$((1024**2)) ;;
     esac
@@ -38,7 +38,8 @@ bytes=$(awk -F: '
     /^Filesystem blocks:/ {blocks=$2}
     END {if (size>0 && blocks>0) printf "%.0f", size*blocks; else exit 1}
 ' "$build/erofs.txt")
-[[ $bytes -lt $((4 * 1024**3)) ]] || die 'the EROFS filesystem needs headroom in the 4 GiB slot'
+# fit-slots.sh cut the partition to what dm-verity covers, which has to be the whole file system.
+[[ $bytes -eq $(stat -c %s "$usr") && $bytes -le $((3 * 1024**3)) ]] || die 'the EROFS filesystem does not fit every /usr slot in use'
 modules_initrd=$build/$prefix.kernel-modules-initrd
 audit_tmp=$(mktemp -d)
 trap 'rm -r -- "$audit_tmp"' EXIT
