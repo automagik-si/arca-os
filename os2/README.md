@@ -291,7 +291,8 @@ and a check of the image:
 The installer always starts from nothing: it cannot update an installed Arca OS
 and keep its VMs. Upgrade media do that (`upgrade-media.sh`). If a chosen drive
 holds Arca OS, the installer says so at once and asks for the serial of the drive
-instead of `ERASE`.
+instead of `ERASE`. The same goes for a drive with a
+storage pool that is not kept. The installer keeps a pool only on the data drive.
 
 A drive that keeps an old Arca OS gets a warning. Remove or erase it before the
 first start.

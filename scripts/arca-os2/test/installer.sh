@@ -120,7 +120,7 @@ sync() { :; }
 # The report never ends by itself.
 sleep() { [ "$1" != 3600 ] || exit 0; }
 blkdiscard() { echo "blkdiscard $*" >>/log; }
-blockdev() { echo "blockdev $*" >>/log; }
+blockdev() { echo "blockdev $*" >>/log; happens wiped; }
 reboot() { echo "reboot $*" >>/log; }
 wget() { echo "wget $6" >>/log; cp /served "$5"; }
 efibootmgr() { if [ $# -gt 0 ]; then echo "efibootmgr $*" >>/log; else echo 'Boot0003* Arca OS'; fi; }
@@ -136,9 +136,11 @@ mount() {
 umount() {
     [ -e /esp/arca-seed/node.json ] || return 1
     echo "umount $*, $(table)" >>/log
+    happens copied
     mv /esp/arca-seed /seed
 }
-# happens MOMENT: runs what a test planned for it, once: "shown", after the list of drives, or "confirmed", after the last answer.
+# happens MOMENT: runs what a test planned for it, once: "shown", after the list of drives, "confirmed",
+# after the last answer, "wiped", before the image is copied, or "copied", before the first block is written.
 happens() { if [ -e "/$1" ]; then . "/$1"; rm "/$1"; fi; }
 grep() { case "$*" in *arca.report=1*) happens shown ;; esac; command grep "$@"; }
 sha256sum() { case "$*" in *image.zst.sha256*) happens confirmed ;; esac; command sha256sum "$@"; }
@@ -382,9 +384,9 @@ echo DATA1 >"$box/sys/block/sda/device/serial"
 run 1 2
 stopped 'sda and nvme1n1 report the same serial number'
 server usb
-drive nvme0n1 287 SMALL1
+drive nvme0n1 290 SMALL1
 run 1 ''
-stopped 'Arca OS needs a drive of at least 288 GiB'
+stopped 'Arca OS needs a drive of at least 291 GiB'
 untouched nvme0n1
 
 # A drive that appears after the list is not offered and moves no number.
@@ -409,6 +411,16 @@ for moment in shown confirmed; do
         [[ $moment == confirmed ]] || silent 'Name of this server'
         untouched nvme0n1 nvme1n1
     done
+done
+# Also after the first write: the other drive keeps its data, and neither gets a partition table.
+for moment in wiped copied; do
+    two_drives usb
+    echo "$swap" >"$box/$moment"
+    run 1 '' "${answers[@]}" ERASE ''
+    stopped 'nvme0n1 is no longer the drive that was shown; start over'
+    untouched nvme1n1
+    [[ $(used_bytes nvme0n1 0 "$mib") == 0 ]] || fail "a partition table was written after a swap: $moment"
+    if [[ $moment == wiped && $(used_bytes nvme0n1 "$mib" "$mib") != 0 ]]; then fail 'the image was copied to another drive'; fi
 done
 two_drives usb
 echo 'echo OTHER >/sys/block/nvme1n1/device/serial' >"$box/confirmed"
@@ -472,13 +484,31 @@ jq -e '.link == {name: "node-b", port: 7000} and .fleet == {enabled: true, clust
 two_drives usb
 part nvme1n1 nvme1n1p1 1 arca-pool1
 run 1 2 erase "${answers[@]}" ERASE ERASE ''
+stopped 'not confirmed; no drive was written'
+untouched nvme0n1 nvme1n1
+run 1 2 erase "${answers[@]}" ERASE DATA1 ''
 installed nvme0n1
 cleared nvme1n1
 seed_is storage.conf $'data=DATA1\nerase=DATA1'
 
-# Without a data drive no storage setting is written.
+# As the system drive it cannot keep its pool, so ERASE is not enough either.
 two_drives usb
+part nvme0n1 nvme0n1p1 1 arca-pool1
 run 1 '' "${answers[@]}" ERASE ''
+stopped 'not confirmed; no drive was written'
+says 'Its storage pool and all workload data in it are lost'
+untouched nvme0n1
+run 1 '' "${answers[@]}" SYSTEM1 ''
+installed nvme0n1
+two_drives usb
+part nvme0n1 nvme0n1p1 1 arca-pool1
+echo >"$box/sys/block/nvme0n1/device/serial"
+run 1 '' "${answers[@]}" 'ERASE ARCA POOL' ''
+installed nvme0n1
+
+# Without a data drive no storage setting is written, and Enter asks for no storage pool.
+two_drives usb
+run 1 '' '' "${answers[@]:1}" ERASE ''
 installed nvme0n1
 untouched nvme1n1 sda
 [[ ! -e $box/seed/storage.conf ]] || fail 'unexpected storage.conf'

@@ -3,7 +3,7 @@
 # RAM-only installer. It writes only to drives whose erasure was confirmed by typing ERASE, or the serial if they hold Arca OS.
 export PATH=/bin
 umask 077
-minimum_gib=288
+minimum_gib=291
 
 # One line for each argument.
 say() { printf '%s\n' "$@"; }
@@ -236,6 +236,10 @@ confirm_erase() {
         say '  Its VMs, apps and settings are lost. The installer cannot keep them.'
         word=$(serial_of "$1")
         [ -n "$word" ] || word='ERASE ARCA OS'
+    elif holds_pool "$1"; then
+        say '  Its storage pool and all workload data in it are lost. The installer keeps a pool only on the data drive.'
+        word=$(serial_of "$1")
+        [ -n "$word" ] || word='ERASE ARCA POOL'
     fi
     ask "Type $word to confirm" ''
     [ "$answer" = "$word" ] || stop 'not confirmed; no drive was written'
