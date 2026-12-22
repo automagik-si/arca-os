@@ -371,9 +371,11 @@ Images built with `--nvidia-dir` carry the NVIDIA open kernel modules, the
 CUDA and NVML libraries, `nvidia-smi` and the NVIDIA container toolkit, using
 the versions pinned in `mkosi.images/nvidia`. When an NVIDIA display
 controller is present, `arca-nvidia-init.service` loads the modules and writes
-the CDI specification to `/run/cdi/nvidia.yaml` before Arca starts. A failure
-marks that unit failed and does not stop Arca or block boot assessment. The
-image also includes `crun`, an OCI runtime for GPU containers.
+the CDI specification to `/run/cdi/nvidia.json` before Arca starts. It is JSON
+because Arca's root helper reads it and has no YAML parser. The image build
+stops if the helper in the Arca bundle reads another path. A failure marks that
+unit failed and does not stop Arca or block boot assessment. The image also
+includes `crun`, an OCI runtime for GPU containers.
 
 `MicrocodeHost=no` makes mkosi pack every Intel and AMD microcode file from
 `intel-microcode` and `amd64-microcode` into an uncompressed cpio at

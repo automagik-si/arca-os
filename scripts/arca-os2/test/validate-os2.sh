@@ -273,6 +273,9 @@ assert config(nvidia_unit, "Unit")["Before"] == "arca.service"
 assert config(nvidia_unit, "Unit")["ConditionPathExists"] == "/usr/share/nvidia/version"
 assert config(nvidia_unit, "Service")["TimeoutStartSec"] == "2min"
 assert "enable arca-nvidia-init.service" in preset
+# Arca's root helper accepts the CDI spec only at this path, as JSON, and only when root owns it.
+assert "cdi_out=${ARCA_NVIDIA_CDI_OUT:-/run/cdi/nvidia.json}" in (os2 / "mkosi.extra/usr/lib/arca-os2/nvidia-init").read_text().splitlines()
+assert "User" not in config(nvidia_unit, "Service")
 # The in-tree driver is DRBD 8.4; DRBD 9 is LINBIT's out-of-tree module.
 assert not any(line.startswith("CONFIG_BLK_DEV_DRBD=") for line in kernel)
 audit = (scripts / "audit-build.sh").read_text()
@@ -1058,12 +1061,13 @@ for tool in modprobe nvidia-modprobe nvidia-ctk; do
 #!/bin/sh
 echo "$tool \$*" >>"$nv/calls"
 [ "\${NV_FAIL:-}" != "$tool" ] || exit 1
-for arg in "\$@"; do case "\$arg" in --output=*) echo 'cdiVersion: 0.6.0' >"\${arg#--output=}" ;; esac; done
+spec='cdiVersion: 0.6.0'
+for arg in "\$@"; do case "\$arg" in --format=json) spec='{"cdiVersion": "0.6.0"}' ;; --output=*) echo "\$spec" >"\${arg#--output=}" ;; esac; done
 EOF
     chmod +x "$nv/bin/$tool"
 done
 nvidia_init() {
-    PATH="$nv/bin:$PATH" ARCA_NVIDIA_PCI_DIR="$nv/pci" ARCA_NVIDIA_CDI_OUT="$nv/cdi/nvidia.yaml" \
+    PATH="$nv/bin:$PATH" ARCA_NVIDIA_PCI_DIR="$nv/pci" ARCA_NVIDIA_CDI_OUT="$nv/cdi/nvidia.json" \
         sh "$repo/os2/mkosi.extra/usr/lib/arca-os2/nvidia-init"
 }
 pci_device 0000:00:02.0 0x8086 0x030000
@@ -1077,13 +1081,15 @@ for tool in modprobe nvidia-modprobe nvidia-ctk; do
         printf 'nvidia-init ignored a failing %s\n' "$tool" >&2
         exit 1
     fi
-    [[ ! -e $nv/cdi/nvidia.yaml ]]
+    [[ ! -e $nv/cdi/nvidia.json ]]
 done
 rm "$nv/calls"
-nvidia_init
+echo 'cdiVersion: 0.6.0' >"$nv/cdi/nvidia.yaml"
+(umask 000 && nvidia_init)
 printf '%s\n' 'modprobe nvidia' 'modprobe nvidia_modeset' 'modprobe nvidia_drm' 'modprobe nvidia_uvm' \
-    'nvidia-modprobe -c 0 -c 1 -c 255 -m' 'nvidia-modprobe -u -c 0' "nvidia-ctk cdi generate --output=$nv/cdi/nvidia.yaml" | cmp - "$nv/calls"
-[[ $(cat "$nv/cdi/nvidia.yaml") == 'cdiVersion: 0.6.0' && $(stat -c %a "$nv/cdi/nvidia.yaml") == 644 ]]
+    'nvidia-modprobe -c 0 -c 1 -c 255 -m' 'nvidia-modprobe -u -c 0' "nvidia-ctk cdi generate --format=json --output=$nv/cdi/nvidia.json" | cmp - "$nv/calls"
+python3 -m json.tool "$nv/cdi/nvidia.json" >/dev/null
+[[ $(ls "$nv/cdi") == nvidia.json && $(stat -c '%F %a' "$nv/cdi/nvidia.json") == 'regular file 644' ]]
 
 # The build audit must notice a missing NVIDIA file, although dump.erofs exits 0 for one.
 sed -n '/^if \[\[ -d \$media\/nvidia-overlay\/usr/,/^fi/p' "$here/audit-build.sh" >"$tmp/nvidia-audit"
@@ -1132,15 +1138,26 @@ echo CONFIG_A=y >"$tmp/nv-kernel/kernel.config"
 nvidia_overlay() {
     rm -rf "$tmp/nv-dir" "$tmp/nv-media"
     mkdir -p "$tmp/nv-dir/overlay/usr" "$tmp/nv-media"
+    cp -a "$repo/os2/mkosi.extra" "$tmp/nv-media/"
+    if [[ -n ${4:-} ]]; then touch "$tmp/nv-dir/overlay/usr/$4"; fi
     printf 'version=1\nkernel=%s\nkernel_config_sha256=%s\n' "$1" "$2" >"$tmp/nv-dir/nvidia.info"
     (cd "$tmp/nv-dir" && sha256sum nvidia.info >SHA256SUMS)
     printf '%s' "$3" >>"$tmp/nv-dir/nvidia.info"
     # shellcheck disable=SC2016
-    nvidia=$tmp/nv-dir kernel=$tmp/nv-kernel media=$tmp/nv-media bash -euc 'die() { echo "$*" >&2; exit 1; }; . "$1"' _ "$tmp/nvidia-overlay"
+    nvidia=$tmp/nv-dir kernel=$tmp/nv-kernel media=$tmp/nv-media artifacts=$tmp/nv-arca bash -euc 'die() { echo "$*" >&2; exit 1; }; . "$1"' _ "$tmp/nvidia-overlay"
 }
 nvidia_config=$(sha256sum "$tmp/nv-kernel/kernel.config" | cut -d' ' -f1)
-nvidia_overlay 6.18.0-arca-os2 "$nvidia_config" ''
-[[ -d $tmp/nv-media/nvidia-overlay/usr ]]
+mkdir "$tmp/nv-arca"
+# An Arca helper without a CDI reader, and one that reads the path of nvidia-init with other text around it.
+for helper in 'no reader' $'\1the spec is /run/cdi/nvidia.jsonmissing\2'; do
+    printf '%s' "$helper" >"$tmp/nv-arca/arca-fc-helper"
+    nvidia_overlay 6.18.0-arca-os2 "$nvidia_config" ''
+    [[ -d $tmp/nv-media/nvidia-overlay/usr ]]
+done
+expect_failure 'the NVIDIA overlay carries nvidia-cdi-refresh' nvidia_overlay 6.18.0-arca-os2 "$nvidia_config" '' nvidia-cdi-refresh.service
+echo /run/cdi/nvidia.yaml >"$tmp/nv-arca/arca-fc-helper"
+expect_failure 'does not read the CDI spec at /run/cdi/nvidia.json' nvidia_overlay 6.18.0-arca-os2 "$nvidia_config" ''
+echo 'no reader' >"$tmp/nv-arca/arca-fc-helper"
 expect_failure 'built for a different kernel release' nvidia_overlay 6.18.1-arca-os2 "$nvidia_config" ''
 expect_failure 'built for a different kernel config' nvidia_overlay 6.18.0-arca-os2 "${nvidia_config//[0-9]/0}" ''
 expect_failure 'nvidia.info: FAILED' nvidia_overlay 6.18.0-arca-os2 "$nvidia_config" '# changed'

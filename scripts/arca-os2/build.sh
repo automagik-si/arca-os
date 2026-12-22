@@ -155,6 +155,14 @@ if [[ -n $nvidia ]]; then
     [[ $nvidia_cfg == "$kernel_cfg" ]] || die 'NVIDIA overlay was built for a different kernel config'
     nvidia_version=$(sed -n 's/^version=//p' "$nvidia/nvidia.info")
     [[ -n $nvidia_version ]] || die 'missing NVIDIA driver version'
+    # An Arca helper that reads a CDI spec must read the one this image writes. Releases up to v0.148.0 read none.
+    cdi_spec=$(sed -n 's/^cdi_out=.*:-\(.*\)}$/\1/p' "$media/mkosi.extra/usr/lib/arca-os2/nvidia-init")
+    [[ $cdi_spec == /run/cdi/?* ]] || die 'cannot read the CDI spec path from nvidia-init'
+    if grep -aqF /run/cdi/ "$artifacts/arca-fc-helper" && ! grep -aqF "$cdi_spec" "$artifacts/arca-fc-helper"; then
+        die "arca-fc-helper does not read the CDI spec at $cdi_spec"
+    fi
+    # NVIDIA's refresh unit writes a second spec, in YAML, for the same GPUs.
+    [[ -z $(find "$nvidia/overlay" -name 'nvidia-cdi-refresh*') ]] || die 'the NVIDIA overlay carries nvidia-cdi-refresh'
     cp -a "$nvidia/overlay" "$media/nvidia-overlay"
     chmod -R go-w "$media/nvidia-overlay"
 fi
