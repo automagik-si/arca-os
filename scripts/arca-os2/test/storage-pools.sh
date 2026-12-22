@@ -48,7 +48,7 @@ node() {
     for name in storage-pools drives; do
         sed -E -e "s,/dev/(disk|mapper|console|tty0),$dev/\1,g; s,/run/arca-os,$tmp/run/arca-os,g" \
             -e "s|/var/lib/arca-os2|$tmp/state|g; s|/etc/arca-os|$tmp/etc|g; s|=/usr/lib/arca-os2|=$lib|" \
-            -e "s,/usr/lib/systemd/systemd-cryptsetup,systemd-cryptsetup,; s,\[ -b ,[ -e ,g; s,/usr/lib/os-release,$tmp/os-release,; s,/sys/firmware/efi/efivars,$tmp/efivars,; s/conv=notrunc,fsync/conv=notrunc/" \
+            -e "s,/usr/lib/systemd/systemd-cryptsetup,systemd-cryptsetup,; s,\[ -b ,[ -e ,g; s,/usr/lib/os-release,$tmp/os-release,; s,/sys/firmware/efi/efivars,$tmp/efivars,; s/header=16777216/header=0/" \
             "$lib/$name" >"$tmp/lib/$name"
     done
     # Every storage-pools process reads this file first, so these are exactly the processes a simulated power loss ends.
@@ -125,12 +125,24 @@ def cell(name, column):
 
 def vg_on(device):
     with open(os.path.realpath(device), "rb") as f:
-        marker = re.match(rb"LVM2 (\S+) (\S+) (\d)", f.read(200))
-    return [x.decode() for x in marker.groups()] if marker else None  # the digit: 0 no volumes, 1 a thin pool, 2 others
+        marker = re.match(rb"LVM2 (\S+) (\S+) (\d)(?: (\S+) (\S+))? ", f.read(200))
+    # The digit: 0 no volumes, 1 a thin pool, 2 others, 3 and 4 what a cut lvcreate leaves. The group "-" is a label without
+    # one, and [unknown] a label that says it is in use while its group was never written.
+    return [(x or b"-").decode() for x in marker.groups()] if marker else None
 
-def write_vg(device, name, ident, pool):
+def write_vg(device, *marker):
     with open(os.path.realpath(device), "r+b") as f:
-        f.write(f"LVM2 {name} {ident} {pool} ".encode())
+        f.write(" ".join(["LVM2", *map(str, marker), ""]).encode().ljust(200, b"\0"))
+
+# What LVM 2.03.31 took from storage-pools in a VM. It refuses other options, some that its help text lists, so try a
+# new one against the real LVM before it goes in here.
+READ = "--devices --noheadings --nosuffix --units --separator -o"
+OPTIONS = {
+    "pvs": READ, "vgs": READ, "lvs": READ + " -a", "lvchange": "--devices -ay", "lvremove": "--devices --yes",
+    "vgchange": "--devices -an --deltag", "pvcreate": "--devices --yes -ff --norestorefile --uuid",
+    "vgcreate": "--devices --yes --setautoactivation --physicalextentsize --addtag",
+    "lvcreate": "--devices --yes --type --name --extents --poolmetadatasize --poolmetadataspare --chunksize --zero --config",
+}
 
 if tool == "lsblk" and args[1] == "NAME,TYPE,SERIAL" and world.get("renamed") and (root / "state/storage/pool1").exists():
     data = next(d for d in drives if drives[d]["serial"] == world["renamed"])
@@ -155,7 +167,8 @@ elif tool == "systemd-repart":
         del parts[old]
     subprocess.run(["cp", "--sparse=always", root.parent / "used", drive], check=True)
     part = drive + "p1"
-    Path(part).write_bytes(b"\0" * (4 << 20))
+    # Without TRIM only the MiB that repart copies is new.
+    Path(part).write_bytes(b"\0" * (1 << 20) + (b"old!" if world.get("no-trim") else b"\0" * 4) * (3 << 18))
     parts[part] = {"drive": drive, "n": 1, "label": "arca-pool1", "uuid": re.search(r"^UUID=(.*)", text, re.M)[1],
                    "luks": "Encrypt=off" not in text}
     save()
@@ -181,6 +194,10 @@ elif tool == "systemd-cryptenroll":
     print("SECRET-RECOVERY-KEY")
 elif tool == "lvm":
     verb = args.pop(0)
+    refused = [arg for arg in args if arg.startswith("-") and arg not in OPTIONS[verb].split()]
+    if refused:
+        print(f"  Option {refused[0]} is unsupported by {verb}.", file=sys.stderr)
+        sys.exit(3)
     if "--devices" in args:
         at = args.index("--devices")
         devices = [args[at + 1]]
@@ -193,25 +210,52 @@ elif tool == "lvm":
     found = {d: vg_on(d) for d in devices if vg_on(d)}
     name = args[-1].split("/")[0]
     mine = [d for d in found if found[d][0] == name]
-    if verb == "vgcreate":
-        if mine:
+    if verb == "pvcreate":
+        if found and (found[devices[0]][0] not in ("-", "[unknown]") or "-ff" not in args):
             sys.exit(5)
-        write_vg(devices[0], args[-2], os.urandom(16).hex(), 0)
-        crash("vgcreate " + args[-2])
+        write_vg(devices[0], "-", "-", 0, args[args.index("--uuid") + 1], "-")
+        crash("pvcreate " + os.path.basename(devices[0]))
+    elif verb == "vgcreate":
+        name, old = args[-2], found.get(devices[0])
+        if any(found[d][0] == name for d in found) or not old or old[0] != "-":
+            sys.exit(5)
+        if world.get("crash") == "half vgcreate " + name:
+            write_vg(devices[0], "[unknown]", "-", 0, old[3], "-")
+            crash(world["crash"])
+        write_vg(devices[0], name, os.urandom(16).hex(), 0, old[3], args[args.index("--addtag") + 1])
+        crash("vgcreate " + name)
     elif verb == "pvs":
-        print(" ", found[devices[0]][0] if found else "")
+        _, _, _, uuid, tag = marker = found.get(devices[0]) or sys.exit(5)
+        group = marker[0].replace("-", "") if marker[0] == "-" else marker[0]
+        print(" ", {"vg_name": group, "pv_uuid,vg_name,vg_tags": f"{uuid}|{group}|{'' if tag == '-' else tag}"}[args[args.index("-o") + 1]])
     elif verb == "vgs" and name == "vg_name":
         for vg in found.values():
-            print(" ", vg[0])
+            if vg[0] not in ("-", "[unknown]"):
+                print(" ", vg[0])
     elif not mine:
         sys.exit(5)
     elif verb == "lvcreate":
-        write_vg(mine[0], name, found[mine[0]][1], 1)
+        _, ident, volumes, *rest = found[mine[0]]
+        if volumes != "0":
+            sys.exit(5)
+        for part, left in ("half", 3), ("late", 4):
+            if world.get("crash") == f"{part} lvcreate {name}":
+                write_vg(mine[0], name, ident, left, *rest)
+                crash(world["crash"])
+        write_vg(mine[0], name, ident, 1, *rest)
         world["active"][f"{dev}/mapper/{name}-pool"] = mine[0]
         save()
         crash("lvcreate " + name)
+    elif verb == "lvremove":
+        _, ident, _, *rest = found[mine[0]]
+        write_vg(mine[0], name, ident, 0, *rest)
+        crash("lvremove " + name)
+    elif verb == "vgchange" and "--deltag" in args:
+        crash("untag " + name)
+        write_vg(mine[0], *found[mine[0]][:4], "-")
     elif verb == "lvs" and "-a" in args:
-        print({"0": "", "1": f"  thin{name[-1]}\n  [lvol0_pmspare]", "2": "  customer"}[found[mine[0]][2]])
+        thin, spare = f"  thin{name[-1]}|", "  [lvol0_pmspare]|linear"
+        print({"0": "", "1": f"{thin}thin-pool\n{spare}", "2": "  customer|linear", "3": "  lvol0|linear", "4": f"{thin}linear\n{spare}"}[found[mine[0]][2]])
     elif "/" in args[-1] and found[mine[0]][2] != "1":
         sys.exit(5)
     elif verb == "lvchange" and "-ay" in args:
@@ -224,7 +268,7 @@ elif tool == "lvm":
         world["active"].pop(f"{dev}/mapper/{name}-pool", None)
         save()
     elif verb in ("vgs", "lvs"):
-        print(" ", {"vg_free_count": "20000", "vg_uuid": found[mine[0]][1], "lv_size": "83000000000",
+        print(" ", {"vg_free_count": "20000", "vg_tags": found[mine[0]][4].replace("-unfinished", "+unfinished").strip("-").replace("+", "-"), "vg_uuid": found[mine[0]][1], "lv_size": "83000000000",
                     "lv_size,data_percent,metadata_percent": "83000000000|12.50|3.07",
                     "segtype,lv_active,lv_health_status": f"thin-pool|active|{world.get('health', {}).get(mine[0], '')}"}[args[args.index("-o") + 1]])
 PY
@@ -246,6 +290,20 @@ world = json.loads(path.read_text())
 drives, parts = world["drives"], world["parts"]
 dev = f"{path.parent}/dev"
 system, data, spare = (f"{dev}/nvme{n}n1" for n in range(3))
+def label(device, **changes):
+    "Changes the simulated LVM label on a device."
+    with open(device, "r+b") as f:
+        fields = dict(zip(("vg", "id", "volumes", "pv", "tag"), f.read(200).split(b"\0")[0].decode().split()[1:]))
+        f.seek(0)
+        f.write(" ".join(["LVM2", *(fields | changes).values(), ""]).encode().ljust(200, b"\0"))
+def ext4(device):
+    import subprocess
+    subprocess.run(["mke2fs", "-qF", "-t", "ext4", device], check=True, stderr=-3)
+def middle(device, at):
+    "Data that begins only there, such as a file system whose start was cleared."
+    with open(device, "r+b") as f:
+        f.seek(at)
+        f.write(b"x" * 100)
 exec(sys.argv[2])
 path.write_text(json.dumps(world))
 PY
@@ -282,6 +340,11 @@ boot() {
 start() {
     boot && [[ ! -e $tmp/refused ]] || { cat "$tmp/log" >&2; exit 1; }
     [[ $(stat -c %a "$tmp/run/arca-os/storage-pools.json") == 644 ]]
+    local attached
+    mapfile -t attached < <(jq -r '.parts | keys[]' "$tmp/world.json")
+    if grep -qaEs '^LVM2 .* arca-unfinished ' "${attached[@]}" /dev/null && jq -e 'all(.pools[]; has("error") | not)' "$tmp/run/arca-os/storage-pools.json" >/dev/null; then
+        printf 'a pool in use is marked as unfinished\n' >&2; cat "$tmp/log" "$tmp/calls" >&2; exit 1
+    fi
     if grep -s 'erase=' "$tmp/etc/storage.conf" "$tmp/state/storage/"*; then printf 'the consent outlived its boot\n' >&2; cat "$tmp/log" >&2; exit 1; fi
 }
 # power_loss POINT: the boot ends there; false if it never came to that point.
@@ -370,7 +433,7 @@ taken() {
     printf 'LVM2 vg_nvme1 ffff 1 ' | dd of="$spare" conv=notrunc status=none
     seed data=DATA0001
     start
-    expect "$good0 and (.pools[1].error | contains(\"another drive already carries a volume group vg_nvme1\"))"
+    expect "$good0 and (.pools[1].error | contains(\"another drive already carries a volume group vg_nvme1; nothing was changed\"))"
     reboot
     mke2fs -qF -t ext4 "${data}p1" 2>/dev/null
     refused 'holds data this node did not write; nothing was changed; add erase=DATA0001'
@@ -386,11 +449,11 @@ whole() {
     power_loss 'lvcreate vg_nvme1'
     reboot
     printf 'customer volumes' | dd of="${data}p1" bs=1 seek=2000000 conv=notrunc status=none
-    before=$(cat "$data"* | sha256sum)
+    before=$(tail -qc +201 "$data"* | sha256sum)
     for _ in 1 2; do
         start
         expect "$good0 and $good1"
-        [[ $(cat "$data"* | sha256sum) == "$before" ]]
+        [[ $(tail -qc +201 "$data"* | sha256sum) == "$before" ]]
         no_creation
         reboot
     done
@@ -398,10 +461,10 @@ whole() {
     power_loss 'lvcreate vg_nvme0'
     reboot
     printf 'customer volumes' | dd of="${system}p11" bs=1 seek=2000000 conv=notrunc status=none
-    before=$(cat "$system"* | sha256sum)
+    before=$(tail -qc +201 "$system"* | sha256sum)
     start
     expect "$good0"
-    [[ $(cat "$system"* | sha256sum) == "$before" ]]
+    [[ $(tail -qc +201 "$system"* | sha256sum) == "$before" ]]
     no_creation
 }
 # The system pool has no consent at all: other content is refused at every boot.
@@ -421,21 +484,25 @@ system_inside() {
         done
     done
 }
-# Old bytes at the end of a new partition, as on a drive without TRIM, are no reason to refuse it; new ones are.
+# On a drive without TRIM a new partition still shows old bytes. They are cleared once, right after the erase, so that
+# later ones count as data. Only a power loss between the two leaves a partition that needs the consent again.
 leftovers() {
     fresh
-    printf 'old' | dd of="${system}p11" bs=1 seek=4194000 conv=notrunc status=none
-    power_loss sync-2
-    reboot
+    cp "$top/used" "$data"
+    world 'world["no-trim"] = True'
+    seed data=DATA0001 erase=DATA0001
     if [[ -n $1 ]]; then
-        printf 'new' | dd of="${system}p11" bs=1 seek=4194000 conv=notrunc status=none
-        start
-        expect '.pools[0].error | contains("data this node did not write")'
-        no_creation
-    else
-        start
-        expect "$good0"
+        power_loss "$1"
+        reboot
+        refused 'holds data this node did not write; nothing was changed; add erase=DATA0001'
+        reboot
+        seed data=DATA0001 erase=DATA0001
     fi
+    start
+    expect "$good0 and $good1"
+    reboot
+    start
+    expect "$good0 and $good1"
 }
 # taken_back POINT: whatever moment the power failed at, a consent the owner takes out of storage.conf is gone.
 taken_back() {
@@ -467,6 +534,7 @@ fixed_config() {
     fresh
     cp "$top/used" "$data"
     seed data=DATA0001 erase=DATA0001
+    if [[ -n $1 ]]; then power_loss "$1"; reboot; fi
     for _ in 1 2; do
         chmod 500 "$tmp/etc"
         boot || true
@@ -751,26 +819,38 @@ printf 'label: gpt\n,\n' | sfdisk -q "$top/used"
 groups() {
     trap wait EXIT
     beside=()
-    for point in before-repart after-repart 'vgcreate vg_nvme1' 'lvcreate vg_nvme1'; do
+    for point in before-repart after-repart 'pvcreate nvme1n1p1' 'half vgcreate vg_nvme1' 'vgcreate vg_nvme1' \
+        'half lvcreate vg_nvme1' 'late lvcreate vg_nvme1' 'lvcreate vg_nvme1' 'untag vg_nvme1'; do
         aside interrupted "$point" ''
         aside interrupted "$point" erase=DATA0001
     done
-    # Each record and each change of storage.conf syncs twice: one change comes first, then 4 for pool0 and 8 for pool1.
-    for n in {1..14}; do aside interrupted "sync-$n" erase=DATA0001; done
+    # Each record and each change of storage.conf syncs twice: one change comes first, then 4 for pool0 and 7 for
+    # pool1, whose new partition is cleared with one more.
+    for n in {1..13}; do aside interrupted "sync-$n" erase=DATA0001; done
     for point in sync-{3..8} 'activate vg_nvme0' before-repart; do aside taken_back "$point"; done
     aside left_behind
-    aside fixed_config
+    aside fixed_config ''
+    aside fixed_config before-repart
     aside renamed
     aside taken
     aside whole
     aside whole luks2-tpm2
     aside leftovers ''
-    aside leftovers new
+    aside leftovers after-repart
     aside inside <<'CASES'
-|after-repart|holds data this node did not write|import subprocess; subprocess.run(["mke2fs", "-qF", "-t", "ext4", data + "p1"], check=True, stderr=-3)
-|vgcreate vg_nvme1|holds data this node did not write|import subprocess; subprocess.run(["mke2fs", "-qF", "-t", "ext4", data + "p1"], check=True, stderr=-3)
+|after-repart|holds data this node did not write|ext4(data + "p1")
+|vgcreate vg_nvme1|holds data this node did not write|ext4(data + "p1")
 |vgcreate vg_nvme1|holds data this node did not write|Path(data + "p1").write_bytes(b"LVM2 other 00 1 ".ljust(4 << 20, b"\0"))
-|lvcreate vg_nvme1|vg_nvme1 holds volumes but no thin1|Path(data + "p1").write_bytes(b"LVM2 vg_nvme1 00 2 ".ljust(4 << 20, b"\0"))
+|lvcreate vg_nvme1|vg_nvme1 has no pool thin1 and is not one this node began|label(data + "p1", volumes="2")
+|after-repart|holds data this node did not write|middle(data + "p1", 2 << 20)
+CASES
+    aside inside <<'CASES'
+|half lvcreate vg_nvme1|vg_nvme1 has no pool thin1 and is not one this node began|label(data + "p1", tag="-")
+|half lvcreate vg_nvme1|vg_nvme1 has no pool thin1 and is not one this node began|label(data + "p1", pv="other")
+|late lvcreate vg_nvme1|vg_nvme1 has no pool thin1 and is not one this node began|label(data + "p1", tag="-")
+|vgcreate vg_nvme1|vg_nvme1 has no pool thin1 and is not one this node began|label(data + "p1", tag="-")
+|pvcreate nvme1n1p1|holds data this node did not write|label(data + "p1", pv="other")
+|half vgcreate vg_nvme1|holds data this node did not write|label(data + "p1", pv="other")
 CASES
     aside inside <<'CASES'
 |lvcreate vg_nvme1|vg_nvme1/thin1 is unhealthy: thin-pool|world["health"] = {data + "p1": "failed"}
@@ -780,8 +860,9 @@ luks2-tpm2|after-repart|holds data this node did not write|Path(data + "p1").wri
 luks2-tpm2|vgcreate vg_nvme1|the pool is not encrypted but the system volumes are|parts[data + "p1"]["luks"] = False
 CASES
     aside system_inside <<'CASES'
-import subprocess; subprocess.run(["mke2fs", "-qF", "-t", "ext4", system + "p11"], check=True, stderr=-3)
-Path(system + "p11").write_bytes(b"LVM2 vg_nvme0 00 2 ".ljust(4 << 20, b"\0"))
+ext4(system + "p11")
+Path(system + "p11").write_bytes(b"\0" * (4 << 20)); middle(system + "p11", 2 << 20)
+label(system + "p11", volumes="2")
 Path(system + "p11").write_bytes(b"LVM2 other 00 1 ".ljust(4 << 20, b"\0"))
 CASES
     for consent in '' erase=DATA0001; do
@@ -863,12 +944,14 @@ start
 expect "$good0 and $good1"
 seed system-pool=yes
 refused 'no longer names the data drive'
-# Data nobody recorded is never taken for an empty pool.
-fresh
-printf 'x' | dd of="${system}p11" bs=1 seek=4096 conv=notrunc status=none
-start
-expect '.pools[0].error | contains("data this node did not write")'
-no_creation
+# Data nobody recorded is never taken for an empty pool, wherever it is.
+for at in 4096 2000000 4194303; do
+    fresh
+    printf 'x' | dd of="${system}p11" bs=1 seek=$at conv=notrunc status=none
+    start
+    expect '.pools[0].error | contains("data this node did not write")'
+    no_creation
+done
 # A RAID member can have its only mark near the end: version 1.0 metadata, 8 KiB before it.
 fresh
 world 'import struct; at = 8176; raid = bytearray(256); struct.pack_into("<II", raid, 0, 0xa92b4efc, 1); struct.pack_into("<Q", raid, 144, at); f = open(system + "p11", "r+b"); f.seek(at * 512); f.write(raid); f.close()'
@@ -912,6 +995,17 @@ fresh
 printf 'x' | dd of="$data" bs=1 seek=67104768 conv=notrunc status=none
 seed data=DATA0001
 refused 'is not blank'
+# In the middle, 64 places are read.
+fresh
+world 'middle(data, 40 << 20)'
+seed data=DATA0001
+refused 'is not blank; add erase=DATA0001'
+# So does the label of a volume group that was never finished.
+fresh
+printf 'LVM2 [unknown] - 0 other - ' | dd of="$data" conv=notrunc status=none
+seed data=DATA0001 erase=DATA0001
+start
+expect "$good0 and $good1"
 # An active volume group on a drive given up with consent is switched off first.
 fresh
 seed data=DATA0001 erase=DATA0001
@@ -942,7 +1036,7 @@ world 'del drives[data]'
 start
 expect "$good0 and $good1"
 
-for point in 'vgcreate vg_nvme0' 'lvcreate vg_nvme0'; do
+for point in 'pvcreate nvme0n1p11' 'half vgcreate vg_nvme0' 'vgcreate vg_nvme0' 'half lvcreate vg_nvme0' 'late lvcreate vg_nvme0' 'lvcreate vg_nvme0' 'untag vg_nvme0'; do
     fresh
     power_loss "$point"
     expect '.pools[0].error == "preparation did not finish"'
@@ -950,6 +1044,11 @@ for point in 'vgcreate vg_nvme0' 'lvcreate vg_nvme0'; do
     start
     expect "$good0"
 done
+# The power fails again while what an earlier boot left is removed.
+fresh
+for point in 'half lvcreate vg_nvme0' 'lvremove vg_nvme0' 'half lvcreate vg_nvme0' 'half lvcreate vg_nvme0'; do power_loss "$point"; reboot; done
+start
+expect "$good0"
 # Without consent, a drive that gained content after the interruption is left alone.
 fresh
 start

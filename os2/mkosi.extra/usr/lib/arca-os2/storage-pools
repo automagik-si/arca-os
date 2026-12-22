@@ -23,6 +23,7 @@ loader=/sys/firmware/efi/efivars
 loader_id=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
 tried='# erase= was read at one boot and counts for one more'
 blank=1048576
+tag=arca-unfinished
 
 encrypted_host() { grep -Eqx 'volume_root=luks2-.+' "$posture" 2>/dev/null; }
 
@@ -151,19 +152,6 @@ save_record() {
         die 'cannot record the pool state'
 }
 
-# The end of a new partition can hold old bytes, on a drive without TRIM. The record tells them from later ones.
-read_ending() {
-    bytes=$(blockdev --getsize64 "$partition") || die "cannot read $partition"
-    dd if="$partition" of="$run/ending" bs="$blank" skip=$((bytes / blank - 1)) status=none || die "cannot read $partition"
-    ending=$(sha256sum "$run/ending")
-    ending=${ending%% *}
-}
-save_unfinished() {
-    phase=creating
-    read_ending
-    save_record phase=creating "partuuid=$partuuid" "serial=$known" "name=$named" "ending=$ending"
-}
-
 load_record() {
     phase='' partuuid='' known=''
     [ -e "$record" ] || return 0
@@ -201,7 +189,8 @@ locate_system_pool() {
 release_old_volumes() {
     for member in $(lsblk -nrpo NAME,FSTYPE "$drive" | sed -n 's/ LVM2_member$//p'); do
         old=$(lvm pvs --devices "$member" --noheadings -o vg_name "$member" | tr -d ' ') || die "cannot read $member"
-        [ -z "$old" ] || lvm vgchange --devices "$member" -an "$old" >&2 || die "volume group $old is in use"
+        # A volume group whose creation was cut short has no name, and nothing to switch off.
+        [ -z "$old" ] || [ "$old" = '[unknown]' ] || lvm vgchange --devices "$member" -an "$old" >&2 || die "volume group $old is in use"
     done
 }
 
@@ -301,7 +290,8 @@ locate_data_pool() {
     partuuid=$(cat /proc/sys/kernel/random/uuid)
     save_record phase=creating "partuuid=$partuuid" "serial=$serial" "name=$named"
     partition_drive
-    save_unfinished
+    # A drive without TRIM still shows its old bytes there, and they would count as somebody's data from now on.
+    clear_points "$partition" || die 'cannot clear the new partition'
     withdraw_consent || die 'cannot withdraw the erase consent'
 }
 
@@ -341,42 +331,63 @@ on_pool() {
 }
 field() { on_pool "$1" --noheadings --nosuffix --units b --separator '|' -o "$2" "$3" | tr -d ' '; }
 
-# What the partition holds counts more than an unfinished record: somebody may have used it since. It is filled only
-# if it is blank, or holds our volume group without any volume. A whole pool is kept, and anything else is refused.
+# What the partition holds counts more than an unfinished record: somebody may have used it since. It is filled only if
+# it is blank, or holds what this script began: the PV has the UUID of the partition, and the volume group keeps its tag
+# until the record says ready, so nobody has used it before. A whole pool is kept, and anything else is refused.
 judge_partition() {
-    own=0
+    begun=nothing volumes=
     found=$(wipefs --noheadings -O TYPE "$device") || die "cannot read $device"
-    if [ -z "$found" ] && cmp -s -n "$blank" "$device" /dev/zero; then
-        [ -n "$phase" ] || save_unfinished
-        read_ending
-        if [ "$ending" = "$(recorded ending)" ] || [ "$(tr -d '\000' <"$run/ending" | wc -c)" = 0 ]; then return 0; fi
+    if [ -z "$found" ] && cmp -s -n "$blank" "$device" /dev/zero && points_blank "$partition"; then
+        [ -n "$phase" ] || save_record phase=creating "partuuid=$partuuid" "serial=$known"
+        phase=creating
+        return 0
     fi
     foreign='the pool partition holds data this node did not write'
     [ -n "$phase" ] || die "$foreign"
-    found=$(on_pool pvs --noheadings -o vg_name "$device") && [ "$(printf '%s\n' "$found" | tr -d ' ')" = "$vg" ] ||
-        die "$foreign"
-    found=$(on_pool lvs -a --noheadings -o lv_name "$vg") || die "cannot list the volumes of $vg"
-    found=$(printf '%s\n' "$found" | tr -d ' []')
-    if [ -z "$found" ]; then
-        own=1
-    elif printf '%s\n' "$found" | grep -qx "$thin"; then
+    found=$(on_pool pvs --noheadings --separator '|' -o pv_uuid,vg_name,vg_tags "$device") || die "$foreign"
+    found=$(printf '%s\n' "$found" | tr -d ' ')
+    case "$found" in
+        "$pv_uuid||" | "$pv_uuid|[unknown]|") begun=label; return 0 ;;
+        *"|$vg|"*) ;;
+        *) die "$foreign" ;;
+    esac
+    volumes=$(on_pool lvs -a --noheadings --separator '|' -o lv_name,segtype "$vg") || die "cannot list the volumes of $vg"
+    volumes=$(printf '%s\n' "$volumes" | tr -d ' []')
+    # lvcreate makes a linear volume lvol0, clears it, adds a linear one named like the pool, and only then the pool.
+    if printf '%s\n' "$volumes" | grep -qxF "$thin|thin-pool"; then
         phase=found
+    elif [ "$found" = "$pv_uuid|$vg|$tag" ] &&
+        ! printf '%s\n' "$volumes" | grep -Eqvx "((lvol0(_pmspare)?|$thin(_t(data|meta))?)[|]linear)?"; then
+        begun=group
     else
-        die "$vg holds volumes but no $thin"
+        die "$vg has no pool $thin and is not one this node began"
     fi
 }
 
 create_pool() {
     on_pool vgchange -an "$vg" >/dev/null 2>&1 || true
     [ "$(lsblk -nrpo NAME "$device" | wc -l)" = 1 ] || die 'an unfinished pool is still active'
+    advice='; nothing was changed'
     others=$(timeout 60 lvm vgs --noheadings -o vg_name) || die 'cannot list the volume groups'
+    own=0
+    [ "$begun" != group ] || own=1
     [ "$(printf '%s\n' "$others" | tr -d ' ' | grep -cx "$vg")" = "$own" ] ||
         die "another drive already carries a volume group $vg"
     advice=
     enroll_recovery_key
-    [ "$own" = 0 ] || dd if=/dev/zero of="$device" bs="$blank" count=1 conv=notrunc,fsync status=none ||
-        die 'cannot clear the unfinished pool'
-    on_pool vgcreate --yes --setautoactivation n --physicalextentsize 4m "$vg" "$device" >&2 || die "could not create $vg"
+    # Each step goes on from what an earlier boot left; none of them clears the partition again.
+    if [ "$begun" != group ]; then
+        # A cut can leave our label marked as used without any group, and LVM writes over such a one only with force.
+        force=
+        [ "$begun" = nothing ] || force=-ff
+        # shellcheck disable=SC2086
+        on_pool pvcreate --yes $force --norestorefile --uuid "$pv_uuid" "$device" >&2 ||
+            die "could not prepare $device for LVM"
+        on_pool vgcreate --yes --setautoactivation n --physicalextentsize 4m --addtag "$tag" "$vg" "$device" >&2 ||
+            die "could not create $vg"
+    elif [ -n "$volumes" ]; then
+        on_pool lvremove --yes "$vg" >&2 || die "could not remove the unfinished volumes of $vg"
+    fi
     free=$(field vgs vg_free_count "$vg")
     [ "${free:-0}" -gt 32 ] || die 'the drive is too small for a pool'
     # 64 bytes per 64 KiB chunk, doubled for snapshots, within 64 MiB and the 15.8 GiB LVM limit; LVM keeps a spare copy.
@@ -384,9 +395,10 @@ create_pool() {
     [ "$metadata" -ge 16 ] || metadata=16
     [ "$metadata" -le 3968 ] || metadata=3968
     # A twentieth stays free, so that a full pool can still be extended. A full pool fails writes at once; DRBD then
-    # drops this replica instead of stalling its peers.
+    # drops this replica instead of stalling its peers. LVM takes --errorwhenfull only for a pool that exists already.
     on_pool lvcreate --yes --type thin-pool --name "$thin" --extents $((free - 2 * metadata - free / 20)) \
-        --poolmetadatasize $((metadata * 4))m --poolmetadataspare y --chunksize 64k --zero y --errorwhenfull y "$vg" >&2 ||
+        --poolmetadatasize $((metadata * 4))m --poolmetadataspare y --chunksize 64k --zero y \
+        --config activation/error_when_full=1 "$vg" >&2 ||
         die "could not create $vg/$thin"
     vg_uuid=$(field vgs vg_uuid "$vg")
     size=$(field lvs lv_size "$vg/$thin")
@@ -418,6 +430,10 @@ LEVELS
         advice=
         save_record phase=ready "partuuid=$partuuid" "serial=$known" "name=$named" "vg_uuid=$found" "size=$size"
     fi
+    # Only now may the pool be used, and from now on nothing of it counts as unfinished.
+    case ",$(field vgs vg_tags "$vg")," in
+        *",$tag,"*) on_pool vgchange --deltag "$tag" "$vg" >&2 || die "could not mark $vg as finished" ;;
+    esac
 }
 
 partition='' named='' consent=''
@@ -430,6 +446,8 @@ else
     locate_data_pool
 fi
 open_partition
+# LVM wants the 32 digits of a UUID in groups of 6-4-4-4-4-4-6.
+pv_uuid=$(printf '%s\n' "$partuuid" | tr -d - | sed -E 's/^(.{6})(.{4})(.{4})(.{4})(.{4})(.{4})/\1-\2-\3-\4-\5-\6-/')
 case "$phase" in '' | creating) judge_partition ;; esac
 [ "$phase" != creating ] || create_pool
 activate_pool

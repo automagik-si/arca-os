@@ -368,6 +368,8 @@ case "$numbers" in
         layout
         [ "$numbers" = "$wanted" ] && [ -b "$(part 10)" ] && [ -b "$(part "${wanted##* }")" ] ||
             die 'provisioning did not create the data volumes'
+        # Old bytes of an erased drive must not look like data in the new pool partition.
+        [ "${wanted##* }" != 11 ] || clear_points "$(part 11)" || die 'could not clear the storage pool partition'
         # Only the boot that created the data volumes may apply the ESP commissioning seed.
         : >/run/arca-os2/first-boot
         ;;

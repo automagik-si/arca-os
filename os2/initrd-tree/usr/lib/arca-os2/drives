@@ -82,7 +82,32 @@ drive_idle() {
         ! printf '%s\n' "$users" | grep -Eqvx '[^ ]+ (disk|part) ?'
 }
 
-# No partition, no known signature, and zeros at both ends, where DRBD and others keep unlisted metadata.
+# The last MiB of a device and 64 evenly spaced ones, behind the 16 MiB that a LUKS header takes.
+points() {
+    header=16777216
+    size=$(blockdev --getsize64 "$1") && [ "$size" -gt "$header" ] || return 1
+    point=0
+    while [ "$point" -lt 64 ]; do
+        echo $((header / 1048576 + point * ((size - header) / 1048576) / 64))
+        point=$((point + 1))
+    done
+    echo $((size / 1048576 - 1))
+}
+points_blank() {
+    offsets=$(points "$1") || return 1
+    for offset in $offsets; do
+        cmp -s -n 1048576 -i $((offset * 1048576)):0 "$1" /dev/zero || return 1
+    done
+}
+clear_points() {
+    offsets=$(points "$1") || return 1
+    for offset in $offsets; do
+        dd if=/dev/zero of="$1" bs=1048576 seek="$offset" count=1 conv=notrunc status=none || return 1
+    done
+    sync "$1"
+}
+
+# No partition, no known signature, and zeros at both ends, where DRBD and others keep unlisted metadata, and between.
 drive_empty() {
     problem="cannot read $1"
     found=$(wipefs --noheadings -O TYPE "$1") && bytes=$(blockdev --getsize64 "$1") || return 1
@@ -93,5 +118,5 @@ drive_empty() {
     problem="$1 is not blank"
     edge=16777216
     [ "$bytes" -ge $((edge * 2)) ] && cmp -s -n $edge "$1" /dev/zero &&
-        cmp -s -n $edge -i $((bytes - edge)):0 "$1" /dev/zero
+        cmp -s -n $edge -i $((bytes - edge)):0 "$1" /dev/zero && points_blank "$1"
 }

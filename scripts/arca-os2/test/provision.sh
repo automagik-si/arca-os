@@ -100,6 +100,11 @@ cp -r "\$definitions" "$tmp/definitions"
 last=\$(ls -d "\$definitions"/*.conf | wc -l)
 [ ! -e "$tmp/repart-last" ] || last=\$(cat "$tmp/repart-last")
 for n in \$(seq 5 "\$last"); do echo "$tmp/part\$n \$n" >>"$tmp/layout"; : >"$tmp/part\$n"; done
+# The pool partition keeps the old bytes of a drive without TRIM; a LUKS header may take its first 16 MiB.
+if [ "\$last" -ge 11 ]; then
+    truncate -s 24M "$tmp/part11"
+    for mib in 2 16 20 23; do printf old | dd of="$tmp/part11" bs=1M seek=\$mib conv=notrunc status=none; done
+fi
 EOF
 # Model a failed read even when the fixture runs with privileged filesystem access.
 cat >"$stub/od" <<EOF
@@ -161,7 +166,7 @@ EOF
 printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>\"$tmp/systemctl\"" >"$stub/systemctl"
 cat >"$stub/blockdev" <<EOF
 #!/bin/sh
-case "\$1 \$2" in "--getsize64 $tmp/target") cat "$tmp/target-size" ;; "--getsz $tmp/part"*) echo 2048 ;; esac
+case "\$1 \$2" in "--getsize64 $tmp/target") cat "$tmp/target-size" ;; "--getsize64 $tmp/part11") stat -c %s "$tmp/part11" ;; "--getsz $tmp/part"*) echo 2048 ;; esac
 EOF
 printf '%s\n' '#!/bin/sh' "cat \"$tmp/target-signature\"" >"$stub/wipefs"
 printf '%s\n' '#!/bin/sh' "echo \"modprobe \$*\" >>\"$tmp/mounts\"" >"$stub/modprobe"
@@ -229,6 +234,8 @@ run 1 2 3 4
 provision
 [[ -e $tmp/run/arca-os2/first-boot && $(cat "$tmp/calls") == repart ]]
 [[ $(cat "$tmp/repart-umask") == 0022 ]]
+# What the drive held before must not look like data in the new pool partition, and its LUKS header must stay.
+[[ $(head -c 16M "$tmp/part11" | tr -d '\0') == old && $(tail -c 8M "$tmp/part11" | tr -d '\0' | wc -c) == 0 ]]
 grep -Fxq 'profile=no-tpm2-opt-in' "$tmp/run/arca-os2/posture"
 grep -Fxq 'tpm2_present=true' "$tmp/run/arca-os2/posture"
 rm "$tmp/lib/encryption-profile"

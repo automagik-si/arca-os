@@ -519,7 +519,7 @@ What happens to a named drive that this system has no record of:
 
 | The drive holds | Without `erase` | With `erase` |
 | --- | --- | --- |
-| nothing: no partitions, no signature `wipefs` knows, zeros at both ends | new pool | new pool |
+| nothing: no partitions, no signature `wipefs` knows, zeros where they are checked | new pool | new pool |
 | a pool of Arca OS as its only partition | **the pool is kept** and used | erased, new pool |
 | anything else, or a pool that does not open or is damaged | refused, nothing is changed | erased, new pool |
 | anything that is mounted or otherwise in use | refused, nothing is changed | refused, nothing is changed |
@@ -532,8 +532,9 @@ take the line out and it is gone. After that the drive is judged as in the table
 written to it later is never erased without a new line. A pool that this system has
 finished is never erased, with or without the line.
 
-"Zeros at both ends" means the first and last 16 MiB. The space between them is not read,
-because that would take hours. A drive with data only there counts as blank.
+Zeros are checked in the first and last 16 MiB and in 64 evenly spaced MiB between them.
+The rest is not read, because that would take hours. A drive with data only in the gaps
+counts as blank, and one with old bytes in a checked place needs `erase`.
 
 `arca-os2-storage-pools.service` prepares and activates the pools on every boot
 before Arca starts, one after the other with a time limit each. It records its
@@ -543,15 +544,18 @@ partition holds now, whatever the record says:
 
 | The partition of an unfinished pool holds | The next boot |
 | --- | --- |
-| nothing: no signature, zeros in the first MiB, the last MiB as it was | creates the pool |
-| our volume group without any volume | creates the pool again |
+| nothing: no signature, zeros in the first and last MiB and in 64 between them | creates the pool |
+| what this system began: a volume group with the tag `arca-unfinished`, without a named volume | finishes the pool |
 | our volume group with its thin pool | keeps the pool as it is and uses it |
 | anything else | refuses it, nothing is changed |
 
-A refused data drive needs a new `erase` line. The system pool has no such line. If
-nothing in it is needed, fill the first and last MiB of partition 11 with zeros from
-rescue Linux; an encrypted one needs a reinstallation instead. A power loss while the
-partition itself is made can also leave a drive that is refused and needs the line.
+The tag goes away when the pool is recorded as finished, before anything can use it.
+
+The places that are checked are cleared once, right after a new partition is made, because
+a drive without TRIM still shows its old bytes there. A power loss between the two leaves
+a partition that is refused. A refused data drive needs a new `erase` line. The system
+pool has no such line. If nothing in it is needed, clear partition 11 with
+`blkdiscard --zeroout` from rescue Linux; an encrypted one needs a reinstallation instead.
 
 The pools follow the encryption of the system volumes. Sealed pools print their
 recovery keys on the console once, like the other volumes.
