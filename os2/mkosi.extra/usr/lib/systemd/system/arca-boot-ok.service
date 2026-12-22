@@ -9,9 +9,10 @@ OnFailure=arca-boot-fail-reboot.service
 [Service]
 Type=oneshot
 ExecStart=/usr/lib/arca-os2/boot-ok
-ExecStartPost=-/usr/lib/arca-os2/os-update confirm
+ExecStartPost=/usr/lib/arca-os2/os-update confirm
 RemainAfterExit=yes
-TimeoutStartSec=90s
+# Two minutes for Arca, three for the network and Arca Link of a version on trial, and what the commands take.
+TimeoutStartSec=8min
 
 [Install]
 RequiredBy=boot-complete.target

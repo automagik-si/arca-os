@@ -1,0 +1,132 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+)
+
+// attempt is a version this machine tried, with the digest of the signed release it came from.
+type attempt struct {
+	Version string `json:"version"`
+	Digest  string `json:"digest,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// staged is what the inactive slot was written with.
+type staged struct {
+	attempt
+
+	// Image is the SHA-256 of the unpacked boot image.
+	Image string `json:"image,omitempty"`
+}
+
+// trial is the restart the owner approved last, with what worked before it.
+type trial struct {
+	attempt
+
+	Probes []probe `json:"probes"`
+}
+
+// history is what the helper remembers across versions, in a file only root can open. Another version of the helper reads
+// it after an update and after a rollback, so a field may be added but never change its meaning.
+type history struct {
+	// Confirmed is the newest version that ever ran healthy here.
+	Confirmed string    `json:"confirmed,omitempty"`
+	Staged    *staged   `json:"staged,omitempty"`
+	Trial     *trial    `json:"trial,omitempty"`
+	Failed    []attempt `json:"failed,omitempty"`
+	// Retired are the update keys a confirmed version withdrew.
+	Retired [][]byte `json:"retired_keys,omitempty"`
+}
+
+func (m *machine) historyFile() string {
+	return filepath.Join(m.records, "update-history.json")
+}
+
+// history never fails: without its memory the machine must still take a newer version.
+func (m *machine) history() *history {
+	h := &history{}
+
+	data, err := os.ReadFile(m.historyFile())
+	if err != nil {
+		return h
+	}
+
+	err = json.Unmarshal(data, h)
+	if err != nil {
+		return &history{}
+	}
+
+	return h
+}
+
+// remember replaces the file in one step, so a cut leaves the old one or the new one.
+func (m *machine) remember(h *history) error {
+	data, err := json.Marshal(h)
+	if err != nil {
+		return err
+	}
+
+	partial := m.historyFile() + ".new"
+
+	file, err := os.OpenFile(partial, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = file.Close() }()
+
+	_, err = file.Write(data)
+	if err != nil {
+		return err
+	}
+
+	err = file.Sync()
+	if err != nil {
+		return err
+	}
+
+	err = os.Rename(partial, m.historyFile())
+	if err != nil {
+		return err
+	}
+
+	return m.flush(m.records)
+}
+
+// learn adds the versions whose boot images say that they used up their tries.
+func (h *history) learn(s *state) {
+	for _, e := range s.entries {
+		if e.version <= s.version || !e.failed() || h.failure(e.version) != nil {
+			continue
+		}
+
+		failed := attempt{Version: e.version, Reason: "it did not start"}
+
+		if h.Trial != nil && h.Trial.Version == e.version {
+			failed.Digest = h.Trial.Digest
+
+			if h.Trial.Reason != "" {
+				failed.Reason = h.Trial.Reason
+			}
+		}
+
+		h.Failed = append(h.Failed, failed)
+	}
+}
+
+func (h *history) failure(version string) *attempt {
+	for i := range h.Failed {
+		if h.Failed[i].Version == version {
+			return &h.Failed[i]
+		}
+	}
+
+	return nil
+}
+
+func (h *history) forget(drop func(version string) bool) {
+	h.Failed = slices.DeleteFunc(h.Failed, func(a attempt) bool { return drop(a.Version) })
+}

@@ -37,8 +37,9 @@ key=$bundle/certs/update-E1.key
 cert=$bundle/certs/update-E1.crt
 [[ $(cert_hash "$chain") == "$(sed -n 's/^update_ca_sha256=//p' "$build/ca.info")" ]] ||
     die 'publishing CA does not match the image update trust'
-[[ $(openssl pkey -in "$edkey" -pubout -outform DER | sha256sum | awk '{print $1}') == \
-   "$(sed -n 's/^update_ed25519_sha256=//p' "$build/ca.info")" ]] ||
+# Machines run the version before this one, so its signer must be a key of that image too. See "Update keys" in the README.
+signer=$(openssl pkey -in "$edkey" -pubout -outform DER | sha256sum | cut -d' ' -f1)
+grep -qxE "update_(offline_)?ed25519_sha256=$signer" "$build/ca.info" ||
     die 'Ed25519 signer does not match the image update trust'
 (cd "$build" && sha256sum -c --quiet SHA256SUMS)
 mkdir -p "$tree"

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	apiupdate "github.com/lxc/incus-os/incus-osd/api/images"
@@ -19,13 +20,17 @@ import (
 
 const (
 	maxMetadata = 1 << 20
-	// Two boot images and one being written must fit in the 1 GiB ESP.
-	maxUKI = 300 << 20
+	// Two boot images and what a power cut can leave of a third must fit in the 2 GiB ESP.
+	maxUKI = 600 << 20
 	// No artifact compresses to more than its slot plus gzip's own framing.
 	gzipOverhead = 4 << 20
 )
 
-var versionPattern = regexp.MustCompile(`^[0-9]{12}$`)
+var (
+	versionPattern = regexp.MustCompile(`^[0-9]{12}$`)
+	channelPattern = regexp.MustCompile(`^[a-z]{1,16}$`)
+	digestPattern  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
 
 // artifact is one file of a release, bound to its slot by its name.
 type artifact struct {
@@ -36,8 +41,16 @@ type artifact struct {
 	limit  int64
 }
 
+// request is the release the owner approved, as Arca names it. Everything in it is compared with the signed metadata.
+type request struct {
+	version string
+	channel string
+	digest  string
+	retry   bool
+}
+
 // readRelease reads the signature, the metadata length and the metadata, and checks them before anything else is read.
-func readRelease(in io.Reader, key ed25519.PublicKey, origin string, version string, slot slot) ([]artifact, error) {
+func readRelease(in io.Reader, keys [][]byte, origin string, want request, slot slot) ([]artifact, error) {
 	header := make([]byte, ed25519.SignatureSize+4)
 
 	_, err := io.ReadFull(in, header)
@@ -57,14 +70,19 @@ func readRelease(in io.Reader, key ed25519.PublicKey, origin string, version str
 		return nil, fail(kindInput, "the release ended before its metadata")
 	}
 
-	if len(key) != ed25519.PublicKeySize || !ed25519.Verify(key, raw, header[:ed25519.SignatureSize]) {
-		return nil, fail(kindSignature, "the release is not signed by the key in this image")
+	if !signedBy(keys, raw, header[:ed25519.SignatureSize]) {
+		return nil, fail(kindSignature, "the release is not signed by a key this image trusts")
 	}
 
-	return parseRelease(raw, origin, version, slot)
+	digest := sha256.Sum256(raw)
+	if hex.EncodeToString(digest[:]) != want.digest {
+		return nil, fail(kindVersion, "the signed release is not the one that was approved")
+	}
+
+	return parseRelease(raw, origin, want, slot)
 }
 
-func parseRelease(raw []byte, origin string, version string, slot slot) ([]artifact, error) {
+func parseRelease(raw []byte, origin string, want request, slot slot) ([]artifact, error) {
 	var update apiupdate.Update
 
 	err := json.Unmarshal(raw, &update)
@@ -72,8 +90,12 @@ func parseRelease(raw []byte, origin string, version string, slot slot) ([]artif
 		return nil, fail(kindMetadata, "the release metadata cannot be read")
 	}
 
-	if update.Version != version {
-		return nil, fail(kindVersion, "the signed release is version %.32q, not %s", update.Version, version)
+	if update.Version != want.version {
+		return nil, fail(kindVersion, "the signed release is version %.32q, not %s", update.Version, want.version)
+	}
+
+	if !slices.Contains(update.Channels, want.channel) {
+		return nil, fail(kindMetadata, "version %s is not released for the %s channel", want.version, want.channel)
 	}
 
 	// The tree's origin names the encryption and Secure Boot profile, which an update must never change.
@@ -81,7 +103,7 @@ func parseRelease(raw []byte, origin string, version string, slot slot) ([]artif
 		return nil, fail(kindMetadata, "the release is for %.80q and this image takes only %q", update.Origin, origin)
 	}
 
-	name := `x86_64/ArcaOS_` + version
+	name := `x86_64/ArcaOS_` + want.version
 	wanted := map[apiupdate.UpdateFileType]struct {
 		name  *regexp.Regexp
 		limit int64
@@ -95,17 +117,17 @@ func parseRelease(raw []byte, origin string, version string, slot slot) ([]artif
 	artifacts := []artifact{}
 
 	for _, file := range update.Files {
-		want, ok := wanted[file.Type]
+		part, ok := wanted[file.Type]
 		if !ok || file.Component != apiupdate.UpdateFileComponentOS || file.Architecture != apiupdate.UpdateFileArchitecture64BitX86 {
 			continue
 		}
 
 		digest, err := hex.DecodeString(file.Sha256)
-		if err != nil || len(digest) != sha256.Size || !want.name.MatchString(file.Filename) {
+		if err != nil || len(digest) != sha256.Size || !part.name.MatchString(file.Filename) {
 			return nil, fail(kindMetadata, "the release names a file this image cannot place")
 		}
 
-		if file.Size <= 0 || file.Size > want.limit+gzipOverhead {
+		if file.Size <= 0 || file.Size > part.limit+gzipOverhead {
 			return nil, fail(kindMetadata, "a file of the release is larger than its slot")
 		}
 
@@ -120,7 +142,7 @@ func parseRelease(raw []byte, origin string, version string, slot slot) ([]artif
 			name:   strings.TrimSuffix(filepath.Base(file.Filename), ".gz"),
 			sha256: strings.ToLower(file.Sha256),
 			size:   file.Size,
-			limit:  want.limit,
+			limit:  part.limit,
 		})
 	}
 

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -21,16 +20,31 @@ type machine struct {
 	osRelease string
 	cmdline   string
 	disk      string
+	boot      string
 	esp       string
 	loader    string
 	efivars   string
 	staging   string
+	records   string
 	lock      string
-	free      func(path string) (int64, error)
 	held      *os.File
 	sysupdate string
 	systemctl string
+	ip        string
+	nft       string
+	link      []string
+	free      func(path string) (int64, error)
+	flush     func(path string) error
+	started   func() time.Time
+	knock     func(address string)
+	// How long a gateway may take to answer before a restart, how long a version on trial may take, and between two looks.
+	patience time.Duration
+	limit    time.Duration
+	pause    time.Duration
 }
+
+// tries is how often a version may fail before systemd-boot returns to the other one.
+const tries = 3
 
 func installed() *machine {
 	return &machine{
@@ -38,14 +52,26 @@ func installed() *machine {
 		osRelease: "/usr/lib/os-release",
 		cmdline:   "/proc/cmdline",
 		disk:      "/run/arca-os2/disk",
+		boot:      "/boot",
 		esp:       "/boot/EFI/Linux",
 		loader:    "/boot/loader/loader.conf",
 		efivars:   "/sys/firmware/efi/efivars",
 		staging:   "/var/lib/arca-os2/update",
+		records:   "/var/lib/arca-os2",
 		lock:      "/run/arca-os2/os-update.lock",
 		sysupdate: "/usr/lib/systemd/systemd-sysupdate",
 		systemctl: "/usr/bin/systemctl",
-		free:      freeSpace,
+		ip:        "/usr/bin/ip",
+		nft:       "/usr/sbin/nft",
+		// Arca's own state is read as Arca's own user.
+		link:     []string{"/usr/sbin/runuser", "-u", "arca", "--", "/usr/local/bin/arca", "link", "peers", "--config", "/etc/arca/node.json"},
+		free:     freeSpace,
+		flush:    syncVolume,
+		started:  bootTime,
+		knock:    knock,
+		patience: 10 * time.Second,
+		limit:    3 * time.Minute,
+		pause:    2 * time.Second,
 	}
 }
 
@@ -77,13 +103,19 @@ func (s slot) partitions() []partition {
 	return []partition{s.data, s.verity, s.signature}
 }
 
-// entry is a boot image on the ESP. systemd-boot keeps the tries left and done in the file name.
+// entry is a boot image on the ESP. systemd-boot keeps the tries left and done in the file name:
+// +0-0 is staged and waits for the owner's restart, +3-0 may start, +0-3 used up its tries, and +0 was set aside.
 type entry struct {
 	file    string
 	version string
 	counted bool
+	fresh   bool
 	left    int
 	done    int
+}
+
+func (e entry) failed() bool {
+	return e.counted && e.left == 0 && e.done > 0
 }
 
 type state struct {
@@ -171,10 +203,6 @@ func (m *machine) imageFile(name string) string {
 // origin is the signed name of the only update tree this image follows.
 func (m *machine) origin() string {
 	return "arca-os2/" + m.imageFile("encryption-profile") + "/" + m.imageFile("secure-boot-profile")
-}
-
-func (m *machine) key() ([]byte, error) {
-	return os.ReadFile(filepath.Join(m.image, "update-ed25519.pub"))
 }
 
 // table reads the partition table from the disk itself, since udev's copy can be older than the last label change.
@@ -347,7 +375,7 @@ func (m *machine) entries() ([]entry, error) {
 		}
 
 		// A power cut while FAT renames an image leaves it empty under its new name. systemd-boot skips it, so it does
-		// not count here either, and the next update removes it.
+		// not count here either.
 		if info.Size() == 0 {
 			continue
 		}
@@ -356,6 +384,7 @@ func (m *machine) entries() ([]entry, error) {
 		if e.counted {
 			e.left, _ = strconv.Atoi(match[2])
 			e.done, _ = strconv.Atoi("0" + match[3])
+			e.fresh = match[3] != "" && e.done == 0
 		}
 
 		entries = append(entries, e)
@@ -364,20 +393,15 @@ func (m *machine) entries() ([]entry, error) {
 	return entries, nil
 }
 
-// entry returns the boot image of version, but only when there is exactly one.
+// entry returns the boot image of version. A power cut can leave it under two names, and then the confirmed one counts, or
+// the one with the most tries.
 func (s *state) entry(version string) *entry {
 	var found *entry
 
-	for i := range s.entries {
-		if s.entries[i].version != version {
-			continue
+	for i, e := range s.entries {
+		if e.version == version && (found == nil || (found.counted && (!e.counted || e.left > found.left))) {
+			found = &s.entries[i]
 		}
-
-		if found != nil {
-			return nil
-		}
-
-		found = &s.entries[i]
 	}
 
 	return found
@@ -392,61 +416,89 @@ func (s *state) spare() *entry {
 	return s.entry(s.inactive.version)
 }
 
-// pending is the staged version the next restart boots.
+// pending is the staged version that an approved restart starts.
 func (s *state) pending() string {
 	e := s.spare()
-	if e == nil || e.version < s.version || (e.counted && e.left == 0) {
+	if e == nil || e.version < s.version || (e.counted && e.left == 0 && !e.fresh) {
 		return ""
 	}
 
 	return e.version
 }
 
-// previous is the older version a rollback can return to.
+// previous is the older version a rollback can return to. It gets new tries even if an earlier rollback to it failed.
 func (s *state) previous() string {
 	e := s.spare()
-	if e == nil || e.version > s.version || (e.counted && e.left == 0) {
+	if e == nil || e.version > s.version {
 		return ""
 	}
 
 	return e.version
 }
 
-// failed is the version that used up its tries. An owner's rollback leaves no tries done, so it is not a failure.
-func (s *state) failed() string {
-	for _, e := range s.entries {
-		if e.version != s.version && e.counted && e.left == 0 && e.done > 0 {
-			return e.version
-		}
+// trying says whether the running version still has to prove itself. A version that systemd-boot fell back to does not:
+// its boot image can carry a counter as well, but the restart that the owner approved named the other version.
+func (s *state) trying(h *history) bool {
+	current := s.entry(s.version)
+	if current == nil || !current.counted {
+		return false
 	}
 
-	return ""
+	// Without the record, three tries in all tell a trial from a version that was set aside with none.
+	if h.Trial == nil {
+		return s.previous() != "" && current.left+current.done == tries
+	}
+
+	return h.Trial.Version == s.version
 }
 
 type report struct {
-	Schema    int    `json:"schema"`
-	Version   string `json:"version"`
-	Origin    string `json:"origin"`
-	Key       string `json:"key"`
-	Trying    bool   `json:"trying"`
-	TriesDone int    `json:"tries_done"`
-	Pending   string `json:"pending,omitempty"`
-	Previous  string `json:"previous,omitempty"`
-	Failed    string `json:"failed,omitempty"`
-	Busy      bool   `json:"busy"`
+	Schema        int       `json:"schema"`
+	Version       string    `json:"version"`
+	Origin        string    `json:"origin"`
+	Keys          [][]byte  `json:"keys"`
+	Trying        bool      `json:"trying"`
+	TriesDone     int       `json:"tries_done"`
+	Pending       string    `json:"pending,omitempty"`
+	PendingDigest string    `json:"pending_digest,omitempty"`
+	Previous      string    `json:"previous,omitempty"`
+	Confirmed     string    `json:"confirmed,omitempty"`
+	Failed        []attempt `json:"failed"`
+	// Returned is the older version of a rollback that failed.
+	Returned string `json:"returned,omitempty"`
+	// Blocked says why no version can be staged now, and what to do.
+	Blocked string `json:"blocked,omitempty"`
+	Busy    bool   `json:"busy"`
 }
 
 func (m *machine) report(s *state) report {
-	key, _ := m.key()
-	current := s.entry(s.version)
+	h := m.history()
+	h.learn(s)
+	h.forget(func(version string) bool { return version <= s.version || version == s.pending() })
 
+	keys, _ := m.keys(h)
 	r := report{
-		Schema: 1, Version: s.version, Origin: m.origin(), Key: base64.StdEncoding.EncodeToString(key),
-		Pending: s.pending(), Previous: s.previous(), Failed: s.failed(), Busy: m.busy(),
+		Schema: 1, Version: s.version, Origin: m.origin(), Keys: keys, Trying: s.trying(h), Pending: s.pending(),
+		Previous: s.previous(), Confirmed: h.Confirmed, Failed: append([]attempt{}, h.Failed...), Busy: m.busy(),
 	}
 
+	if r.Pending != "" && h.Staged != nil && h.Staged.Version == r.Pending {
+		r.PendingDigest = h.Staged.Digest
+	}
+
+	current := s.entry(s.version)
 	if current != nil {
-		r.Trying, r.TriesDone = current.counted, current.done
+		r.TriesDone = current.done
+	}
+
+	err := s.settled()
+	if err != nil {
+		r.Blocked = err.Error()
+	}
+
+	spare := s.spare()
+	if spare != nil && spare.version < s.version && spare.failed() {
+		r.Returned = spare.version
 	}
 
 	return r

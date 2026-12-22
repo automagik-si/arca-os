@@ -1,10 +1,13 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -18,18 +21,21 @@ const (
 )
 
 // stage checks the whole release on its own copy, and only then touches the disk.
-func (m *machine) stage(version string, retry bool, in io.Reader) error {
+func (m *machine) stage(want request, in io.Reader) error {
 	s, err := m.read()
 	if err != nil {
 		return err
 	}
 
-	err = s.accepts(version, retry)
+	h := m.history()
+	h.learn(s)
+
+	err = s.accepts(want, h)
 	if err != nil {
 		return err
 	}
 
-	key, err := m.key()
+	keys, err := m.keys(h)
 	if err != nil {
 		return err
 	}
@@ -41,7 +47,7 @@ func (m *machine) stage(version string, retry bool, in io.Reader) error {
 
 	defer func() { _ = m.empty() }()
 
-	artifacts, err := readRelease(in, key, m.origin(), version, s.inactive)
+	artifacts, err := readRelease(in, keys, m.origin(), want, s.inactive)
 	if err != nil {
 		return err
 	}
@@ -64,7 +70,39 @@ func (m *machine) stage(version string, retry bool, in io.Reader) error {
 		}
 	}
 
-	return m.write(s, version)
+	image := filepath.Join(m.staging, "ArcaOS_"+want.version+".efi")
+
+	err = m.bootable(image)
+	if err != nil {
+		return err
+	}
+
+	digest, err := digestOf(image)
+	if err != nil {
+		return err
+	}
+
+	h.Staged = &staged{attempt: attempt{Version: want.version, Digest: want.digest}, Image: digest}
+
+	return m.write(s, h)
+}
+
+func digestOf(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+
+	defer func() { _ = file.Close() }()
+
+	hash := sha256.New()
+
+	_, err = io.Copy(hash, file)
+	if err != nil {
+		return "", err
+	}
+
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 // room keeps the reserve of the root volume free, so an update never fills it.
@@ -81,38 +119,45 @@ func (m *machine) room(need int64) error {
 	return nil
 }
 
-// accepts allows only a version newer than the running one, and a failed one only when the owner asks for it again.
-func (s *state) accepts(version string, retry bool) error {
+// accepts allows only a version newer than the running one and no older than any that was confirmed here, and a failed
+// one only when the owner asks for it again.
+func (s *state) accepts(want request, h *history) error {
+	version := want.version
+
 	if version <= s.version {
 		return fail(kindVersion, "version %s is not newer than the running %s", version, s.version)
+	}
+
+	if version < h.Confirmed {
+		return fail(kindVersion, "version %s is older than %s, which already ran on this machine", version, h.Confirmed)
 	}
 
 	if version == s.pending() {
 		return fail(kindState, "version %s is already staged", version)
 	}
 
-	failed := s.failed() == version
-	if failed && !retry {
-		return fail(kindState, "version %s failed to boot on this machine", version)
+	failed := h.failure(version) != nil
+	if failed && !want.retry {
+		return fail(kindState, "version %s failed on this machine and needs a retry", version)
 	}
 
-	if !failed && retry {
+	if !failed && want.retry {
 		return fail(kindState, "version %s did not fail on this machine", version)
 	}
 
+	return s.settled()
+}
+
+// settled refuses every update while the other slot is still needed.
+func (s *state) settled() error {
 	// Until the running version is confirmed, the other slot is what the machine falls back to.
 	current := s.entry(s.version)
-	if current == nil {
-		return fail(kindState, "the running version has no boot image of its own")
+	if current == nil && s.previous() != "" {
+		return fail(kindState, "the boot image of the running version is lost: roll back to %s first, then update", s.previous())
 	}
 
-	if current.counted {
-		return fail(kindState, "the running version is not confirmed yet")
-	}
-
-	// Protects the running slot from a writer that finds its target by label.
-	if s.running.version != s.version && s.running.data.Name != "usr-a" {
-		return fail(kindState, "the running slot does not carry the running version")
+	if current != nil && current.counted {
+		return fail(kindState, "the running version is not confirmed yet: wait ten minutes, and restart the machine if this stays")
 	}
 
 	return nil
@@ -120,7 +165,9 @@ func (s *state) accepts(version string, retry bool) error {
 
 // write empties the inactive slot, fills it and installs its boot image last. A boot image on the ESP therefore always
 // has a complete slot, and the running slot and its boot image are never touched.
-func (m *machine) write(s *state, version string) error {
+func (m *machine) write(s *state, h *history) error {
+	version := h.Staged.Version
+
 	err := m.checkBootSpace(s, version)
 	if err != nil {
 		return err
@@ -131,26 +178,25 @@ func (m *machine) write(s *state, version string) error {
 		return err
 	}
 
+	// The boot images that go now are also the record of what failed.
+	h.forget(func(failed string) bool { return failed == version })
+
+	err = m.remember(h)
+	if err != nil {
+		return err
+	}
+
 	err = m.dropBootImages(s)
 	if err != nil {
 		return err
 	}
 
-	for index, p := range s.running.partitions() {
-		err = relabel(s.disk, p, "ArcaOS_"+s.version+slotSuffixes[index])
-		if err != nil {
-			return err
-		}
+	err = m.relabel(s)
+	if err != nil {
+		return err
 	}
 
-	for _, p := range s.inactive.partitions() {
-		err = relabel(s.disk, p, "_empty")
-		if err != nil {
-			return err
-		}
-	}
-
-	// systemd-sysupdate writes the three partitions, then the boot image with three tries.
+	// systemd-sysupdate writes the three partitions, then the boot image with no tries, so nothing starts it yet.
 	writer := command(m.sysupdate, "update", version)
 	writer.Stdout = os.Stderr
 	writer.Stderr = os.Stderr
@@ -161,12 +207,42 @@ func (m *machine) write(s *state, version string) error {
 		return fail(kindInternal, "systemd-sysupdate could not write the inactive slot: %v", err)
 	}
 
-	err = syncVolume(m.esp)
+	err = m.flush(m.esp)
 	if err != nil {
 		return err
 	}
 
 	return m.verify(s, version)
+}
+
+// relabel gives both slots the names the writer goes by. A power cut can leave any mix of old and new ones, and the slots
+// were told apart without them, so every name that differs is set again.
+func (m *machine) relabel(s *state) error {
+	for index, p := range s.running.partitions() {
+		err := relabel(s.disk, p, "ArcaOS_"+s.version+slotSuffixes[index])
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, p := range s.inactive.partitions() {
+		err := relabel(s.disk, p, "_empty")
+		if err != nil {
+			return err
+		}
+	}
+
+	// The writer finds its target by these names, so it starts only if the disk has them.
+	named, err := m.read()
+	if err != nil {
+		return err
+	}
+
+	if named.running.version != s.version || slices.ContainsFunc(named.inactive.partitions(), func(p partition) bool { return p.Name != "_empty" }) {
+		return fail(kindInternal, "the slots could not be labelled")
+	}
+
+	return nil
 }
 
 // clearLoaderDefault repairs the loader.conf of older images. systemd-boot 257 never matches its default against a
@@ -190,7 +266,7 @@ func (m *machine) clearLoaderDefault() error {
 	}
 
 	// The new content must be on disk before it takes the name.
-	err = syncVolume(m.esp)
+	err = m.flush(m.esp)
 	if err != nil {
 		return err
 	}
@@ -200,7 +276,7 @@ func (m *machine) clearLoaderDefault() error {
 		return err
 	}
 
-	return syncVolume(m.esp)
+	return m.flush(m.esp)
 }
 
 // verify compares the disk with what it was: only the inactive slot may have changed.
@@ -279,7 +355,13 @@ func (m *machine) stale(s *state) ([]string, error) {
 		}
 	}
 
-	return stale, nil
+	// fsck.fat keeps what it finds without a name after a power cut, a whole boot image at worst.
+	saved, err := filepath.Glob(filepath.Join(m.boot, "FSCK[0-9]*.REC"))
+	if err != nil {
+		return nil, err
+	}
+
+	return append(stale, saved...), nil
 }
 
 // dropBootImages reaches the disk before the slot changes, so a power cut cannot leave an image for a half-written slot.
@@ -296,7 +378,7 @@ func (m *machine) dropBootImages(s *state) error {
 		}
 	}
 
-	return syncVolume(m.esp)
+	return m.flush(m.esp)
 }
 
 func relabel(disk string, p partition, label string) error {
@@ -312,6 +394,7 @@ func relabel(disk string, p partition, label string) error {
 	return nil
 }
 
+// restart gives the staged version its three tries. Until then no restart can start it.
 func (m *machine) restart(version string) error {
 	s, err := m.read()
 	if err != nil {
@@ -322,7 +405,28 @@ func (m *machine) restart(version string) error {
 		return fail(kindState, "version %s is not staged", version)
 	}
 
-	return m.reboot()
+	h := m.history()
+	digest := ""
+
+	if h.Staged != nil && h.Staged.Version == version {
+		digest = h.Staged.Digest
+
+		image, err := digestOf(filepath.Join(m.esp, s.spare().file))
+		if err != nil {
+			return err
+		}
+
+		if image != h.Staged.Image {
+			err = m.dropBootImages(s)
+			if err != nil {
+				return err
+			}
+
+			return fail(kindState, "the staged boot image was damaged and is removed: stage version %s again", version)
+		}
+	}
+
+	return m.try(s, h, attempt{Version: version, Digest: digest})
 }
 
 // rollback takes the running version out of the boot order. The previous one gets three tries too, and if they fail
@@ -333,63 +437,119 @@ func (m *machine) rollback(version string) error {
 		return err
 	}
 
-	if s.previous() != version || s.pending() != "" {
+	if s.previous() != version {
 		return fail(kindState, "version %s is not the previous version on this machine", version)
 	}
 
-	current := s.entry(s.version)
-	if current == nil {
-		return fail(kindState, "the running version has no boot image of its own")
+	return m.try(s, m.history(), attempt{Version: version})
+}
+
+// try records what works now, gives a version three tries and restarts into it.
+func (m *machine) try(s *state, h *history, next attempt) error {
+	h.Trial = &trial{attempt: next, Probes: m.observe()}
+
+	err := m.remember(h)
+	if err != nil {
+		return err
 	}
 
-	target := s.entry(version)
-	if !target.counted && m.hasLoaderVariables() {
-		err = m.rename(target.file, "ArcaOS_"+version+"+3.efi")
+	target := s.spare().file
+	armed := fmt.Sprintf("ArcaOS_%s+%d-0.efi", next.Version, tries)
+
+	err = m.settle(s, next.Version, armed)
+	if err != nil {
+		return err
+	}
+
+	current := s.entry(s.version)
+	aside := "ArcaOS_" + s.version + "+0.efi"
+
+	if next.Version < s.version && current != nil {
+		err = m.settle(s, s.version, aside)
 		if err != nil {
 			return err
 		}
 	}
 
-	aside := "ArcaOS_" + s.version + "+0.efi"
-
-	err = m.rename(current.file, aside)
-	if err != nil {
-		return err
-	}
-
-	err = m.reboot()
-	if err != nil {
-		_ = m.rename(aside, current.file)
-
-		return err
-	}
-
-	return nil
-}
-
-// confirm does what systemd-bless-boot cannot do where firmware hides the loader's variables from Linux.
-func (m *machine) confirm() error {
-	if m.hasLoaderVariables() {
+	err = command(m.systemctl, "--no-block", "reboot").Run()
+	if err == nil {
 		return nil
 	}
 
+	// Nothing may start the other version later without a restart that was approved.
+	if next.Version < s.version && current != nil {
+		_ = m.rename(aside, current.file)
+	}
+
+	_ = m.rename(armed, target)
+
+	return fail(kindInternal, "the machine did not accept the restart: %v", err)
+}
+
+// confirm keeps the running version. It does so itself, because systemd-bless-boot does nothing when a power cut left an
+// empty file under the final name, and not at all where firmware hides the boot counter from Linux.
+func (m *machine) confirm() error {
 	s, err := m.read()
 	if err != nil {
 		return err
 	}
 
-	current := s.entry(s.version)
-	if current == nil || !current.counted {
-		return nil
+	if s.entry(s.version) != nil {
+		err = m.settle(s, s.version, "ArcaOS_"+s.version+".efi")
+		if err != nil {
+			return err
+		}
 	}
 
-	return m.rename(current.file, "ArcaOS_"+s.version+".efi")
+	h := m.history()
+	h.learn(s)
+	h.Confirmed = max(h.Confirmed, s.version)
+	h.forget(func(version string) bool { return version <= h.Confirmed })
+
+	// The reason of a failed trial stays until the next one.
+	if h.Trial != nil && h.Trial.Version == s.version {
+		h.Trial = nil
+	}
+
+	h.Retired = append(h.Retired, without(m.retiredKeys(), h.Retired)...)
+
+	return m.remember(h)
 }
 
-func (m *machine) hasLoaderVariables() bool {
-	_, err := os.Stat(filepath.Join(m.efivars, "LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"))
+// settle leaves a version one boot image, under name. A power cut while FAT renames one can leave it under both names, the
+// new one empty or, until the check at the next start, with the blocks of the old one.
+func (m *machine) settle(s *state, version string, name string) error {
+	keep := s.entry(version)
 
-	return err == nil
+	files, err := os.ReadDir(m.esp)
+	if err != nil {
+		return err
+	}
+
+	for _, file := range files {
+		match := entryPattern.FindStringSubmatch(file.Name())
+		if match == nil || match[1] != version || file.Name() == keep.file {
+			continue
+		}
+
+		path := filepath.Join(m.esp, file.Name())
+		shared := place(path)
+
+		if shared > 0 && shared == place(filepath.Join(m.esp, keep.file)) {
+			return fail(kindState, "the boot partition is damaged: restart the machine, which repairs it, and try again")
+		}
+
+		err = os.Remove(path)
+		if err != nil {
+			return err
+		}
+	}
+
+	if keep.file == name {
+		return m.flush(m.esp)
+	}
+
+	return m.rename(keep.file, name)
 }
 
 func (m *machine) rename(from string, to string) error {
@@ -398,16 +558,7 @@ func (m *machine) rename(from string, to string) error {
 		return err
 	}
 
-	return syncVolume(m.esp)
-}
-
-func (m *machine) reboot() error {
-	err := command(m.systemctl, "--no-block", "reboot").Run()
-	if err != nil {
-		return fail(kindInternal, "the machine did not accept the restart: %v", err)
-	}
-
-	return nil
+	return m.flush(m.esp)
 }
 
 func (m *machine) empty() error {

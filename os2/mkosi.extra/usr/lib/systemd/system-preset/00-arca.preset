@@ -1,6 +1,7 @@
 enable arca.service
 enable arca-link.service
 enable arca-boot-ok.service
+enable arca-boot-deadline.timer
 enable arca-console.service
 enable arca-nvidia-init.service
 enable arca-perimeter.service

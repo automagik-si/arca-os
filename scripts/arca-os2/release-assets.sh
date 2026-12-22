@@ -17,6 +17,10 @@ jq -e --arg channel "$channel" '.channels | index($channel) != null' "$meta" >/d
     die "$version is not in the $channel channel"
 origin=$(jq -er .origin "$meta")
 [[ $origin =~ ^arca-os2/[a-z0-9-]+/[a-z0-9-]+$ ]] || die 'this is not an Arca OS 2 release'
+# The GPL asks for the sources of crun next to its binary.
+sources=$tree/$version/ArcaOS_$version.crun-source.tar
+[[ -s $sources ]] || die "the tree has no ${sources##*/}"
+[[ $(stat -c %s "$sources") -lt $((2 ** 31)) ]] || die "${sources##*/} is too large for a release asset"
 name=${origin//\//-}
 mkdir -p "$out/$name-$version" "$out/$name-$channel"
 for dir in "$out/$name-$version" "$out/$name-$channel"; do
@@ -28,9 +32,14 @@ while read -r sha size file; do
     cp --reflink=auto -- "$tree/$version/$file" "$out/$name-$version/"
     printf '%s  %s\n' "$sha" "$out/$name-$version/${file##*/}" | sha256sum -c --quiet -
 done < <(jq -r '.files[] | select(.component == "os" and (.type | startswith("update-"))) | "\(.sha256) \(.size) \(.filename)"' "$meta")
+cp --reflink=auto -- "$sources" "$out/$name-$version/"
 cat <<NEXT
-Ready in $out. After the owner approves the release, upload the version first and the channel last:
+Ready in $out. The card in Arca must show version $version with the digest
+  $(sha256sum "$meta" | cut -d' ' -f1)
+After the owner approves the release, upload the version first and the channel last:
   gh release create $name-$version --repo automagik-si/arca-os --latest=false $out/$name-$version/*
   gh release upload $name-$channel --repo automagik-si/arca-os --clobber $out/$name-$channel/*
+When $version is already public and only moves to another channel, upload its new metadata instead of creating it:
+  gh release upload $name-$version --repo automagik-si/arca-os --clobber $out/$name-$version/update.json*
 The channel's release is made once: gh release create $name-$channel --repo automagik-si/arca-os --latest=false
 NEXT

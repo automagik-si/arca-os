@@ -12,6 +12,7 @@ Type=regular-file
 Path=/EFI/Linux
 PathRelativeTo=boot
 MatchPattern=ArcaOS_@v+@l-@d.efi ArcaOS_@v+@l.efi ArcaOS_@v.efi
-TriesLeft=3
+# With no tries, nothing starts it before the restart the owner approves.
+TriesLeft=0
 TriesDone=0
 InstancesMax=2

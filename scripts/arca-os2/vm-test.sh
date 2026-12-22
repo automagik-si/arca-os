@@ -61,7 +61,7 @@ for slot in A B C; do
     version=$(sed -n 's/^image_version=//p' "$src/ca.info")
     valid_version "$version" || die "$slot is missing a version"
     pins=$(sed -n '/^update_.*sha256=/p' "$src/ca.info")
-    grep -qxF "update_ed25519_sha256=$key_hash" <<<"$pins" || die "$slot does not trust the given update key"
+    grep -qxE "update_(offline_)?ed25519_sha256=$key_hash" <<<"$pins" || die "$slot does not trust the given update key"
     [[ -z $fingerprints || $pins == "$fingerprints" ]] || die 'the three builds must have the same signing keys'
     fingerprints=$pins
     versions+=("$version")
@@ -100,8 +100,8 @@ for _ in {1..40}; do
 done
 [[ -S $work/tpm.sock ]] || die 'swtpm did not start'
 require_vm_budget
-if ! timeout 45m qemu-system-x86_64 -machine q35,smm=on,accel=kvm -cpu host -smp 4 -m 8G \
-    -display none -monitor none -serial "file:$work/serial.log" -nic none \
+if ! timeout 90m qemu-system-x86_64 -machine q35,smm=on,accel=kvm -cpu host -smp 4 -m 8G \
+    -display none -monitor none -serial "file:$work/serial.log" -nic user,model=virtio-net-pci,restrict=on \
     -global driver=cfi.pflash01,property=secure,value=on \
     -drive "if=pflash,unit=0,format=raw,readonly=on,file=$1" \
     -drive "if=pflash,unit=1,format=raw,file=$work/vars.fd" \
@@ -114,15 +114,33 @@ if ! timeout 45m qemu-system-x86_64 -machine q35,smm=on,accel=kvm -cpu host -smp
 fi
 tr -d '\r' <"$work/serial.log" | sed -n \
     -e 's/^ARCA_OS2_TEST //p' \
+    -e 's/^.*\(Kernel panic - not syncing\).*$/SAW \1/p' \
+    -e 's/^.*Arca OS 2 restarts in 10 seconds: this version is on trial$/SAW emergency mode/p' \
     -e 's/^.*Arca boot health check failed for \([0-9]\{12\}\); rebooting unblessed boot$/FAILED_BOOT \1/p' >"$work/proof"
 cat "$work/proof"
 grep -qxF "TPM_UNLOCK $a" "$work/proof"
 grep -qxF "TPM_UNLOCK $b" "$work/proof"
 grep -qxF "JAILER_BOOT $a" "$work/proof"
 grep -qxF "REFUSED $a" "$work/proof"
+grep -qxF "WAITS $b" "$work/proof"
 grep -qxF "BLESS $b" "$work/proof"
 grep -qxF "OWNER_ROLLBACK $b $a" "$work/proof"
-grep -qxF 'DATA_KEPT 5' "$work/proof"
-[[ $(grep -xcF "FAILED_BOOT $c" "$work/proof") == 3 ]] || die 'unhealthy UKI did not consume exactly three tries'
-grep -qxF "ROLLBACK $c $b" "$work/proof"
+grep -qxF 'DATA_KEPT 7' "$work/proof"
+# C fails in six ways, three tries at a time. The machine must come back from each of them on its own.
+diff - <(grep -E '^(BREAK|SAW|FAILED_BOOT|ROLLBACK) ' "$work/proof") <<PROOF || die 'C did not fail in the expected ways'
+BREAK kernel
+SAW Kernel panic - not syncing
+BREAK mount
+SAW emergency mode
+BREAK network
+FAILED_BOOT $c
+ROLLBACK $c $b: the network gateway does not answer
+BREAK arca
+FAILED_BOOT $c
+BREAK start
+FAILED_BOOT $c
+BREAK link
+FAILED_BOOT $c
+ROLLBACK $c $b: no paired machine has connected over Arca Link
+PROOF
 grep -qxF PASS "$work/proof"

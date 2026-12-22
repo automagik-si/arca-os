@@ -56,11 +56,11 @@ def config(path, section):
     return parser[section]
 
 slots = [
-    ("esp", "esp", "1G"),
-    ("usr-a", "usr", "3G"),
+    ("esp", "esp", "2G"),
+    ("usr-a", "usr", "4G"),
     ("usr-a-verity", "usr-verity", "256M"),
     ("usr-a-verity-sig", "usr-verity-sig", "1M"),
-    ("usr-b", "usr", "3G"),
+    ("usr-b", "usr", "4G"),
     ("usr-b-verity", "usr-verity", "256M"),
     ("usr-b-verity-sig", "usr-verity-sig", "1M"),
     ("root", "root", "8G"),
@@ -184,7 +184,15 @@ for name in ("arca.service", "arca-boot-ok.service"):
     assert "systemd-user-sessions.service" in config(units / name, "Unit")["After"].split()
 health = config(units / "arca-boot-ok.service", "Unit")
 assert {"/boot", "/var/lib/arca-engine"} == set(health["RequiresMountsFor"].split())
-assert config(units / "arca-boot-ok.service", "Service")["ExecStartPost"] == "-/usr/lib/arca-os2/os-update confirm"
+assert config(units / "arca-boot-ok.service", "Service")["ExecStartPost"] == "/usr/lib/arca-os2/os-update confirm"
+# A trial has two minutes for Arca and three for the network and Arca Link, and restarts even if a unit never ends.
+assert config(units / "arca-boot-ok.service", "Service")["TimeoutStartSec"] == "8min"
+deadline = config(units / "arca-boot-deadline.timer", "Timer")
+assert deadline["OnBootSec"] == "15min" and deadline["Unit"] == "arca-boot-fail-reboot.service"
+assert (units / "timers.target.wants/arca-boot-deadline.timer").readlink() == Path("../arca-boot-deadline.timer")
+for key in ("Wants", "After"):
+    assert config(units / "boot.mount", "Unit")[key] == "arca-os2-esp-check.service"
+assert config(units / "arca-os2-esp-check.service", "Service")["ExecStart"] == "-/usr/sbin/fsck.fat -a /dev/arca-os2-esp"
 assert "boot-complete.target" in health["Before"].split()
 assert config(units / "arca-boot-ok.service", "Install")["WantedBy"] == "multi-user.target"
 # An update keeps /etc, so the link ships in /usr for nodes enabled before WantedBy existed.
@@ -218,10 +226,11 @@ for path in transfers:
 targets = [config(path, "Target") for path in transfers]
 assert [t["MatchPartitionType"] for t in targets[:3]] == ["usr", "usr-verity", "usr-verity-sig"]
 assert all(t["InstancesMax"] == "2" for t in targets)
-assert targets[-1]["TriesLeft"] == "3" and targets[-1]["PathRelativeTo"] == "boot"
+# Only the restart that the owner approves gives a staged version its tries.
+assert targets[-1]["TriesLeft"] == targets[-1]["TriesDone"] == "0" and targets[-1]["PathRelativeTo"] == "boot"
 
 mkosi = config(os2 / "mkosi.conf", "Content")
-assert "panic=10" in mkosi["KernelCommandLine"].split()
+assert {"panic=10", "gpt"} <= set(mkosi["KernelCommandLine"].split())
 # /usr is EROFS; without this the fstab generator mounts it with rootfstype=ext4.
 assert "mount.usrfstype=erofs" in mkosi["KernelCommandLine"].split()
 assert "rootflags=noexec,nodev,nosuid,x-systemd.device-timeout=6min" in mkosi["KernelCommandLine"].split()
@@ -339,21 +348,22 @@ unit_root=$tmp/unit-root
 mkdir -p "$unit_root/usr/lib/systemd" "$unit_root/etc" "$unit_root/usr/local/bin" "$unit_root/usr/lib/arca-os2"
 cp -a /usr/lib/systemd/system "$unit_root/usr/lib/systemd/"
 cp -a "$repo/os2/"{mkosi.extra,rehearsal-tree}/usr/lib/systemd/system/. "$unit_root/usr/lib/systemd/system/"
-for executable in usr/lib/arca-os2/{boot-ok,os-update,reboot-unblessed,emergency-diag,enrollment-console,link-standalone,rehearsal,perimeter,security-profile,apply-seed,apply-cloud-seed,nvidia-init} \
-    usr/local/bin/arca usr/bin/test; do
+for executable in usr/lib/arca-os2/{boot-ok,os-update,reboot-unblessed,emergency-diag,enrollment-console,link-standalone,rehearsal,rehearsal-break,rehearsal-peer,perimeter,security-profile,apply-seed,apply-cloud-seed,nvidia-init} \
+    usr/local/bin/arca usr/bin/test usr/sbin/fsck.fat; do
     install -D -m0755 /usr/bin/true "$unit_root/$executable"
 done
 printf 'ID=debian\n' >"$unit_root/etc/os-release"
 systemd-analyze --root="$unit_root" verify --man=no --generators=no --recursive-errors=no \
     arca.service arca-link.service arca-boot-ok.service arca-boot-fail-reboot.service arca-console.service arca-os2-emergency-diag.service \
     arca-nvidia-init.service \
+    arca-boot-deadline.timer arca-os2-esp-check.service arca-os2-rehearsal-break.service arca-os2-rehearsal-peer.service \
     arca-os2-rehearsal.service arca-perimeter.service arca-security-profile.service arca-os2-seed.service \
     arca-os2-cloud-seed.service boot.mount var-lib-arca.mount 'var-lib-arca\x2dengine.mount'
 # The seed runs between the ESP mount and the perimeter and network without an ordering cycle.
 mkdir -p "$unit_root/usr/lib/systemd/system/sysinit.target.wants"
 ln -sf ../arca-os2-seed.service ../arca-perimeter.service "$unit_root/usr/lib/systemd/system/sysinit.target.wants/"
 python3 "$here/test/unit-order.py" "$unit_root" multi-user.target --expect arca-os2-seed.service arca-os2-cloud-seed.service boot.mount \
-    systemd-sysusers.service arca-perimeter.service network-pre.target systemd-networkd.service \
+    arca-os2-esp-check.service systemd-sysusers.service arca-perimeter.service network-pre.target systemd-networkd.service \
     systemd-tmpfiles-setup.service var-lib-arca.mount arca-nvidia-init.service arca.service arca-link.service arca-console.service
 python3 "$here/test/unit-order.py" "$unit_root" emergency.target --expect arca-os2-emergency-diag.service
 
@@ -398,7 +408,8 @@ done
 for command in lsblk sleep; do
     printf '%s\n' '#!/bin/sh' 'exit 0' >"$diag/bin/$command"
 done
-printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$*" >>"$SYSTEMCTL_CALLS"' >"$diag/bin/systemctl"
+# In emergency mode systemd refuses the clean restart.
+printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$*" >>"$SYSTEMCTL_CALLS"' '[ "$*" != "--no-block reboot" ]' >"$diag/bin/systemctl"
 printf '%s\n' '#!/bin/sh' \
     "echo 'arca-os2-provision: unexpected ESP partition'" \
     "echo 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal'" \
@@ -413,7 +424,7 @@ for tree in initrd-tree mkosi.extra; do
     counter=$diag/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
     touch "$counter"
     SYSTEMCTL_CALLS=$diag/trial PATH="$diag/bin:$no_awk" /bin/sh "$diag/run" >/dev/null
-    [[ $(tail -n 1 "$diag/trial") == '--no-block reboot' ]]
+    [[ $(tail -n 2 "$diag/trial") == $'--no-block reboot\n--force reboot' ]]
     rm "$counter"
     SYSTEMCTL_CALLS=$diag/calls PATH="$diag/bin:$no_awk" /bin/sh "$diag/run" >"$diag/journal"
     if grep -q reboot "$diag/calls"; then
@@ -442,8 +453,10 @@ printf '%s\n' '#!/bin/sh' 'printf "meta-data=fixture reflink=1\n"' >"$ok/bin/xfs
 printf '%s\n' '#!/bin/sh' ':' >"$ok/bin/nft"
 printf '%s\n' '#!/bin/sh' ':' >"$ok/bin/sleep"
 printf '%s\n' '#!/bin/sh' 'shift 3' '[ "$1" != sudo ] || { printf "[]"; exit; }' 'exec env -u CURL_HOME -u XDG_CONFIG_HOME HOME="$FIXTURE_HOME" "$@"' >"$ok/bin/runuser"
+printf '%s\n' '#!/bin/sh' '[ "$*" = check ] && [ -z "${UNREACHABLE:-}" ]' >"$ok/bin/os-update"
 chmod +x "$ok/bin/"*
 sed -e 's|/proc/cpuinfo|"$CPUINFO_FIXTURE"|' -e 's|/run/arca/arca.sock|"$SOCKET_FIXTURE"|' \
+    -e 's|/usr/lib/arca-os2/os-update|os-update|' \
     "$repo/os2/mkosi.extra/usr/lib/arca-os2/boot-ok" >"$ok/boot-ok"
 cp "$repo/os2/mkosi.extra/usr/lib/arca-os2/boot-message" "$ok/"
 cat >"$ok/server.py" <<'SERVER'
@@ -492,11 +505,12 @@ if grep -Eqi '^DELETE|curlrc-fixture' "$ok/requests"; then
     exit 1
 fi
 expect_failure 'Arca socket did not answer' boot_ok truncated
+UNREACHABLE=1 expect_failure 'the machine is not as reachable as before this version' boot_ok notfound
 
 mkdir "$tmp/bin"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$BOOT_STATUS"; exit "${BOOT_STATUS_EXIT:-0}"' >"$tmp/bin/bless-boot"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$*" >> "$REBOOT_CALLS"' >"$tmp/bin/systemctl"
-printf '%s\n' '#!/bin/sh' 'printf "{\"trying\":%s}\n" "${TRYING:-false}"' >"$tmp/bin/os-update"
+printf '%s\n' '#!/bin/sh' 'printf "{\"trying\":%s}\n" "${TRYING:-false}"' 'exit "${STATUS_EXIT:-0}"' >"$tmp/bin/os-update"
 chmod +x "$tmp/bin/"{bless-boot,systemctl,os-update}
 printf 'IMAGE_VERSION=202601010003\n' >"$tmp/os-release"
 sed -e 's|/usr/lib/systemd/systemd-bless-boot|bless-boot|; s|/usr/lib/arca-os2/os-update|os-update|' \
@@ -504,6 +518,11 @@ sed -e 's|/usr/lib/systemd/systemd-bless-boot|bless-boot|; s|/usr/lib/arca-os2/o
     "$repo/os2/mkosi.extra/usr/lib/arca-os2/reboot-unblessed" >"$tmp/reboot-unblessed"
 (
     export PATH="$tmp/bin:$PATH" REBOOT_CALLS="$tmp/reboots" RELEASE_FIXTURE="$tmp/os-release"
+    # A version that is not on trial stays up, also after a fallback, where systemd counts the start as well.
+    for status in good bad clean indeterminate; do
+        BOOT_STATUS=$status sh "$tmp/reboot-unblessed"
+    done
+    export STATUS_EXIT=1
     for status in good bad clean; do
         BOOT_STATUS=$status sh "$tmp/reboot-unblessed"
     done
@@ -514,8 +533,12 @@ sed -e 's|/usr/lib/systemd/systemd-bless-boot|bless-boot|; s|/usr/lib/arca-os2/o
     [[ ! -e $REBOOT_CALLS ]]
     BOOT_STATUS=indeterminate sh "$tmp/reboot-unblessed"
     [[ $(cat "$REBOOT_CALLS") == '--no-block reboot' ]]
+    export STATUS_EXIT=0
     TRYING=true BOOT_STATUS=clean sh "$tmp/reboot-unblessed"
     [[ $(wc -l <"$REBOOT_CALLS") == 2 ]]
+    printf '%s\n' '[ "$*" != "--no-block reboot" ]' >>"$tmp/bin/systemctl"
+    TRYING=true BOOT_STATUS=clean sh "$tmp/reboot-unblessed"
+    [[ $(tail -n 1 "$REBOOT_CALLS") == '--force reboot' ]]
 )
 
 sed 's|exec /usr/sbin/mkfs.xfs|exec printf "%s\\n"|' \
@@ -573,8 +596,14 @@ jq -n --arg sha256 "$(printf part | sha256sum | cut -d' ' -f1)" '{version: "2026
 expect_failure 'publish and sign the version first' "$here/release-assets.sh" "$tmp/release" 202601010001 testing "$tmp/assets"
 "$here/sign-metadata.sh" "$tmp/signing.key" "$tmp/signing.pub" "$release/update.json"
 expect_failure 'not in the stable channel' "$here/release-assets.sh" "$tmp/release" 202601010001 stable "$tmp/assets"
+expect_failure 'the tree has no ArcaOS_202601010001.crun-source.tar' \
+    "$here/release-assets.sh" "$tmp/release" 202601010001 testing "$tmp/assets"
+[[ ! -e $tmp/assets ]]
+printf 'sources\n' >"$release/ArcaOS_202601010001.crun-source.tar"
 "$here/release-assets.sh" "$tmp/release" 202601010001 testing "$tmp/assets" >/dev/null
-[[ $(cd "$tmp/assets" && find . -type f | LC_ALL=C sort | tr '\n' ' ') == "./arca-os2-tpm2-required-202601010001/ArcaOS_202601010001.efi.gz \
+[[ $(cd "$tmp/assets" && find . -type f | LC_ALL=C sort | tr '\n' ' ') == "\
+./arca-os2-tpm2-required-202601010001/ArcaOS_202601010001.crun-source.tar \
+./arca-os2-tpm2-required-202601010001/ArcaOS_202601010001.efi.gz \
 ./arca-os2-tpm2-required-202601010001/update.json ./arca-os2-tpm2-required-202601010001/update.json.sig \
 ./arca-os2-tpm2-required-testing/update.json ./arca-os2-tpm2-required-testing/update.json.sig " ]]
 mkdir "$tmp/efivars" "$tmp/existing-certs"
@@ -781,6 +810,28 @@ expect_failure 'this tree serves required Secure Boot images; publish no-secure-
 [[ $(cat "$publish/tree-legacy/.secure-boot-profile") == required ]]
 publish_build required
 expect_failure 'this tree serves no-secure-boot-opt-in Secure Boot images; publish required builds' publish tree-opt-in
+
+# An image trusts two keys, each good on its own, and a release can retire others.
+keys=$tmp/keys
+mkdir "$keys"
+for name in release offline lost other; do
+    openssl genpkey -algorithm ed25519 -out "$keys/$name.key"
+    openssl pkey -in "$keys/$name.key" -pubout -out "$keys/$name.pem"
+done
+"$here/update-keys.sh" "$keys/image" "$keys/release.pem" "$keys/offline.pem" "$keys/lost.pem"
+[[ $(cd "$keys/image" && find . -type f -size 32c | sort | tr '\n' ' ') == './offline.pub ./release.pub ./retired/1.pub ' ]]
+cmp "$keys/image/retired/1.pub" <(openssl pkey -in "$keys/lost.key" -pubout -outform DER | tail -c 32)
+expect_failure 'is given twice' "$here/update-keys.sh" "$keys/same" "$keys/release.pem" "$keys/release.pem"
+expect_failure 'is given twice' "$here/update-keys.sh" "$keys/same" "$keys/release.pem" "$keys/offline.pem" "$keys/offline.pem"
+openssl genpkey -algorithm x25519 | openssl pkey -pubout -out "$keys/x25519.pem"
+expect_failure 'is not an Ed25519 public key' "$here/update-keys.sh" "$keys/same" "$keys/x25519.pem" "$keys/offline.pem"
+pin() { openssl pkey -in "$keys/$1.key" -pubout -outform DER | sha256sum | cut -d' ' -f1; }
+sed -i '/ed25519/d' "$publish/build/ca.info"
+printf 'update_ed25519_sha256=%s\nupdate_offline_ed25519_sha256=%s\n' "$(pin release)" "$(pin offline)" >>"$publish/build/ca.info"
+(cd "$publish/build" && sha256sum ca.info >SHA256SUMS)
+publish_as() { ARCA_TEST_CA_DIR=$publish/ca "$here/publish-build.sh" "$publish/build" "$publish/tree-opt-in" testing "$keys/$1.key"; }
+expect_failure 'Ed25519 signer does not match the image update trust' publish_as other
+for name in release offline; do expect_failure 'publish required builds to a separate tree' publish_as "$name"; done
 security_profile mixed no-tpm2-opt-in tpm profile=no-tpm2-opt-in tpm2_present=true \
     volume_root=none-opt-in volume_arca-state=luks2-tpm2 >"$tmp/mixed.json"
 jq -e '.encryption == "mixed" and (.warnings | length) == 1' "$tmp/mixed.json" >/dev/null

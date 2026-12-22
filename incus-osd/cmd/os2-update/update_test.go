@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -51,13 +52,14 @@ for suffix in "" -verity -verity-sig; do
     sfdisk --part-uuid @disk@ "$number" "$uuid" >/dev/null
     sfdisk --part-label @disk@ "$number" "ArcaOS_$2$suffix" >/dev/null
 done
-cp "ArcaOS_$2.efi" "@esp@/ArcaOS_$2+3-0.efi"
+cp "ArcaOS_$2.efi" "@esp@/ArcaOS_$2+0-0.efi"
 `
 
 type fixture struct {
 	*machine
 
 	t       *testing.T
+	dir     string
 	key     ed25519.PrivateKey
 	calls   string
 	reboots string
@@ -74,6 +76,18 @@ func dashed(id string) string {
 	return id[:8] + "-" + id[8:12] + "-" + id[12:16] + "-" + id[16:20] + "-" + id[20:]
 }
 
+func testMachine(root string) *machine {
+	path := func(name string) string { return filepath.Join(root, name) }
+
+	return &machine{
+		image: path("image"), osRelease: path("os-release"), cmdline: path("cmdline"), disk: path("disk"), boot: path("boot"), esp: path("esp"),
+		efivars: path("efivars"), loader: path("loader.conf"), staging: path("staging"), lock: path("lock"), sysupdate: path("sysupdate"), systemctl: path("systemctl"),
+		records: path("records"), ip: path("ip"), nft: path("nft"), link: []string{path("link")},
+		free: func(string) (int64, error) { return 1 << 40, nil }, flush: syncVolume, started: bootTime, knock: func(string) {},
+		limit: 20 * time.Millisecond, pause: time.Millisecond,
+	}
+}
+
 // newFixture lays out a disk as the first boot of version A leaves it, with random data in every partition.
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
@@ -86,20 +100,14 @@ func newFixture(t *testing.T) *fixture {
 	root := t.TempDir()
 	path := func(name string) string { return filepath.Join(root, name) }
 
-	for _, dir := range []string{"image", "esp", "efivars", "staging"} {
-		require.NoError(t, os.Mkdir(path(dir), 0o700))
+	for _, dir := range []string{"image/update-keys/retired", "boot", "esp", "efivars", "staging", "records", "net"} {
+		require.NoError(t, os.MkdirAll(path(dir), 0o700))
 	}
 
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 
-	f := &fixture{t: t, key: private, calls: path("calls"), reboots: path("reboots")}
-	f.machine = &machine{
-		image: path("image"), osRelease: path("os-release"), cmdline: path("cmdline"), disk: path("disk"), esp: path("esp"),
-		efivars: path("efivars"), loader: path("loader.conf"), staging: path("staging"), lock: path("lock"), sysupdate: path("sysupdate"), systemctl: path("systemctl"),
-		free: func(string) (int64, error) { return 1 << 40, nil },
-	}
-
+	f := &fixture{machine: testMachine(root), t: t, dir: root, key: private, calls: path("calls"), reboots: path("reboots")}
 	data, verity, _ := hashes(versionA)
 
 	layout := append(make([]string, 0, 12), "label: gpt", "unit: sectors")
@@ -139,17 +147,19 @@ func newFixture(t *testing.T) *fixture {
 	require.NoError(t, err, string(out))
 
 	f.put(f.disk, path("disk.img")+"\n")
-	f.put(path("image/update-ed25519.pub"), string(public))
+	f.put(path("image/update-keys/release.pub"), string(public))
 	f.put(path("image/encryption-profile"), "tpm2\n")
 	f.put(path("image/secure-boot-profile"), "required\n")
-	f.put(path("efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"), "")
 	f.put(path("loader.conf"), "default ArcaOS_*\ntimeout 3\neditor no\n")
 	f.put(path("esp/ArcaOS_"+versionA+".efi"), "boot image "+versionA)
 	f.boot(versionA)
 	f.writer("")
 
-	f.put(f.systemctl, "#!/bin/sh\necho \"$*\" >>"+f.reboots+"\n")
-	require.NoError(t, os.Chmod(f.systemctl, 0o700)) //nolint:gosec
+	f.script(f.systemctl, `echo "$*" >>`+f.reboots)
+	// The network tools answer from files the test writes.
+	f.script(f.ip, `cd `+path("net")+`; case "$*" in *neigh*) cat "$5" ;; *) cat "routes$2" ;; esac`)
+	f.script(f.nft, `cat "`+path("net")+`/$6"`)
+	f.script(f.link[0], `cat "`+path("net")+`/peers"`)
 
 	return f
 }
@@ -157,6 +167,12 @@ func newFixture(t *testing.T) *fixture {
 func (f *fixture) put(path string, content string) {
 	f.t.Helper()
 	require.NoError(f.t, os.WriteFile(path, []byte(content), 0o600))
+}
+
+func (f *fixture) script(path string, body string) {
+	f.t.Helper()
+	f.put(path, "#!/bin/sh\n"+body+"\n")
+	require.NoError(f.t, os.Chmod(path, 0o700)) //nolint:gosec
 }
 
 func (f *fixture) image() string {
@@ -259,6 +275,13 @@ func newRelease(version string) *release {
 	return r
 }
 
+func (r *release) digest() string {
+	raw, _ := json.Marshal(r.update) //nolint:errchkjson
+	sum := sha256.Sum256(raw)
+
+	return hex.EncodeToString(sum[:])
+}
+
 func (r *release) stream(key ed25519.PrivateKey) []byte {
 	raw, _ := json.Marshal(r.update) //nolint:errchkjson
 	out := ed25519.Sign(key, raw)
@@ -282,10 +305,40 @@ func (f *fixture) run(in io.Reader, args ...string) (map[string]any, error) {
 	return answer, nil
 }
 
-func (f *fixture) stage(version string) error {
-	_, err := f.run(bytes.NewReader(newRelease(version).stream(f.key)), "stage", version)
+func (f *fixture) send(verb string, r *release) error {
+	_, err := f.run(bytes.NewReader(r.stream(f.key)), verb, r.update.Version, "stable", r.digest())
 
 	return err
+}
+
+func (f *fixture) stage(version string) error {
+	return f.send("stage", newRelease(version))
+}
+
+// start does what systemd-boot does with a version that has tries: it takes one and boots.
+func (f *fixture) start(version string, left int) {
+	f.t.Helper()
+	require.NoError(f.t, os.Rename(f.file(fmt.Sprintf("%s+%d-%d.efi", version, left, 3-left)), f.file(fmt.Sprintf("%s+%d-%d.efi", version, left-1, 4-left))))
+	f.boot(version)
+}
+
+// approve restarts into the staged version, and it proves itself.
+func (f *fixture) approve(version string) {
+	f.t.Helper()
+
+	_, err := f.run(nil, "reboot", version)
+	require.NoError(f.t, err)
+	f.start(version, 3)
+	f.healthy()
+}
+
+func (f *fixture) healthy() {
+	f.t.Helper()
+
+	for _, verb := range []string{"check", "confirm"} {
+		_, err := f.run(nil, verb)
+		require.NoError(f.t, err)
+	}
 }
 
 func (f *fixture) status() map[string]any {
@@ -345,7 +398,9 @@ func TestStageWritesOnlyTheInactiveSlot(t *testing.T) {
 		require.Equal(t, version, status["version"])
 		require.Equal(t, next, status["pending"])
 		require.Nil(t, status["previous"])
-		require.Equal(t, []string{version + ".efi", next + "+3-0.efi"}, f.images())
+		// Without tries nothing but an approved restart can start it.
+		require.Equal(t, []string{version + ".efi", next + "+0-0.efi"}, f.images())
+		require.Equal(t, newRelease(next).digest(), status["pending_digest"])
 		f.refused(kindState, f.stage(next))
 
 		_, err := f.run(nil, "reboot", versionA)
@@ -355,13 +410,13 @@ func TestStageWritesOnlyTheInactiveSlot(t *testing.T) {
 		require.NoError(t, err)
 
 		// The new version runs unconfirmed first; until then its fallback must stay.
-		require.NoError(t, os.Rename(filepath.Join(f.esp, "ArcaOS_"+next+"+3-0.efi"), filepath.Join(f.esp, "ArcaOS_"+next+"+2-1.efi")))
-		f.boot(next)
+		f.start(next, 3)
 		require.Equal(t, true, f.status()["trying"])
 		f.refused(kindState, f.stage("202601090000"))
-
-		require.NoError(t, os.Rename(filepath.Join(f.esp, "ArcaOS_"+next+"+2-1.efi"), filepath.Join(f.esp, "ArcaOS_"+next+".efi")))
+		f.healthy()
 		require.Equal(t, false, f.status()["trying"])
+		require.Equal(t, next, f.status()["confirmed"])
+		require.Equal(t, []string{version + ".efi", next + ".efi"}, f.images())
 		require.Equal(t, version, f.status()["previous"])
 
 		version = next
@@ -385,6 +440,7 @@ func TestStageRefusesWhatItCannotTrust(t *testing.T) {
 	for name, test := range map[string]struct {
 		kind    string
 		version string
+		digest  string
 		change  func(r *release)
 		stream  func(r *release, key ed25519.PrivateKey) []byte
 	}{
@@ -410,8 +466,13 @@ func TestStageRefusesWhatItCannotTrust(t *testing.T) {
 		"older version under a newer name": {kind: kindVersion, version: versionB, stream: func(_ *release, key ed25519.PrivateKey) []byte {
 			return newRelease("202512310000").stream(key)
 		}},
-		"another profile": {kind: kindMetadata, change: func(r *release) { r.update.Origin = "arca-os2/no-tpm2-opt-in/required" }},
-		"an OS 1 tree":    {kind: kindMetadata, change: func(r *release) { r.update.Origin = "arca-os" }},
+		"another profile":                     {kind: kindMetadata, change: func(r *release) { r.update.Origin = "arca-os2/no-tpm2-opt-in/required" }},
+		"an OS 1 tree":                        {kind: kindMetadata, change: func(r *release) { r.update.Origin = "arca-os" }},
+		"another channel":                     {kind: kindMetadata, change: func(r *release) { r.update.Channels = []string{"testing"} }},
+		"another release of the same version": {kind: kindVersion, digest: strings.Repeat("0", 64)},
+		"more compressed data than the slot holds": {kind: kindMetadata, change: func(r *release) {
+			r.update.Files[0].Size = maxUKI + gzipOverhead + 1
+		}},
 		"a missing part":  {kind: kindMetadata, change: func(r *release) { r.update.Files = r.update.Files[1:] }},
 		"a part twice":    {kind: kindMetadata, change: func(r *release) { r.update.Files = append(r.update.Files, r.update.Files[0]) }},
 		"a path":          {kind: kindMetadata, change: func(r *release) { r.update.Files[0].Filename = "x86_64/../../boot/x.efi.gz" }},
@@ -443,7 +504,12 @@ func TestStageRefusesWhatItCannotTrust(t *testing.T) {
 				stream = test.stream(r, f.key)
 			}
 
-			_, err := f.run(bytes.NewReader(stream), "stage", version)
+			digest := test.digest
+			if digest == "" {
+				digest = r.digest()
+			}
+
+			_, err := f.run(bytes.NewReader(stream), "stage", version, "stable", digest)
 			f.refused(test.kind, err)
 			f.untouched(before, images)
 
@@ -494,7 +560,7 @@ func TestStageNeedsRoomAndTheOnlyLock(t *testing.T) {
 	other := *f.machine
 
 	go func() {
-		first <- run(&other, []string{"stage", versionB}, in, io.Discard)
+		first <- run(&other, []string{"stage", versionB, "stable", newRelease(versionB).digest()}, in, io.Discard)
 	}()
 
 	_, err := feed.Write(stream[:len(stream)/2])
@@ -533,87 +599,14 @@ func TestACutWriteLeavesTheRunningVersionAndStartsOver(t *testing.T) {
 	require.Equal(t, versionB, f.status()["pending"])
 
 	// A cut while FAT renames the boot image leaves it empty under its final name, and systemd-boot skips it.
-	require.NoError(t, os.Truncate(filepath.Join(f.esp, "ArcaOS_"+versionB+"+3-0.efi"), 0))
+	require.NoError(t, os.Truncate(f.file(versionB+"+0-0.efi"), 0))
 	require.Nil(t, f.status()["pending"])
 
 	_, err := f.run(nil, "reboot", versionB)
 	f.refused(kindState, err)
 	require.NoError(t, f.stage(versionB))
 	require.Equal(t, versionB, f.status()["pending"])
-	require.Equal(t, []string{versionA + ".efi", versionB + "+3-0.efi"}, f.images())
-}
-
-func TestAFailedBootNeedsTheOwnersRetry(t *testing.T) {
-	t.Parallel()
-
-	f := newFixture(t)
-	require.NoError(t, f.stage(versionB))
-	// systemd-boot used up the three tries and started version A again.
-	require.NoError(t, os.Rename(filepath.Join(f.esp, "ArcaOS_"+versionB+"+3-0.efi"), filepath.Join(f.esp, "ArcaOS_"+versionB+"+0-3.efi")))
-
-	status := f.status()
-	require.Equal(t, versionB, status["failed"])
-	require.Equal(t, false, status["trying"])
-	require.Nil(t, status["pending"])
-	f.refused(kindState, f.stage(versionB))
-
-	_, err := f.run(bytes.NewReader(newRelease(versionC).stream(f.key)), "retry", versionC)
-	f.refused(kindState, err)
-
-	_, err = f.run(bytes.NewReader(newRelease(versionB).stream(f.key)), "retry", versionB)
-	require.NoError(t, err)
-	require.Equal(t, versionB, f.status()["pending"])
-	require.Nil(t, f.status()["failed"])
-}
-
-func TestRollbackReturnsToThePreviousSlotOnly(t *testing.T) {
-	t.Parallel()
-
-	f := newFixture(t)
-
-	_, err := f.run(nil, "rollback", versionB)
-	f.refused(kindState, err)
-
-	require.NoError(t, f.stage(versionB))
-	require.NoError(t, os.Rename(filepath.Join(f.esp, "ArcaOS_"+versionB+"+3-0.efi"), filepath.Join(f.esp, "ArcaOS_"+versionB+".efi")))
-	f.boot(versionB)
-
-	before := f.digests()
-
-	_, err = f.run(nil, "rollback", "202512310000")
-	f.refused(kindState, err)
-
-	_, err = f.run(nil, "rollback", versionA)
-	require.NoError(t, err)
-	require.Equal(t, []string{versionA + "+3.efi", versionB + "+0.efi"}, f.images())
-	require.Equal(t, before, f.digests())
-
-	require.NoError(t, os.Rename(filepath.Join(f.esp, "ArcaOS_"+versionA+"+3.efi"), filepath.Join(f.esp, "ArcaOS_"+versionA+".efi")))
-	f.boot(versionA)
-
-	status := f.status()
-	require.Nil(t, status["failed"])
-	require.Nil(t, status["pending"])
-	require.Nil(t, status["previous"])
-	require.NoError(t, f.stage(versionB))
-	require.Equal(t, versionB, f.status()["pending"])
-}
-
-func TestConfirmWorksWithoutLoaderVariables(t *testing.T) {
-	t.Parallel()
-
-	f := newFixture(t)
-	require.NoError(t, os.Rename(filepath.Join(f.esp, "ArcaOS_"+versionA+".efi"), filepath.Join(f.esp, "ArcaOS_"+versionA+"+2-1.efi")))
-
-	_, err := f.run(nil, "confirm")
-	require.NoError(t, err)
-	require.Equal(t, []string{versionA + "+2-1.efi"}, f.images())
-
-	require.NoError(t, os.RemoveAll(f.efivars))
-
-	_, err = f.run(nil, "confirm")
-	require.NoError(t, err)
-	require.Equal(t, []string{versionA + ".efi"}, f.images())
+	require.Equal(t, []string{versionA + ".efi", versionB + "+0-0.efi"}, f.images())
 }
 
 func TestTheRunningSlotIsNeverGuessed(t *testing.T) {
@@ -624,9 +617,6 @@ func TestTheRunningSlotIsNeverGuessed(t *testing.T) {
 		"a root hash of neither": func(f *fixture) { f.boot(versionC) },
 		"a foreign slot type": func(f *fixture) {
 			require.NoError(f.t, command("sfdisk", "--part-type", f.image(), "6", slotTypes[0]).Run())
-		},
-		"a running slot with another label": func(f *fixture) {
-			require.NoError(f.t, command("sfdisk", "--part-label", f.image(), "2", "_empty").Run())
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

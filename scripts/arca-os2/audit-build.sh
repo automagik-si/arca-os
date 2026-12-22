@@ -26,7 +26,7 @@ for name in usr-x86-64 usr-x86-64-verity usr-x86-64-verity-sig; do
     files=("$build/$prefix.$name".*.raw)
     [[ ${#files[@]} == 1 && -s ${files[0]} ]] || die "missing split partition $name"
     case "$name" in
-        usr-x86-64) limit=$((3 * 1024**3)); usr=${files[0]} ;;
+        usr-x86-64) limit=$((4 * 1024**3)); usr=${files[0]} ;;
         usr-x86-64-verity) limit=$((256 * 1024**2)) ;;
         *) limit=$((1024**2)) ;;
     esac
@@ -38,7 +38,7 @@ bytes=$(awk -F: '
     /^Filesystem blocks:/ {blocks=$2}
     END {if (size>0 && blocks>0) printf "%.0f", size*blocks; else exit 1}
 ' "$build/erofs.txt")
-[[ $bytes -lt $((3 * 1024**3)) ]] || die 'the EROFS filesystem needs headroom in the 3 GiB slot'
+[[ $bytes -lt $((4 * 1024**3)) ]] || die 'the EROFS filesystem needs headroom in the 4 GiB slot'
 modules_initrd=$build/$prefix.kernel-modules-initrd
 audit_tmp=$(mktemp -d)
 trap 'rm -r -- "$audit_tmp"' EXIT
@@ -103,6 +103,12 @@ done
 helper=$media/mkosi.extra/usr/lib/arca-os2/os-update
 [[ -s $helper ]] || die 'the build has no os-update'
 dump.erofs --cat --path=/lib/arca-os2/os-update "$usr" | cmp -s - "$helper" || die 'EROFS /usr lacks the expected os-update'
+keys=$media/mkosi.extra/usr/lib/arca-os2/update-keys
+[[ $(find "$keys" -maxdepth 1 -name '*.pub' -size 32c | wc -l) == 2 ]] || die 'the build needs exactly two update keys'
+while read -r key; do
+    dump.erofs --cat --path="/lib/arca-os2/update-keys/$key" "$usr" | cmp -s - "$keys/$key" ||
+        die "EROFS /usr lacks the update key $key"
+done < <(find "$keys" -name '*.pub' -printf '%P\n')
 # The signed initrd, the emitted EROFS /usr and the emitted ESP must all carry the requested profiles.
 initrd_file() {
     zstd -dc "$initrd" | cpio --quiet -i --to-stdout "usr/lib/arca-os2/$1" "./usr/lib/arca-os2/$1"

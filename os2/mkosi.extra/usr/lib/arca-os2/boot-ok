@@ -31,13 +31,17 @@ answer=$(runuser -u arca -- sudo -n /usr/local/sbin/arca-fc-helper list os2-heal
 [ "$answer" = '[]' ] || die 'unexpected Firecracker helper self-test response'
 
 # Arca resets socket peers other than its own user, root included; -q skips the account's .curlrc.
-for _ in $(seq 1 30); do
+answered=
+for _ in $(seq 1 60); do
     if status=$(runuser -u arca -- curl -q --silent --max-time 1 --unix-socket /run/arca/arca.sock --output /dev/null \
         --write-out '%{http_code}' http://localhost/); then
         case "$status" in
-            [234][0-9][0-9]) exit 0 ;;
+            [234][0-9][0-9]) answered=1; break ;;
         esac
     fi
     sleep 1
 done
-die 'Arca socket did not answer'
+[ -n "$answered" ] || die 'Arca socket did not answer'
+
+# Only a version on trial has to be as reachable as the one before it.
+/usr/lib/arca-os2/os-update check >/dev/null || die 'the machine is not as reachable as before this version'

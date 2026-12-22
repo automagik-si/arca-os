@@ -10,14 +10,17 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 )
 
 const usage = `Usage: os-update status
-       os-update stage VERSION     read a signed release from stdin and write it to the inactive slot
-       os-update retry VERSION     the same, for a version whose boot failed on this machine
-       os-update reboot VERSION    restart into the staged version
-       os-update rollback VERSION  restart into the previous version
-       os-update confirm           keep the running version, for firmware that hides the boot counter from Linux
+       os-update stage VERSION CHANNEL DIGEST   read a signed release from stdin and write it to the inactive slot
+       os-update retry VERSION CHANNEL DIGEST   the same, for a version whose boot failed on this machine
+       os-update reboot VERSION                 restart into the staged version
+       os-update rollback VERSION               restart into the previous version
+       os-update check                          wait until a version on trial is as reachable as the one before it
+       os-update confirm                        keep the running version
+DIGEST is the SHA-256 of the signed update.json that the owner approved.
 `
 
 // The kinds of refusal the caller can tell apart.
@@ -31,6 +34,14 @@ const (
 	kindState     = "state"
 	kindVersion   = "version"
 )
+
+// arguments are the verbs and what follows each.
+var arguments = map[string][]*regexp.Regexp{
+	"status": {}, "check": {}, "confirm": {},
+	"reboot": {versionPattern}, "rollback": {versionPattern},
+	"stage": {versionPattern, channelPattern, digestPattern},
+	"retry": {versionPattern, channelPattern, digestPattern},
+}
 
 type failure struct {
 	Kind    string
@@ -46,12 +57,16 @@ func fail(kind string, format string, args ...any) error {
 }
 
 func main() {
+	os.Exit(start(installed(), os.Args[1:]))
+}
+
+func start(m *machine, args []string) int {
 	// Nothing below may depend on the caller's environment.
 	os.Clearenv()
 
 	err := os.Setenv("PATH", "/usr/sbin:/usr/bin")
 	if err == nil {
-		err = run(installed(), os.Args[1:], os.Stdin, os.Stdout)
+		err = run(m, args, os.Stdin, os.Stdout)
 	}
 
 	if err != nil {
@@ -61,8 +76,10 @@ func main() {
 		_, _ = fmt.Fprintf(os.Stdout, "%s\n", answer)
 		_, _ = fmt.Fprintf(os.Stderr, "arca-os2-update: %s\n", known.Message)
 
-		os.Exit(1)
+		return 1
 	}
+
+	return 0
 }
 
 func run(m *machine, args []string, in io.Reader, out io.Writer) error {
@@ -71,19 +88,19 @@ func run(m *machine, args []string, in io.Reader, out io.Writer) error {
 		verb = args[0]
 	}
 
-	switch verb {
-	case "status", "confirm":
-		if len(args) != 1 {
-			return fail(kindInput, "%s", usage)
-		}
-	case "stage", "retry", "reboot", "rollback":
-		if len(args) != 2 || !versionPattern.MatchString(args[1]) {
-			return fail(kindInput, "%s", usage)
-		}
-
-		version = args[1]
-	default:
+	patterns, ok := arguments[verb]
+	if !ok || len(args) != len(patterns)+1 {
 		return fail(kindInput, "%s", usage)
+	}
+
+	for i, pattern := range patterns {
+		if !pattern.MatchString(args[i+1]) {
+			return fail(kindInput, "%s", usage)
+		}
+	}
+
+	if len(patterns) > 0 {
+		version = args[1]
 	}
 
 	if verb == "status" {
@@ -104,11 +121,13 @@ func run(m *machine, args []string, in io.Reader, out io.Writer) error {
 
 	switch verb {
 	case "stage", "retry":
-		err = m.stage(version, verb == "retry", in)
+		err = m.stage(request{version: version, channel: args[2], digest: args[3], retry: verb == "retry"}, in)
 	case "reboot":
 		err = m.restart(version)
 	case "rollback":
 		err = m.rollback(version)
+	case "check":
+		err = m.check()
 	default:
 		err = m.confirm()
 	}
