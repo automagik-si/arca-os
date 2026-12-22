@@ -19,7 +19,9 @@ app=$images/$(printf '%064d' 7).v1.erofs
 fail() { printf 'fc-images test: %s\n' "$*" >&2; exit 1; }
 settings() { jq --arg images "$images" --arg jails "$1" '.images = $images | .jails = $jails' \
     "$repo/os2/mkosi.extra/usr/lib/arca-os2/firecracker.json" >"$tmp/firecracker.json"; }
-sync_images() { ARCA_FC_IMAGES_SOURCE=$src ARCA_FC_IMAGES_SETTINGS=$tmp/firecracker.json sh "$script" >"$tmp/log" 2>&1; }
+trial_is() { printf '#!/bin/sh\necho %s\n' "'{\"trying\": $1}'" >"$tmp/os-update"; }
+same_boot() { ARCA_FC_IMAGES_SOURCE=$src ARCA_FC_IMAGES_SETTINGS=$tmp/firecracker.json ARCA_FC_IMAGES_RUN=$tmp/run sh "$script" >"$tmp/log" 2>&1; }
+sync_images() { PATH=${real_path:-$PATH} rm -rf "$tmp/run"; same_boot; }
 refuses() {
     ! sync_images || fail "accepted: $1"
     grep -Fq "$1" "$tmp/log" || { cat "$tmp/log" >&2; fail "expected: $1"; }
@@ -58,7 +60,22 @@ chmod +x "$tmp/bin/cp"
 for tool in mv rm ln chmod sync; do ln -s cp "$tmp/bin/$tool"; done
 with_stubs() { echo 0 >"$tmp/steps"; STEPS=$tmp/steps REAL_PATH=$real_path PATH=$tmp/bin:$real_path "$@"; }
 
+# Bind mounts of the settings file, without root.
+cat >"$tmp/bin/umount" <<'STUB'
+#!/bin/sh
+case "${0##*/}" in
+    findmnt) for target; do :; done; [ -e "$target.under" ] ;;
+    mount) mv "$3" "$3.under"; cp "$2" "$3" ;;
+    umount) mv "$1.under" "$1" ;;
+esac
+STUB
+chmod +x "$tmp/bin/umount"
+for tool in mount findmnt; do ln -s umount "$tmp/bin/$tool"; done
+mounts() { mkdir -p "$tmp/mounts"; cp -P "$tmp/bin/"{mount,umount,findmnt} "$tmp/mounts/"; PATH=$tmp/mounts:$PATH "$@"; }
+
 mkdir -p "$src" "$images" "$tmp/engine/jails"
+trial_is false
+chmod +x "$tmp/os-update"
 for file in "${files[@]}"; do printf 'version 1 of %s\n' "$file" >"$src/$file"; done
 printf app >"$app"
 settings "$tmp/engine/jails"
@@ -152,11 +169,51 @@ image_is 4
 NO_SPACE='*' with_stubs refuses 'cannot install'
 [[ -z $(find "$images" -name '*.part') ]] || fail 'a half copy was left'
 printf half >"$images/.vmlinux.part"
-CUT=2 with_stubs sync_images 2>/dev/null || :
+CUT=3 with_stubs sync_images 2>/dev/null || :
 [[ ! -e $images/.vmlinux.part ]] || fail 'the old half copy was not removed first'
 image_is 1
 sync_images
 in_step 'half copy'
+
+# An older version that comes back after a failed trial may read the same folder and cannot put its files back. So a trial
+# with settings that are the machine's own leaves that folder alone, and changes it only once the version is confirmed.
+for version in 5 1; do image_is "$version"; sync_images; done
+own=$(cat "$tmp/firecracker.json")
+before=$(stat -c '%n %i %Y' "$images"/*)
+image_is 6
+trial_is true
+helper_reads() { jq -r .images "$tmp/firecracker.json"; }
+for boot in first second; do
+    [[ ! -e $tmp/firecracker.json.under ]] || mv "$tmp/firecracker.json.under" "$tmp/firecracker.json"
+    mounts sync_images || { cat "$tmp/log" >&2; fail "the $boot trial failed"; }
+    [[ $(stat -c '%n %i %Y' "$images"/*) == "$before" ]] || fail "the $boot trial changed the files of the installed version"
+    [[ $(helper_reads) == "$images/.trial" && $(cat "$tmp/firecracker.json.under") == "$own" ]] || fail "the $boot trial does not use its own folder"
+    for file in "${files[@]}"; do cmp "$src/$file" "$images/.trial/$file"; done
+    [[ $(cat "$images/.trial/${app##*/}") == app && $(stat -c %a "$images/.trial") == $(stat -c %a "$images") ]] || fail 'the trial misses an app image'
+done
+printf new >"$images/.trial/new.erofs"
+trial_is false
+mounts same_boot || { cat "$tmp/log" >&2; fail 'the confirmed version failed'; }
+[[ $(helper_reads) == "$images" && $(cat "$tmp/firecracker.json") == "$own" && ! -e $images/.trial ]] || fail 'the trial did not end'
+[[ $(cat "$images/new.erofs") == new ]] || fail 'an app image of the trial is lost'
+rm -f "$images/new.erofs"
+in_step 'confirmed version'
+# With the link to the settings of the image, an older version either has its files in /usr or puts them back itself.
+trial_is true
+mv "$tmp/firecracker.json" "$tmp/image.json"
+ln -s image.json "$tmp/firecracker.json"
+image_is 1
+mounts sync_images
+in_step 'trial with the settings of the image'
+rm "$tmp/firecracker.json"
+# A file of the machine that still names the folder in /usr of an older image, from which the helper cannot link.
+jq --arg images "$src" '.images = $images' "$tmp/image.json" >"$tmp/firecracker.json"
+trial_is false
+mounts sync_images || { cat "$tmp/log" >&2; fail 'settings of an older image are not accepted'; }
+[[ $(helper_reads) == "$images" ]] || fail 'the helper still reads the folder in /usr'
+in_step 'settings of an older image'
+rm "$tmp/firecracker.json.under"
+mv "$tmp/image.json" "$tmp/firecracker.json"
 
 # A read error in the second look at a good kernel fails the boot and never brings in the previous version.
 mkdir "$tmp/bad-read"

@@ -12,15 +12,35 @@ export LC_ALL=C
 # The overrides exist for the test suite; the service sets none of them.
 source=${ARCA_FC_IMAGES_SOURCE:-/usr/share/arca/firecracker}
 settings=${ARCA_FC_IMAGES_SETTINGS:-/etc/arca/firecracker.json}
+run=${ARCA_FC_IMAGES_RUN:-/run/arca-fc-images}
 files='vmlinux workload.ext4 empty.ext4'
 
 die() { boot_message "arca-fc-images: $*"; exit 1; }
-images=$(jq -er .images "$settings") && jails=$(jq -er .jails "$settings") || die 'cannot read the helper settings'
+# The first run after a start sees the settings as they are on the disk, a later one may see those that this script put there.
+own=$run/own.json
+[ -e "$own" ] || { mkdir -p "$run" && cat "$settings" >"$own.part" && mv "$own.part" "$own"; } || die 'cannot read the helper settings'
+images=$(jq -er .images "$own") && jails=$(jq -er .jails "$own") || die 'cannot read the helper settings'
+# Older images had these files in /usr, and a settings file of the machine may still say so. The helper cannot link from there.
+[ "$images" != "$source" ] || images=${jails%/*}/images
 [ ! -L "$images" ] && [ -d "$images" ] || die "$images is not a folder"
 [ -w "$images" ] || die "$images is read-only"
 
 # The helper hard-links these files into the jails.
 [ "$(stat -L -c %d "$images")" = "$(stat -L -c %d "$jails")" ] || die "$images and $jails are on different file systems"
+
+# When the settings are the machine's own, an older version may read this folder too, and it cannot put its files back. So a
+# version on trial gets a folder of its own, with settings that end with the next start.
+shared=$images
+trial=$shared/.trial
+if [ ! -L "$settings" ] && ! "${0%/*}/os-update" status | jq -e '.trying == false' >/dev/null; then
+    rm -rf -- "${trial:?}"
+    mkdir "$trial" && chown --reference="$shared" "$trial" && chmod --reference="$shared" "$trial"
+    for file in "$shared"/*; do
+        case " $files " in *" ${file##*/} "*) continue ;; esac
+        [ ! -f "$file" ] || ln -- "$file" "$trial/"
+    done
+    images=$trial
+fi
 
 # $2 has the bytes of the image's $1, belongs to this user and nobody may write it. For a link, stat gives mode 777.
 matches() {
@@ -64,3 +84,19 @@ sync -- "$images"
 for file in $files; do
     matches "$file" "$images/$file" || die "$file differs from the running version"
 done
+
+if [ "$(jq -r .images "$settings")" != "$images" ]; then
+    if findmnt -n -M "$settings" >/dev/null; then umount "$settings"; fi
+    if [ "$(jq -r .images "$settings")" != "$images" ]; then
+        jq --arg images "$images" '.images = $images' "$own" >"$run/settings.json"
+        chmod --reference="$settings" "$run/settings.json"
+        mount --bind "$run/settings.json" "$settings"
+    fi
+fi
+if [ "$images" = "$shared" ] && [ -d "$trial" ]; then
+    # App images that arrived during the trial.
+    for file in "$trial"/*; do
+        if [ -f "$file" ] && [ ! -e "$shared/${file##*/}" ]; then mv -- "$file" "$shared/"; fi
+    done
+    rm -rf -- "$trial"
+fi
