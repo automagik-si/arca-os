@@ -121,6 +121,15 @@ for name in provision emergency-diag; do
     [[ $script == "$(cat "$media/initrd-tree/usr/lib/arca-os2/$name")" ]] || die "UKI initrd carries a different $name"
     check_no_awk "$name (initrd)" "$script"
 done
+# MicroVMs start only from the files that this unit puts on the engine volume.
+for file in usr/lib/arca-os2/{fc-images,firecracker.json} usr/lib/systemd/system/arca-fc-images.service; do
+    expected=$(cat "$media/mkosi.extra/$file")
+    [[ -n $expected && $(dump.erofs --cat --path="/${file#usr/}" "$usr") == "$expected" ]] ||
+        die "EROFS /usr lacks the expected $file"
+    check_no_awk "$file (EROFS)" "$expected"
+done
+[[ $(dump.erofs --cat --path=/lib/systemd/system/multi-user.target.wants/arca-fc-images.service "$usr") == ../arca-fc-images.service ]] ||
+    die 'EROFS /usr does not start arca-fc-images.service'
 grep -qxF erofs "$build/initrd-modules.txt" || die 'UKI initrd lacks the erofs module for /usr'
 [[ $(zstd -dc "$initrd" | cpio --quiet -i --to-stdout usr/lib/modules-load.d/arca-os2.conf \
     ./usr/lib/modules-load.d/arca-os2.conf) == erofs ]] || die 'UKI initrd does not load erofs early'

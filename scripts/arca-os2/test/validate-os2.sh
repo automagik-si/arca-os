@@ -192,6 +192,24 @@ assert reboot["Type"] == "oneshot" and reboot["ExecStart"] == "/usr/lib/arca-os2
 assert config(units / "systemd-bless-boot.service.d/arca.conf", "Unit")["Requires"] == "arca-boot-ok.service"
 watchdog = config(units.parent / "system.conf.d/10-arca-watchdog.conf", "Manager")
 assert watchdog["RuntimeWatchdogSec"] == "60s" and watchdog["RebootWatchdogSec"] == "5min"
+# The helper publishes app images here and links them into the jails, so both sit on the engine volume.
+fc = json.loads((units.parents[1] / "arca-os2/firecracker.json").read_text())
+engine_mount = config(units / r"var-lib-arca\x2dengine.mount", "Mount")["Where"]
+assert [Path(fc[key]).parent for key in ("images", "jails", "store")] == [Path(engine_mount)] * 3, fc
+# Only root may write the folder; Arca reads it through its group.
+assert [line for line in tmpfiles if line.split()[1] == fc["images"]] == [f"d {fc['images']} 0750 root arca -"]
+fc_unit = units / "arca-fc-images.service"
+assert config(fc_unit, "Unit")["RequiresMountsFor"] == engine_mount
+assert config(fc_unit, "Unit")["Before"] == "arca.service"
+assert config(fc_unit, "Unit")["After"] == "systemd-tmpfiles-setup.service"
+assert "User" not in config(fc_unit, "Service") and config(fc_unit, "Service")["RemainAfterExit"] == "yes"
+assert "enable arca-fc-images.service" in preset
+# A disk that hangs must not keep Arca and the health check from starting, so the unit ends and nothing requires it.
+assert config(fc_unit, "Service")["TimeoutStartSec"] == "2min" and config(fc_unit, "Service")["TimeoutStopSec"] == "10s"
+assert not [path for path in units.rglob("*") if path.is_file() and re.search(
+    rf"^(Requires|Requisite|BindsTo|PartOf)=.*{re.escape(fc_unit.name)}", path.read_text(), re.M)]
+# An update keeps /etc, so nodes installed from an earlier image start the unit through the link in /usr.
+assert (units / "multi-user.target.wants" / fc_unit.name).readlink() == Path("..") / fc_unit.name
 usr = units.parents[2]
 pam = (usr / "lib/arca-os2/sudo.pam").read_text()
 assert "pam_unix.so" in pam and "pam_nologin" not in pam
@@ -332,14 +350,14 @@ unit_root=$tmp/unit-root
 mkdir -p "$unit_root/usr/lib/systemd" "$unit_root/etc" "$unit_root/usr/local/bin" "$unit_root/usr/lib/arca-os2"
 cp -a /usr/lib/systemd/system "$unit_root/usr/lib/systemd/"
 cp -a "$repo/os2/"{mkosi.extra,rehearsal-tree}/usr/lib/systemd/system/. "$unit_root/usr/lib/systemd/system/"
-for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,emergency-diag,enrollment-console,link-standalone,rehearsal,perimeter,security-profile,apply-seed,apply-cloud-seed,nvidia-init} \
+for executable in usr/lib/arca-os2/{boot-ok,reboot-unblessed,emergency-diag,enrollment-console,link-standalone,rehearsal,perimeter,security-profile,apply-seed,apply-cloud-seed,nvidia-init,fc-images} \
     usr/local/bin/arca usr/bin/test; do
     install -D -m0755 /usr/bin/true "$unit_root/$executable"
 done
 printf 'ID=debian\n' >"$unit_root/etc/os-release"
 systemd-analyze --root="$unit_root" verify --man=no --generators=no --recursive-errors=no \
     arca.service arca-link.service arca-boot-ok.service arca-boot-fail-reboot.service arca-console.service arca-os2-emergency-diag.service \
-    arca-nvidia-init.service \
+    arca-nvidia-init.service arca-fc-images.service \
     arca-os2-rehearsal.service arca-perimeter.service arca-security-profile.service arca-os2-seed.service \
     arca-os2-cloud-seed.service boot.mount var-lib-arca.mount 'var-lib-arca\x2dengine.mount'
 # The seed runs between the ESP mount and the perimeter and network without an ordering cycle.
@@ -347,7 +365,7 @@ mkdir -p "$unit_root/usr/lib/systemd/system/sysinit.target.wants"
 ln -sf ../arca-os2-seed.service ../arca-perimeter.service "$unit_root/usr/lib/systemd/system/sysinit.target.wants/"
 python3 "$here/test/unit-order.py" "$unit_root" multi-user.target --expect arca-os2-seed.service arca-os2-cloud-seed.service boot.mount \
     systemd-sysusers.service arca-perimeter.service network-pre.target systemd-networkd.service \
-    systemd-tmpfiles-setup.service var-lib-arca.mount arca-nvidia-init.service arca.service arca-link.service arca-console.service
+    systemd-tmpfiles-setup.service var-lib-arca.mount arca-nvidia-init.service arca-fc-images.service arca.service arca-link.service arca-console.service
 python3 "$here/test/unit-order.py" "$unit_root" emergency.target --expect arca-os2-emergency-diag.service
 
 # Check the initrd transaction with the mount and verity units produced by systemd's generators.
@@ -423,6 +441,7 @@ printf '%s\n' '#!/bin/sh' 'printf "rw,nosuid,relatime\n"' >"$ok/bin/findmnt"
 printf '%s\n' '#!/bin/sh' 'printf "meta-data=fixture reflink=1\n"' >"$ok/bin/xfs_info"
 printf '%s\n' '#!/bin/sh' ':' >"$ok/bin/nft"
 printf '%s\n' '#!/bin/sh' ':' >"$ok/bin/sleep"
+printf '%s\n' '#!/bin/sh' '[ "$*" = "is-active --quiet arca-fc-images.service" ] && [ -z "${IMAGES_FAILED:-}" ]' >"$ok/bin/systemctl"
 printf '%s\n' '#!/bin/sh' 'shift 3' '[ "$1" != sudo ] || { printf "[]"; exit; }' 'exec env -u CURL_HOME -u XDG_CONFIG_HOME HOME="$FIXTURE_HOME" "$@"' >"$ok/bin/runuser"
 chmod +x "$ok/bin/"*
 sed -e 's|/proc/cpuinfo|"$CPUINFO_FIXTURE"|' -e 's|/run/arca/arca.sock|"$SOCKET_FIXTURE"|' \
@@ -474,6 +493,7 @@ if grep -Eqi '^DELETE|curlrc-fixture' "$ok/requests"; then
     exit 1
 fi
 expect_failure 'Arca socket did not answer' boot_ok truncated
+IMAGES_FAILED=1 expect_failure 'the microVM boot files do not match this image' boot_ok notfound
 
 mkdir "$tmp/bin"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$BOOT_STATUS"; exit "${BOOT_STATUS_EXIT:-0}"' >"$tmp/bin/bless-boot"
@@ -1044,6 +1064,7 @@ expect_failure 'usage' "$lib/perimeter" validate
 "$here/test/export-cloud.sh"
 "$here/test/enrollment-console.sh"
 "$here/test/provision.sh"
+"$here/test/fc-images.sh"
 
 # nvidia-init does nothing without an NVIDIA display controller and stops at the first failing step.
 nv=$tmp/nvidia-init
@@ -1111,6 +1132,28 @@ for path in /bin/nvidia-smi /bin/nvidia-ctk /share/nvidia/version; do
 done
 sed -i /nvidia_uvm/d "$tmp/modules.txt"
 expect_failure 'missing NVIDIA module nvidia_uvm' nvidia_audit none
+
+# The build audit must notice an image that lacks the microVM boot file unit or a part of it.
+sed -n '/^check_no_awk() {/,/^}/p; /^# MicroVMs start only from/,/^    die /p' "$here/audit-build.sh" >"$tmp/fc-audit"
+grep -Fq 'does not start arca-fc-images.service' "$tmp/fc-audit"
+mkdir "$tmp/fc-bin"
+cat >"$tmp/fc-bin/dump.erofs" <<'EOF'
+#!/bin/sh
+file=$FC_ROOT/${2#--path=/}
+[ "${file##*/lib/}" != "$FC_MISSING" ] || exit 0
+if [ -L "$file" ]; then readlink "$file"; else cat "$file"; fi
+EOF
+chmod +x "$tmp/fc-bin/dump.erofs"
+fc_audit() {
+    # shellcheck disable=SC2016
+    FC_ROOT=$repo/os2/mkosi.extra/usr FC_MISSING=$1 PATH="$tmp/fc-bin:$PATH" media=$repo/os2 usr=$tmp/usr.raw \
+        bash -euc 'die() { echo "$*" >&2; exit 1; }; . "$1"' _ "$tmp/fc-audit"
+}
+fc_audit none
+for file in arca-os2/fc-images arca-os2/firecracker.json systemd/system/arca-fc-images.service; do
+    expect_failure "lacks the expected usr/lib/$file" fc_audit "$file"
+done
+expect_failure 'does not start arca-fc-images.service' fc_audit systemd/system/multi-user.target.wants/arca-fc-images.service
 
 # The driver build refuses kernel files and downloads that do not match their checksums.
 mkdir -p "$tmp/nv-kernel" "$tmp/nv-cache" "$tmp/nv-src" "$tmp/nv-stage"

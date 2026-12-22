@@ -1,5 +1,6 @@
 enable arca.service
 enable arca-link.service
+enable arca-fc-images.service
 enable arca-boot-ok.service
 enable arca-console.service
 enable arca-nvidia-init.service

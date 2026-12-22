@@ -9,6 +9,7 @@ trap 'say "FAIL"; systemctl --no-block poweroff' EXIT
 
 fixture=/run/arca-os2-fixture
 state=/var/lib/arca-os2
+app=/var/lib/arca-engine/images/$(printf %064d 0).v1.erofs
 mkdir -p "$fixture"
 dev=/dev/disk/by-id/virtio-arca-os2-fixtures
 udevadm wait --timeout=45 "$dev"
@@ -45,11 +46,14 @@ update() {
 case "$IMAGE_VERSION" in
     "$a")
         [ ! -e "$state/good-b" ]
+        # Arca stores an app image through the helper, and it must outlive the update and the rollback.
+        printf app | runuser -u arca -- sudo -n /usr/local/sbin/arca-fc-helper publish-workload-image "${app##*/}"
         /usr/lib/arca-os2/rehearsal-microvm
         say "JAILER_BOOT $a"
         say "UPDATE $a $b"
         update "$b" ;;
     "$b")
+        [ "$(cat "$app")" = app ]
         [ -s "/boot/EFI/Linux/ArcaOS_$b.efi" ]
         if [ ! -e "$state/good-b" ]; then
             touch "$state/good-b"
