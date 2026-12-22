@@ -100,6 +100,14 @@ for file in usr/lib/arca-os2/{boot-message,emergency-diag,security-profile,apply
     [[ -n $expected && $(dump.erofs --cat --path="/${file#usr/}" "$usr") == "$expected" ]] ||
         die "EROFS /usr lacks the expected $file"
 done
+# Before 1.31 a hostile image can use published faults, and before 1.26 NVIDIA's hooks fail on a read-only root.
+crun_minimum=1.31
+dump.erofs --cat --path=/bin/crun "$usr" >"$audit_tmp/crun" && [[ -s $audit_tmp/crun ]] || die 'missing /usr/bin/crun'
+cmp -s "$audit_tmp/crun" "$media/mkosi.extra/usr/bin/crun" || die '/usr/bin/crun is not the pinned release'
+chmod 0700 "$audit_tmp/crun"
+crun_version=$("$audit_tmp/crun" --version | sed -n 's/^crun version //p') || die 'cannot run /usr/bin/crun'
+[[ $crun_version =~ ^[0-9]+(\.[0-9]+)+$ ]] || die 'cannot read the crun version'
+printf '%s\n' "$crun_minimum" "$crun_version" | sort -VC || die "crun $crun_version is older than $crun_minimum"
 # The signed initrd, the emitted EROFS /usr and the emitted ESP must all carry the requested profiles.
 initrd_file() {
     zstd -dc "$initrd" | cpio --quiet -i --to-stdout "usr/lib/arca-os2/$1" "./usr/lib/arca-os2/$1"
@@ -150,6 +158,11 @@ done
 for driver in rbd amdgpu be2net r8152 cdc_ether cdc_ncm ax88179_178a; do
     grep -qxF "$driver" "$build/modules.txt" || die "missing installed module $driver"
 done
+# Root's switch for GPU services ships with the NVIDIA driver and nowhere else.
+gpu_services=null
+[[ ! -d $media/nvidia-overlay/usr ]] || gpu_services=true
+[[ $(dump.erofs --cat --path=/lib/arca-os2/firecracker.json "$usr" | jq .gpuServices) == "$gpu_services" ]] ||
+    die "gpuServices in the helper settings must be $gpu_services in this image"
 if [[ -d $media/nvidia-overlay/usr ]]; then
     for driver in nvidia nvidia_modeset nvidia_drm nvidia_uvm; do
         grep -qxF "$driver" "$build/modules.txt" || die "missing NVIDIA module $driver"
