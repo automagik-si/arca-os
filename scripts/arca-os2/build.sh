@@ -207,6 +207,8 @@ install -m0644 "$work/crun-source.tar" "$work/stage/ArcaOS_$version.crun-source.
 cp -- "$kernel/kernel.info" "$work/stage/kernel.info"
 {
     printf 'ca_mode=%s\nprofile=%s\nimage_version=%s\n' "$ca" "$profile" "$version"
+    # The installer writes a storage.conf with these settings, and an image that does not know them refuses the whole seed.
+    ! grep -qsF 'system-pool=yes' "$repo/os2/mkosi.extra/usr/lib/arca-os2/drives" || printf 'storage_seed=yes\n'
     printf 'encryption_profile=%s\nsecure_boot_profile=%s\n' "$encryption" "$secure"
     printf 'update_ca_sha256=%s\n' "$(cert_hash "$certs/update-E1.crt")"
     printf 'update_ed25519_sha256=%s\n' "$(sha256sum "$work/update.der" | awk '{print $1}')"

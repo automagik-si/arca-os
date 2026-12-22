@@ -39,7 +39,12 @@ printf '#!/bin/sh\necho "[ 32 00] efi.img"\n' | script "$tmp/bin/isoinfo"
 image() {
     head -c $((5 * mib + 512)) /dev/urandom >"$tmp/image/ArcaOS_$version.raw"
     printf '%s\n' "$1" | sfdisk --quiet --wipe always "$tmp/image/ArcaOS_$version.raw"
-    printf 'profile=bare-metal\nimage_version=%s\n' "$version" >"$tmp/image/ca.info"
+    info
+}
+# info [SED_SCRIPT]: what the build of an image records, with that change.
+info() {
+    printf '%s\n' ca_mode=prod profile=bare-metal "image_version=$version" storage_seed=yes encryption_profile=no-tpm2-opt-in \
+        secure_boot_profile=no-secure-boot-opt-in "update_offline_ed25519_sha256=$(printf '%064d' 0)" | sed "${1:-}" >"$tmp/image/ca.info"
     (cd "$tmp/image" && sha256sum ca.info ./*.raw >SHA256SUMS)
 }
 build() {
@@ -63,6 +68,24 @@ refused 'the image does not start with a boot partition' 'a boot partition insid
 image $'label: gpt\nstart=2048, size=4096, type=linux'
 refused 'the image does not start with a boot partition' 'an image without a boot partition'
 image "$table"
+while IFS='|' read -r change message; do
+    info "$change"
+    refused "$message" "$change"
+done <<'CASES'
+s/^profile=.*/profile=rehearsal/|use a bare-metal build
+/^update_offline/d|this image cannot update itself
+s/^\(update_offline.*=\).*/\1/|this image cannot update itself
+/^storage_seed/d|would refuse the storage settings
+/^ca_mode/d|does not name its keys, encryption and Secure Boot profile
+s/^encryption_profile=.*/encryption_profile=none/|does not name its keys, encryption and Secure Boot profile
+/^secure_boot/d|does not name its keys, encryption and Secure Boot profile
+s/^ca_mode=.*/ca_mode=test/|no release can ever update an image signed with test keys
+CASES
+info
+echo changed >>"$tmp/image/ca.info"
+refused 'ca.info: FAILED' 'an image that does not match its checksums'
+info
+grep -qF "printf 'storage_seed=yes" "$here/build.sh" || fail 'the image build does not record that it knows the storage settings'
 
 for bad in "$secret"$'\n' "${good%$'\n'}" "${good}token=$secret"$'\n' "${good}tools=$secret"$'\n' "${good}note=x"$'\n' "${good}by=a"$'\nby=b\n' \
     "${good}"$'\n' "scope=root${good#scope=operator}"; do
@@ -107,12 +130,22 @@ mount() {
     echo "mount $*, $(table)" >>/log
     [ ! -e /broken-esp ] || return 1
     mkdir -p /esp/EFI/BOOT
+    [ ! -e /old-seed ] || mkdir /esp/arca-seed
     echo loader >/esp/EFI/BOOT/BOOTX64.EFI
 }
 umount() {
-    [ -d /esp/arca-seed ] || return 1
+    [ -e /esp/arca-seed/node.json ] || return 1
     echo "umount $*, $(table)" >>/log
     mv /esp/arca-seed /seed
+}
+# happens MOMENT: runs what a test planned for it, once: "shown", after the list of drives, or "confirmed", after the last answer.
+happens() { if [ -e "/$1" ]; then . "/$1"; rm "/$1"; fi; }
+grep() { case "$*" in *arca.report=1*) happens shown ;; esac; command grep "$@"; }
+sha256sum() { case "$*" in *image.zst.sha256*) happens confirmed ;; esac; command sha256sum "$@"; }
+# A folder takes the place of the file named in /blocked, so that it cannot be written.
+mkdir() {
+    command mkdir "$@" || return 1
+    case "$*" in */arca-seed/network) [ ! -e /blocked ] || command mkdir "/esp/arca-seed/$(cat /blocked)" ;; esac
 }
 # Writes that match /lost disappear, with the exit status in /lost.status.
 dd() {
@@ -140,10 +173,15 @@ unpack() {
     truncate -s 16M "$root/dev/zero"
 }
 build || fail 'the build refused a good seed'
+(cd "$tmp/iso" && sha256sum -c --quiet new.iso.sha256) || fail 'wrong checksum file'
 unpack usb
 build net || fail 'the network build failed'
+(cd "$tmp/iso" && sha256sum -c --quiet new.iso.sha256 new.iso.efi.sha256) || fail 'wrong checksum files of the network build'
 unpack net
 cp "$tmp/iso/new.iso.image" "$tmp/net/served"
+info 's/^ca_mode=.*/ca_mode=test/; s/^encryption_profile=.*/encryption_profile=tpm2/; s/^secure_boot_profile=.*/secure_boot_profile=required/'
+ARCA_INSTALLER_TEST_IMAGE=yes build || fail 'the build refused a test image that was asked for'
+unpack strict
 
 # Installer side. server KIND: a new machine without drives.
 server() {
@@ -161,6 +199,7 @@ drive() {
     echo 0 | tee "$dir/removable" >"$dir/ro"
     echo 512 >"$dir/queue/logical_block_size"
     echo "$3" >"$dir/device/serial"
+    find "$box/sys/devices" -name diskseq | wc -l >"$dir/diskseq"
     truncate -s "$2G" "$box/dev/$1"
 }
 # part DRIVE NODE NUMBER NAME
@@ -201,6 +240,9 @@ untouched() { for name; do [[ $(stat -c %Y "$box/dev/$name") == 0 ]] || fail "$n
 stopped() { says "STOPPED: $1"; says RESTARTED; silent INSTALLED; }
 seed_is() { [[ $(cat "$box/seed/$1") == "$2" ]] || fail "wrong $1: $(cat "$box/seed/$1")"; }
 used_bytes() { dd if="$box/dev/$1" iflag=skip_bytes,count_bytes skip="$2" count="$3" bs=1M status=none | tr -d '\000' | wc -c; }
+advice_is_early() {
+    sed '/Name of this server/q' "$tmp/out" | grep -q 'ALREADY HOLDS ARCA OS' || fail 'the advice to upgrade comes too late'
+}
 cleared() {
     [[ $(used_bytes "$1" 0 $((16 * mib))) == 0 && $(used_bytes "$1" $(($(stat -c %s "$box/dev/$1") - 16 * mib)) $((16 * mib))) == 0 ]] ||
         fail "$1 still has data at its ends"
@@ -210,7 +252,8 @@ installed() {
     logged 'reboot -f'
     cmp -n "$(stat -c %s "$tmp/image/ArcaOS_$version.raw")" "$box/dev/$1" "$tmp/image/ArcaOS_$version.raw" || fail "$1 does not hold the image"
 }
-answers=(node-a '' dhcp 1)
+# The first of them answers the question about a storage pool on a small system drive.
+answers=(no node-a '' dhcp 1)
 
 # The report names what is on each fixed drive and never offers a USB, removable, read-only or empty one.
 server usb
@@ -240,7 +283,10 @@ drive sde 1 EMPTY1
 echo 0 >"$box/sys/block/sde/size"
 drive nvme0c0n1 1 PATH1
 drive loop0 1 LOOP1
-run
+drive nvme8n1 1 ENGINE1
+part nvme8n1 nvme8n1p1 10 arca-engine
+run 1 '' "${answers[@]}" ERASE ''
+silent 'Number of the drive'
 says 'REPORT DONE. No drive was written.'
 expected='serial BLANK1  blank
 serial LVM1  HAS DATA: 0 partition(s), LVM2_member
@@ -250,11 +296,12 @@ serial GONE1  HAS DATA: 0 partition(s), unreadable
 serial PART1  HAS DATA: 1 partition(s), unknown content
 serial ARCA1  HOLDS ARCA OS
 serial POOL1  HOLDS AN ARCA STORAGE POOL
+serial ENGINE1  HOLDS ARCA OS
 serial SATA1  blank'
 [[ $(sed -n 's/^ *\(serial .*\)$/\1/p' "$tmp/out") == "$expected" ]] || fail 'wrong drive list'
-untouched nvme{0,1,2,3,5,6,7}n1 sd{a,b,c,d,e}
+untouched nvme{0,1,2,3,5,6,7,8}n1 sd{a,b,c,d,e}
 
-# Two ERASE answers install Arca OS and clear the data drive, which held an old Arca OS.
+# Two confirmations install Arca OS and clear the data drive, which held an old Arca OS.
 two_drives() {
     server "$1"
     drive nvme0n1 300 SYSTEM1
@@ -267,9 +314,15 @@ two_drives() {
 }
 two_drives usb
 part nvme1n1 nvme1n1p2 2 usr-a
-run 1 2 "${answers[@]}" ERASE ERASE ''
+run 1 2 "${answers[@]}" ERASE DATA1 ''
 installed nvme0n1
 [[ $(grep -c 'start this server from Arca OS upgrade media' "$tmp/out") == 1 ]] || fail 'only the drive with Arca OS needs the advice to upgrade'
+advice_is_early
+says 'Arca OS on   nvme0n1, 300 GiB, serial SYSTEM1, HAS DATA'
+says 'data drive   nvme1n1, 1 GiB, serial DATA1, HOLDS ARCA OS'
+says 'use it only over a trusted network'
+silent 'TEST IMAGE'
+silent 'SECURE BOOT:'
 silent 'NETWORK INSTALLER'
 silent WARNING
 cleared nvme1n1
@@ -296,16 +349,118 @@ for words in 'erase' 'ERASE no' ' ' 'ERASE erase'; do
     untouched nvme0n1 nvme1n1 sda
 done
 
+# ERASE is not enough for a drive with Arca OS.
+two_drives usb
+part nvme0n1 nvme0n1p2 2 usr-a
+run 1 '' "${answers[@]}" ERASE ''
+stopped 'not confirmed; no drive was written'
+untouched nvme0n1
+run 1 '' "${answers[@]}" SYSTEM1 ''
+installed nvme0n1
+advice_is_early
+two_drives usb
+part nvme0n1 nvme0n1p2 2 usr-a
+echo >"$box/sys/block/nvme0n1/device/serial"
+run 1 '' "${answers[@]}" ERASE ''
+stopped 'not confirmed; no drive was written'
+untouched nvme0n1
+run 1 '' "${answers[@]}" 'ERASE ARCA OS' ''
+installed nvme0n1
+
+# Drives that cannot be told apart or used.
+two_drives usb
+run 1 1
+stopped 'choose two different drives'
+for serial in '' 'two words' ab; do
+    two_drives usb
+    echo "$serial" >"$box/sys/block/nvme1n1/device/serial"
+    run 1 2
+    stopped 'nvme1n1 has no usable serial number'
+done
+two_drives usb
+echo DATA1 >"$box/sys/block/sda/device/serial"
+run 1 2
+stopped 'sda and nvme1n1 report the same serial number'
+server usb
+drive nvme0n1 287 SMALL1
+run 1 ''
+stopped 'Arca OS needs a drive of at least 288 GiB'
+untouched nvme0n1
+
+# A drive that appears after the list is not offered and moves no number.
+two_drives usb
+mv "$box/sys/block/nvme0n1" "$box/late"
+echo 'mv /late /sys/block/nvme0n1' >"$box/shown"
+truncate -s 300G "$box/dev/nvme1n1"
+echo $((300 * 2097152)) >"$box/sys/block/nvme1n1/size"
+run 1 '' "${answers[@]}" ERASE ''
+[[ -e $box/sys/block/nvme0n1 ]] || fail 'the late drive never appeared'
+installed nvme1n1
+untouched nvme0n1
+
+# Two drives that swap names, or one that was replaced, are noticed at every point, also without serials.
+swap='for file in device/serial diskseq; do mv /sys/block/nvme0n1/$file /x; mv /sys/block/nvme1n1/$file /sys/block/nvme0n1/$file; mv /x /sys/block/nvme1n1/$file; done'
+for moment in shown confirmed; do
+    for change in "$swap" 'echo 99 >/sys/block/nvme0n1/diskseq'; do
+        two_drives usb
+        echo "$change" >"$box/$moment"
+        run 1 '' "${answers[@]}" ERASE ''
+        stopped 'nvme0n1 is no longer the drive that was shown; start over'
+        [[ $moment == confirmed ]] || silent 'Name of this server'
+        untouched nvme0n1 nvme1n1
+    done
+done
+two_drives usb
+echo 'echo OTHER >/sys/block/nvme1n1/device/serial' >"$box/confirmed"
+run 1 2 "${answers[@]}" ERASE ERASE ''
+stopped 'nvme1n1 is no longer the drive that was shown; start over'
+untouched nvme0n1 nvme1n1
+
+# Below 2 TB the owner can ask for a storage pool on the system drive, with or without a data drive.
+two_drives usb
+run 1 '' maybe yes "${answers[@]:1}" ERASE ''
+installed nvme0n1
+says 'Type yes or no.'
+says 'with a storage pool'
+seed_is storage.conf system-pool=yes
+two_drives usb
+run 1 2 yes "${answers[@]:1}" ERASE ERASE ''
+installed nvme0n1
+seed_is storage.conf $'data=DATA1\nerase=DATA1\nsystem-pool=yes'
+for sectors in 3906249999 3906250000; do
+    two_drives usb
+    echo "$sectors" >"$box/sys/block/nvme0n1/size"
+    run 1 ''
+    if [[ $sectors == 3906250000 ]]; then silent 'Storage pool on this drive'; else says 'Storage pool on this drive'; fi
+done
+
+# An image that needs TPM 2.0 is not installed without it, and Secure Boot is announced.
+two_drives strict
+run 1 '' "${answers[@]}" ERASE ''
+stopped 'this image starts only with TPM 2.0'
+silent 'Number of the drive'
+two_drives strict
+mkdir -p "$box/sys/class/tpm/tpm0"
+echo 1 >"$box/sys/class/tpm/tpm0/tpm_version_major"
+run 1 ''
+stopped 'this image starts only with TPM 2.0'
+echo 2 >"$box/sys/class/tpm/tpm0/tpm_version_major"
+run 1 '' "${answers[@]}" ERASE ''
+installed nvme0n1
+says 'TEST IMAGE: signed with test keys'
+says 'Secure Boot  required from the first start'
+says 'SECURE BOOT: set it up with the keys of this image'
+
 # A found pool is kept unless the owner says otherwise, with a warning if the drive also keeps an old Arca OS.
 two_drives usb
 part nvme1n1 nvme1n1p1 1 arca-pool1
 part nvme1n1 nvme1n1p2 2 usr-a
 drive sdb 1 USB1 pci0/usb1/1-1
 part sdb sdb2 2 "ArcaOS_$version"
-run 1 2 maybe '' node-b lab static 1 192.0.2.10/24 192.0.2.1 '' ERASE ''
+run 1 2 maybe '' no node-b lab static 1 192.0.2.10/24 192.0.2.1 '' ERASE ''
 installed nvme0n1
 says 'Type keep or erase.'
-says 'nvme1n1, its storage pool is kept'
+says 'serial DATA1, HOLDS ARCA OS, its storage pool is kept'
 says 'WARNING: nvme1n1 (serial DATA1) also holds Arca OS'
 says 'WARNING: sdb (serial USB1) also holds Arca OS'
 untouched nvme1n1 sda sdb
@@ -369,6 +524,22 @@ run 1 '' "${answers[@]}" ERASE ''
 stopped 'cannot open the new boot partition'
 logged 'losetup -d /dev/loop0'
 [[ $(used_bytes nvme0n1 0 "$mib") == 0 ]] || fail 'the partition table was written too early'
+two_drives usb
+touch "$box/old-seed"
+run 1 '' "${answers[@]}" ERASE ''
+stopped 'the new boot partition is not as expected'
+for name in hostname network/10-uplink.network storage.conf tokens node.json; do
+    two_drives usb
+    echo "$name" >"$box/blocked"
+    run 1 2 no node-a '' static 1 192.0.2.10/24 192.0.2.1 '' ERASE ERASE ''
+    stopped 'cannot write the settings'
+    [[ $(used_bytes nvme0n1 0 "$mib") == 0 ]] || fail "the drive starts without $name"
+done
+two_drives usb
+part nvme1n1 nvme1n1p1 1 arca-pool1
+echo storage.conf >"$box/blocked"
+run 1 2 keep "${answers[@]}" ERASE ''
+stopped 'cannot write the settings'
 for write in 'bs=4k skip=1' 'bs=4k count=1'; do
     two_drives usb
     lose "of=/dev/nvme0n1 $write" 1

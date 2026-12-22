@@ -255,17 +255,29 @@ scripts/arca-os2/installer-iso.sh "$image_dir" "$kernel_deb" arca-net.iso net
 The first form is one file for optical, virtual and USB media. The `net` form
 is small enough for a network start: `NEW_ISO` or, for firmware that takes no
 ISO over HTTP, `NEW_ISO.efi`. It asks for the web address of `NEW_ISO.image`.
+The build also writes `NEW_ISO.sha256` and `NEW_ISO.efi.sha256`. Check the copy
+that a server will start with `sha256sum -c`, because the server cannot do it.
+
+Arca OS is installed once and then updates itself, so the build refuses an image
+that has no update client or does not know the installer's `storage.conf`. An image
+signed with test keys can never take a release. It needs
+`ARCA_INSTALLER_TEST_IMAGE=yes`, and the installer shows it on the screen, next to
+the encryption and Secure Boot profile, which no update can change either.
 
 Turn Secure Boot off before starting the installer, because the ISO and the EFI
 program are not signed. This is needed only while installing. The signatures of
 the installed system stay the same, so an image with the `required` profile
-starts only after Secure Boot is set up again as described above.
+starts only after Secure Boot is set up again as described above. The last screen
+says so. An image with the `tpm2` profile is not installed on a server without
+TPM 2.0, because it would not start there.
 
 The installer offers fixed drives only, never USB, removable or read-only ones,
 and says what each one holds. A drive is called `blank` only if it has no
 partitions, no signature `wipefs` knows and zeros in its first and last 16 MiB.
-It writes only to drives confirmed with `ERASE`, after the last question and a
-check of the image:
+The list is read once. If a drive is no longer the one that was shown, by serial
+or by the kernel's number for this attachment, the installer stops before it
+writes. It writes only to drives confirmed with `ERASE`, after the last question
+and a check of the image:
 
 - **Data drive:** both ends are cleared, so an old Arca OS on it cannot start,
   and the seed gets `erase=`. If the drive has an Arca storage pool, the
@@ -273,11 +285,13 @@ check of the image:
   nothing to that drive, and the seed only names it with `data=`.
 - **System drive:** the partition table is written last, after the image was
   read back and the seed is in place. After a power cut the drive does not start.
-  Install again.
+  Install again. Below 2 TB the installer asks whether this drive gets a storage
+  pool too (`system-pool=yes`), because that cannot be changed later.
 
 The installer always starts from nothing: it cannot update an installed Arca OS
-and keep its VMs. Upgrade media do that (`upgrade-media.sh`). If a drive holds
-Arca OS, the installer says so before it asks for `ERASE`.
+and keep its VMs. Upgrade media do that (`upgrade-media.sh`). If a chosen drive
+holds Arca OS, the installer says so at once and asks for the serial of the drive
+instead of `ERASE`.
 
 A drive that keeps an old Arca OS gets a warning. Remove or erase it before the
 first start.
@@ -302,7 +316,8 @@ check inside the installer could show that. Use one of these:
 - firmware HTTPS boot, with the CA of your web server enrolled in the firmware
 - an isolated network that holds only the web server and the new servers
 
-The installer says so and goes on only after `TRUSTED` is typed.
+The installer says so and goes on only after `TRUSTED` is typed. The normal ISO
+has the same risk when a server gets it as a virtual CD over a network.
 
 ## First-boot commissioning seed
 

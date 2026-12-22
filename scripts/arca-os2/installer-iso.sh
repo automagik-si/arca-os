@@ -6,6 +6,7 @@
 # installer as one EFI program, for firmware that does not take an ISO over HTTP (Dell does not).
 # ARCA_INSTALLER_SEED names an optional folder with the owner's node.json and tokens/SERVER_NAME/ID.hash, so
 # a new server trusts the owner's Arca from its first start. It takes token hashes only, never a token.
+# ARCA_INSTALLER_TEST_IMAGE=yes allows an image signed with test keys, which no release can ever update.
 set -euo pipefail
 umask 022
 
@@ -23,6 +24,14 @@ for tool in busybox cpio depmod dpkg-deb efibootmgr genisoimage grub-mkimage gru
 done
 grep -qxF 'profile=bare-metal' "$image/ca.info" || die 'use a bare-metal build'
 (cd "$image" && sha256sum -c --quiet SHA256SUMS)
+# An installed server must never need another installation, and it must understand the seed the installer writes.
+grep -qxE 'update_offline_ed25519_sha256=[0-9a-f]{64}' "$image/ca.info" ||
+    die 'this image cannot update itself: it is older than the update client; build a newer one'
+grep -qxF 'storage_seed=yes' "$image/ca.info" || die 'this image would refuse the storage settings of the installer; build a newer one'
+[[ $(grep -cxE 'encryption_profile=(tpm2|no-tpm2-opt-in)|secure_boot_profile=(required|no-secure-boot-opt-in)|ca_mode=(test|prod)' "$image/ca.info") == 3 ]] ||
+    die 'the image does not name its keys, encryption and Secure Boot profile'
+grep -qxF 'ca_mode=prod' "$image/ca.info" || [[ ${ARCA_INSTALLER_TEST_IMAGE:-} == yes ]] ||
+    die 'no release can ever update an image signed with test keys; set ARCA_INSTALLER_TEST_IMAGE=yes to use it for a test'
 version=$(sed -n 's/^image_version=//p' "$image/ca.info")
 valid_version "$version" || die 'the image has no version'
 raw=$image/ArcaOS_$version.raw
@@ -75,6 +84,7 @@ depmod -b "$root" "$release"
 install -m0755 "$os2/installer/init" "$root/init"
 install -m0755 "$os2/installer/lease" "$root/bin/lease"
 printf '%s\n' "$version" >"$root/payload/version"
+grep -E '^(ca_mode|encryption_profile|secure_boot_profile)=' "$image/ca.info" >"$root/payload/image.info"
 cp "$(command -v busybox)" "$root/bin/busybox"
 for applet in $("$root/bin/busybox" --list); do
     [[ $applet == busybox ]] || ln -s busybox "$root/bin/$applet"
@@ -140,5 +150,7 @@ start=$(isoinfo -R -l -i "$iso" | sed -n 's/^.*\[ *\([0-9]*\) [0-9]*\] *efi\.img
 [[ $start =~ ^[1-9][0-9]*$ ]] || die 'cannot find the EFI image in the ISO'
 printf 'label: dos\nstart=%s, size=%s, type=ef, bootable\n' $((start * 4)) "$sectors" | sfdisk --quiet --no-reread --wipe never "$iso"
 cmp <(tail -c +$((start * 2048 + 1)) "$iso" | head -c $((sectors * 512))) "$efi" || die 'the USB partition misses the EFI image'
-(cd "$(dirname "$iso")" && sha256sum "$(basename "$iso")" >"$(basename "$iso").sha256")
+for file in "$iso" ${net:+"$iso.efi"}; do
+    (cd "$(dirname "$file")" && sha256sum "$(basename "$file")" >"$(basename "$file").sha256")
+done
 printf '%s: Arca OS %s\n' "$iso" "$version"
