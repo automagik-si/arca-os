@@ -27,7 +27,7 @@ func (m *machine) stage(want request, in io.Reader) error {
 		return err
 	}
 
-	h := m.history()
+	h := m.history(s)
 	h.learn(s)
 
 	err = s.accepts(want, h)
@@ -258,9 +258,14 @@ func (m *machine) clearLoaderDefault() error {
 		return nil
 	}
 
-	partial := m.loader + ".new"
+	return m.replace(m.loader, kept)
+}
 
-	err = os.WriteFile(partial, kept, 0o600)
+// replace gives a file of the boot partition new content.
+func (m *machine) replace(path string, content []byte) error {
+	partial := path + ".new"
+
+	err := os.WriteFile(partial, content, 0o600)
 	if err != nil {
 		return err
 	}
@@ -271,7 +276,7 @@ func (m *machine) clearLoaderDefault() error {
 		return err
 	}
 
-	err = os.Rename(partial, m.loader)
+	err = os.Rename(partial, path)
 	if err != nil {
 		return err
 	}
@@ -401,7 +406,7 @@ func (m *machine) restart(version string) error {
 		return err
 	}
 
-	h := m.history()
+	h := m.history(s)
 	if h.waiting(s) != version {
 		return fail(kindState, "version %s is not staged", version)
 	}
@@ -435,7 +440,7 @@ func (m *machine) rollback(version string) error {
 		return fail(kindState, "version %s is not the previous version on this machine", version)
 	}
 
-	return m.try(s, m.history(), attempt{Version: version})
+	return m.try(s, m.history(s), attempt{Version: version})
 }
 
 // try records what works now, gives a version three tries and restarts into it.
@@ -443,6 +448,11 @@ func (m *machine) try(s *state, h *history, next attempt) error {
 	h.Trial = &trial{attempt: next, Probes: m.observe()}
 
 	err := m.remember(h)
+	if err != nil {
+		return err
+	}
+
+	err = m.forgetOutside()
 	if err != nil {
 		return err
 	}
@@ -495,7 +505,7 @@ func (m *machine) confirm() error {
 		}
 	}
 
-	h := m.history()
+	h := m.history(s)
 	h.learn(s)
 	h.Confirmed = max(h.Confirmed, s.version)
 	h.forget(func(version string) bool { return version <= h.Confirmed })
@@ -507,7 +517,12 @@ func (m *machine) confirm() error {
 
 	h.Retired = append(h.Retired, without(m.retiredKeys(), h.Retired)...)
 
-	return m.remember(h)
+	err = m.remember(h)
+	if err != nil {
+		return err
+	}
+
+	return m.forgetOutside()
 }
 
 // settle leaves a version one boot image, under name. A power cut while FAT renames one can leave it under both names, the

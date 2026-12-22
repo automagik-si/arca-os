@@ -476,7 +476,7 @@ type report struct {
 }
 
 func (m *machine) report(s *state) report {
-	h := m.history()
+	h := m.history(s)
 	h.learn(s)
 	h.forget(func(version string) bool { return version <= s.version || version == s.pending() })
 

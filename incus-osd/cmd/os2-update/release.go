@@ -20,7 +20,7 @@ import (
 
 const (
 	maxMetadata = 1 << 20
-	// Two boot images and what a power cut can leave of a third must fit in the 2 GiB ESP.
+	// The build allows 480 MiB, so that two fit in the 1 GiB ESP of the machines installed first. The free space decides here.
 	maxUKI = 600 << 20
 	// No artifact compresses to more than its slot plus gzip's own framing.
 	gzipOverhead = 4 << 20

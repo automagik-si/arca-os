@@ -203,6 +203,11 @@ func (m *machine) missing(p probe) string {
 		}
 
 		return "the network gateway does not answer"
+	case "network":
+		// Rescue media cannot see which gateway answered before, so any one counts.
+		if !slices.ContainsFunc(m.routes(), m.answers) {
+			return "the network gateway does not answer"
+		}
 	case "route":
 		if !slices.ContainsFunc(m.routes(), func(r route) bool { return r.family == p.Address }) {
 			return "the default network route is gone"
@@ -236,7 +241,7 @@ func (m *machine) check() error {
 		return err
 	}
 
-	h := m.history()
+	h := m.history(s)
 	if !s.trying(h) {
 		return nil
 	}
@@ -271,6 +276,12 @@ func (m *machine) check() error {
 
 	h.Trial.Reason = reason
 	_ = m.remember(h)
+
+	// The version before can be too old to know this helper. The media then reads the reason.
+	if m.outside() != nil {
+		record, _ := json.Marshal(h.Trial) //nolint:errchkjson
+		_ = m.replace(m.outsideFile(), record)
+	}
 
 	return fail(kindState, "%s", reason)
 }

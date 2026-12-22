@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -41,25 +42,70 @@ type history struct {
 	Retired [][]byte `json:"retired_keys,omitempty"`
 }
 
+// maxRecord bounds the record that rescue media leaves on the ESP.
+const maxRecord = 64 << 10
+
 func (m *machine) historyFile() string {
 	return filepath.Join(m.records, "update-history.json")
 }
 
 // history never fails: without its memory the machine must still take a newer version.
-func (m *machine) history() *history {
+func (m *machine) history(s *state) *history {
 	h := &history{}
 
 	data, err := os.ReadFile(m.historyFile())
-	if err != nil {
-		return h
+	if err == nil && json.Unmarshal(data, h) != nil {
+		h = &history{}
 	}
 
-	err = json.Unmarshal(data, h)
-	if err != nil {
-		return &history{}
+	// It is newer than the trial in the history, since every approved restart and every confirmation removes it.
+	outside := m.outside()
+	if outside != nil && (outside.Version == s.version || outside.Version == s.inactive.version) {
+		h.Trial = outside
 	}
 
 	return h
+}
+
+func (m *machine) outsideFile() string {
+	return filepath.Join(m.boot, "arca-os2-trial.json")
+}
+
+// outside is the record of a version that rescue media put on trial. The media cannot reach the history, which is
+// encrypted, and nobody signs the record, so it says only what to check.
+func (m *machine) outside() *trial {
+	info, err := os.Lstat(m.outsideFile())
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxRecord {
+		return nil
+	}
+
+	data, err := os.ReadFile(m.outsideFile())
+	if err != nil {
+		return nil
+	}
+
+	t := &trial{}
+
+	err = json.Unmarshal(data, t)
+	if err != nil || !versionPattern.MatchString(t.Version) || !digestPattern.MatchString(t.Digest) {
+		return nil
+	}
+
+	return t
+}
+
+// forgetOutside removes that record before anything else depends on the history.
+func (m *machine) forgetOutside() error {
+	err := os.Remove(m.outsideFile())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return m.flush(m.esp)
 }
 
 // waiting is the staged version that an approved restart starts. Without the record of its release nobody could approve

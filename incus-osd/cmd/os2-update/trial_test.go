@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -300,7 +301,10 @@ func TestTheCheckWaitsForASlowNetworkAndSkipsWhatItDoesNotKnow(t *testing.T) {
 	require.NoError(t, err)
 
 	// A newer version may have recorded more than this one can check.
-	h := f.history()
+	s, err := f.read()
+	require.NoError(t, err)
+
+	h := f.history(s)
 	h.Trial.Probes = append(h.Trial.Probes, probe{Kind: "something new"})
 	require.NoError(t, f.remember(h))
 
@@ -324,6 +328,107 @@ func TestTheCheckWaitsForASlowNetworkAndSkipsWhatItDoesNotKnow(t *testing.T) {
 
 	_, err = f.run(nil, "check")
 	f.refused(kindState, err)
+}
+
+// outside puts a version on trial as rescue media does: without this helper, and with the record of the trial on the ESP.
+func (f *fixture) outside(version string, record string) string {
+	f.t.Helper()
+	f.healthy()
+	require.NoError(f.t, f.stage(version))
+	require.NoError(f.t, os.Remove(f.historyFile()))
+	require.NoError(f.t, os.Rename(f.file(version+"+0-0.efi"), f.file(version+"+3-0.efi")))
+
+	file := filepath.Join(f.machine.boot, "arca-os2-trial.json")
+	if record != "" {
+		f.put(file, record)
+	}
+
+	return file
+}
+
+func TestAVersionStagedFromOutsideHasItsRecordOnTheESP(t *testing.T) {
+	t.Parallel()
+
+	digest := newRelease(versionB).digest()
+	record := `{"version":"` + versionB + `","digest":"` + digest + `","reason":"read this","probes":[{"kind":"something new"},{"kind":"network"}]}`
+
+	for name, test := range map[string]struct {
+		record  string
+		refused bool
+	}{
+		"its record":               {record: record},
+		"no record":                {refused: true},
+		"the record of another":    {record: strings.Replace(record, versionB, versionC, 1), refused: true},
+		"a version that is none":   {record: strings.Replace(record, versionB, "../"+versionB, 1), refused: true},
+		"a digest that is none":    {record: strings.Replace(record, digest, "0", 1), refused: true},
+		"half a record":            {record: record[:60], refused: true},
+		"more than a record needs": {record: record + strings.Repeat(" ", maxRecord), refused: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newFixture(t)
+			file := f.outside(versionB, test.record)
+			f.net("routes-4", network)
+			f.net("192.0.2.1", answered)
+			f.start(versionB, 3)
+
+			_, err := f.run(nil, "check")
+			if test.refused {
+				f.refused(kindState, err)
+				require.ErrorContains(t, err, "nothing says what worked")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, true, f.status()["trying"])
+			f.healthy()
+			require.NoFileExists(t, file)
+			require.Equal(t, versionB, f.status()["confirmed"])
+			require.NoError(t, f.stage(versionC))
+		})
+	}
+}
+
+func TestAFailedVersionFromOutsideSaysWhy(t *testing.T) {
+	t.Parallel()
+
+	digest := newRelease(versionB).digest()
+	record := `{"version":"` + versionB + `","digest":"` + digest + `","probes":[{"kind":"network"}]}`
+
+	f := newFixture(t)
+	file := f.outside(versionB, record)
+	f.net("routes-4", network)
+	f.net("192.0.2.1", silent)
+	f.start(versionB, 3)
+
+	_, err := f.run(nil, "check")
+	f.refused(kindState, err)
+	require.EqualError(t, err, "the network gateway does not answer")
+
+	// The version before may have no helper, so the media reads the reason from the same file.
+	left, err := os.ReadFile(file)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"version":"`+versionB+`","digest":"`+digest+`","reason":"the network gateway does not answer","probes":[{"kind":"network"}]}`, string(left))
+
+	require.NoError(t, os.Rename(f.file(versionB+"+2-1.efi"), f.file(versionB+"+0-3.efi")))
+	f.boot(versionA)
+	f.healthy()
+	require.Equal(t, []any{map[string]any{"version": versionB, "digest": digest, "reason": "the network gateway does not answer"}}, f.status()["failed"])
+	require.NoFileExists(t, file)
+
+	// A restart that the owner approves here has a record of its own.
+	require.NoError(t, f.stage(versionC))
+	f.put(file, record)
+
+	_, err = f.run(nil, "reboot", versionC)
+	require.NoError(t, err)
+	require.NoFileExists(t, file)
+	f.net("192.0.2.1", answered)
+	f.start(versionC, 3)
+	f.healthy()
+	require.Equal(t, versionC, f.status()["confirmed"])
 }
 
 // FAT writes a new name before it removes the old one, so a cut leaves both, the new one empty or full.
