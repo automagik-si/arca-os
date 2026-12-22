@@ -24,9 +24,20 @@ grep -q '^Requires=.*arca-os2-upgrade.service' "$tmp/early/initrd.target" || fai
 
 version=202601010001 release=$tmp/release
 mkdir "$release"
-python3 - "$tmp/boot.efi" <<'PY'
+# An initrd in two parts. The kernel uses the later of two files with one name, and so must the script.
+boot_image() {
+    local mode
+    : >"$tmp/boot.initrd"
+    for mode in "$@"; do
+        mkdir -p "$tmp/part/usr/lib/arca-os2"
+        printf '%s\n' "$mode" >"$tmp/part/usr/lib/arca-os2/ca-mode"
+        (cd "$tmp/part" && find . -mindepth 1 | cpio --quiet -o -H newc | zstd -q) >>"$tmp/boot.initrd"
+        # ukify aligns each part.
+        truncate -s %4 "$tmp/boot.initrd"
+    done
+python3 - "$tmp/boot.efi" "$tmp/boot.initrd" <<'PY'
 import struct, sys
-names = {b".osrel": b"os", b".ucode": b"microcode", b".linux": b"kernel"}
+names = {b".osrel": b"os", b".ucode": b"microcode", b".linux": b"kernel", b".initrd": open(sys.argv[2], "rb").read()}
 out = bytearray(1024)
 out[:2] = b"MZ"
 struct.pack_into("<I", out, 0x3C, 64)
@@ -34,19 +45,24 @@ struct.pack_into("<4sHHIIIHH", out, 64, b"PE\0\0", 0x8664, len(names), 0, 0, 0, 
 struct.pack_into("<H", out, 88, 0x20B)
 struct.pack_into("<II", out, 88 + 32, 4096, 512)
 struct.pack_into("<I", out, 88 + 108, 16)
-struct.pack_into("<I", out, 88 + 56, 4096 * 4)
+struct.pack_into("<I", out, 88 + 56, 4096 * 5)
 for i, (name, content) in enumerate(names.items()):
     struct.pack_into("<8sIIII", out, 328 + 40 * i, name, len(content), 4096 * (i + 1), 512, len(out))
-    out += content.ljust(512, b"\0")
+    out += content + bytes(-len(content) % 512)
 struct.pack_into("<II", out, 88 + 112 + 32, len(out), 8)
 open(sys.argv[1], "wb").write(out + b"signed!!")
 PY
-gzip -c "$tmp/boot.efi" >"$release/ArcaOS_$version.efi.gz"
+    gzip -c "$tmp/boot.efi" >"$release/ArcaOS_$version.efi.gz"
+}
 printf usr | gzip -c >"$release/ArcaOS_$version.usr-x86-64.raw.gz"
 entry() { jq -n --arg file "x86_64/$1" --arg type "$2" --arg sha256 "$(sha256sum "$release/$1" | cut -d' ' -f1)" \
     '{component: "os", filename: $file, sha256: $sha256, type: $type}'; }
-{ entry "ArcaOS_$version.efi.gz" update-efi; entry "ArcaOS_$version.usr-x86-64.raw.gz" update-usr; } |
-    jq -s --arg version $version '{channels: ["stable"], files: ., origin: "arca-os2/tpm2/required", version: $version}' >"$release/update.json"
+describe() {
+    { entry "ArcaOS_$version.efi.gz" update-efi; entry "ArcaOS_$version.usr-x86-64.raw.gz" update-usr; } |
+        jq -s --arg version $version '{channels: ["stable"], files: ., origin: "arca-os2/tpm2/required", version: $version}' >"$release/update.json"
+}
+boot_image test prod
+describe
 head -c 64 /dev/zero | tr '\0' s >"$release/update.json.sig"
 size=$(stat -c %s "$release/update.json")
 { cat "$release/update.json.sig"; python3 -c "import sys; sys.stdout.buffer.write(($size).to_bytes(4, 'big'))"
@@ -98,5 +114,19 @@ for setting in start=yes disk=/dev/sda retry finish=halt release=https://192.0.2
     refuses stable "$tmp/no" "$setting"
 done
 refuses testing "$tmp/no" start=auto
+# Anybody may have the test keys, so a release that is signed with them, or does not say, needs a clear yes.
+for modes in 'prod test' other ''; do
+    # shellcheck disable=SC2086
+    boot_image $modes
+    describe
+    refuses stable "$tmp/no" start=auto
+    refuses stable "$tmp/no" testkeys=no
+    grep -Fq 'signed with test keys' "$tmp/log" || fail 'nothing says why the release is refused'
+done
+make stable "$tmp/test" testkeys=yes || { cat "$tmp/log" >&2; fail 'a test release cannot be tried'; }
+grep -Fq 'TEST KEYS' "$tmp/log" || fail 'nothing says that these media are only for a test'
+starts "$tmp/test/arca-upgrade.iso"
+grep -qxF testkeys=yes "$tmp/settings" || fail 'the media do not know that test keys are wanted'
 printf x >>"$release/ArcaOS_$version.usr-x86-64.raw.gz"
-! make stable "$tmp/damaged" || fail 'a damaged release was packed'
+refuses stable "$tmp/damaged"
+grep -Fq 'is damaged' "$tmp/log" || fail 'nothing says that the release is damaged'

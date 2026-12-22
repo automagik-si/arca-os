@@ -51,7 +51,7 @@ from audit import NEEDED
 os2 = repo / "os2"
 
 def config(path, section):
-    parser = ConfigParser(interpolation=None)
+    parser = ConfigParser(interpolation=None, strict=False)
     parser.read(path)
     return parser[section]
 
@@ -184,7 +184,8 @@ for name in ("arca.service", "arca-boot-ok.service"):
     assert "systemd-user-sessions.service" in config(units / name, "Unit")["After"].split()
 health = config(units / "arca-boot-ok.service", "Unit")
 assert {"/boot", "/var/lib/arca-engine"} == set(health["RequiresMountsFor"].split())
-assert config(units / "arca-boot-ok.service", "Service")["ExecStartPost"] == "/usr/lib/arca-os2/os-update confirm"
+after_health = [line for line in (units / "arca-boot-ok.service").read_text().splitlines() if line.startswith("ExecStartPost=")]
+assert after_health == ["ExecStartPost=/usr/lib/arca-os2/os-update confirm", "ExecStartPost=-/usr/lib/arca-os2/fc-images"]
 # A trial has two minutes for Arca and three for the network and Arca Link, and restarts even if a unit never ends.
 assert config(units / "arca-boot-ok.service", "Service")["TimeoutStartSec"] == "8min"
 deadline = config(units / "arca-boot-deadline.timer", "Timer")
@@ -212,7 +213,7 @@ assert [line for line in tmpfiles if line.split()[1] == fc["images"]] == [f"d {f
 fc_unit = units / "arca-fc-images.service"
 assert config(fc_unit, "Unit")["RequiresMountsFor"] == engine_mount
 assert config(fc_unit, "Unit")["Before"] == "arca.service"
-assert config(fc_unit, "Unit")["After"] == "systemd-tmpfiles-setup.service"
+assert config(fc_unit, "Unit")["After"] == "systemd-tmpfiles-setup.service boot.mount"
 assert "User" not in config(fc_unit, "Service") and config(fc_unit, "Service")["RemainAfterExit"] == "yes"
 assert "enable arca-fc-images.service" in preset
 # A disk that hangs must not keep Arca and the health check from starting, so the unit ends and nothing requires it.
@@ -914,9 +915,16 @@ publish_build() {
 # What lifecycle-test.py writes after it has upgraded every image in use.
 publish_proof() {
     printf 'sums=%s\n' "$(sha256sum <"$publish/build/SHA256SUMS" | cut -d' ' -f1)"
-    sed -n 's/^\([0-9]*\) tpm2 required \(.*\)$/upgraded=\1 \2/p' "$repo/os2/installed-images"
+    sed -n 's/^\([0-9]*\) tpm2 required \(.*\)$/upgraded=\1 \2/p' "$installed"
 }
-publish() { ARCA_TEST_CA_DIR=$publish/ca "$here/publish-build.sh" "$publish/build" "$publish/$1" testing "$tmp/signing.key"; }
+# A copy with a list of its own: nobody installed a machine with the image for tpm2 without Secure Boot.
+mkdir -p "$publish/repo/scripts" "$publish/repo/os2"
+cp -a "$here" "$publish/repo/scripts/arca-os2"
+installed=$publish/repo/os2/installed-images
+list_images() { { cat "$repo/os2/installed-images"; echo 'none tpm2 no-secure-boot-opt-in'; } >"$installed"; }
+list_images
+publisher=$publish/repo/scripts/arca-os2/publish-build.sh
+publish() { ARCA_TEST_CA_DIR=$publish/ca "$publisher" "$publish/build" "$publish/$1" testing "$tmp/signing.key"; }
 printf 'required\n' >"$publish/tree-required/.secure-boot-profile"
 printf '{}\n' >"$publish/tree-legacy/index.json"
 printf 'no-secure-boot-opt-in\n' >"$publish/tree-opt-in/.secure-boot-profile"
@@ -927,9 +935,26 @@ grep -q '^upgraded=' "$publish/build/lifecycle.proof"
 expect_failure 'this tree serves no-secure-boot-opt-in' publish tree-opt-in
 sed -i '$d' "$publish/build/lifecycle.proof"
 expect_failure 'nothing proves that a machine installed with' publish tree-opt-in
-publish_build no-secure-boot-opt-in
-expect_failure 'the build has no lifecycle.proof of its own' publish tree-required
+# A list that says nothing must not read as nothing to prove.
 publish_proof >"$publish/build/lifecycle.proof"
+rm "$installed"
+expect_failure 'cannot read os2/installed-images' publish tree-opt-in
+: >"$installed"
+expect_failure 'names no image with the profiles tpm2 required' publish tree-opt-in
+grep -v ' tpm2 required ' "$repo/os2/installed-images" >"$installed"
+expect_failure 'names no image with the profiles tpm2 required' publish tree-opt-in
+for line in '202612132210 tmp2 required @' '202612132210 tpm2 requird @' '202612132210 tpm2 required' '2026 tpm2 required @' 'none tpm2 maybe' \
+    '202612132210 tpm2 required @ @' 'none tpm2 required @'; do
+    { cat "$repo/os2/installed-images"; printf '%s\n' "${line//@/$(printf '%064d' 1)}"; } >"$installed"
+    expect_failure 'os2/installed-images has a line that is not valid' publish tree-opt-in
+done
+printf '%s' "$(cat "$repo/os2/installed-images")" >"$installed"
+sed -i '$d' "$publish/build/lifecycle.proof"
+expect_failure 'nothing proves that a machine installed with' publish tree-opt-in
+list_images
+# Said on purpose, a profile without machines needs no proof.
+publish_build no-secure-boot-opt-in
+rm "$publish/build/lifecycle.proof"
 expect_failure 'this tree serves required Secure Boot images; publish no-secure-boot-opt-in builds' publish tree-required
 expect_failure 'this tree serves required Secure Boot images; publish no-secure-boot-opt-in builds' publish tree-legacy
 [[ $(cat "$publish/tree-legacy/.secure-boot-profile") == required ]]
@@ -975,7 +1000,7 @@ sed -i '/ed25519/d' "$publish/build/ca.info"
 printf 'update_ed25519_sha256=%s\nupdate_offline_ed25519_sha256=%s\n' "$(pin release)" "$(pin offline)" >>"$publish/build/ca.info"
 (cd "$publish/build" && sha256sum ca.info ArcaOS_*.crun-source.tar >SHA256SUMS)
 publish_proof >"$publish/build/lifecycle.proof"
-publish_as() { ARCA_TEST_CA_DIR=$publish/ca "$here/publish-build.sh" "$publish/build" "$publish/tree-opt-in" testing "$keys/$1.key"; }
+publish_as() { ARCA_TEST_CA_DIR=$publish/ca "$publisher" "$publish/build" "$publish/tree-opt-in" testing "$keys/$1.key"; }
 expect_failure 'Ed25519 signer does not match the image update trust' publish_as other
 for name in release offline; do expect_failure 'publish required builds to a separate tree' publish_as "$name"; done
 security_profile mixed no-tpm2-opt-in tpm profile=no-tpm2-opt-in tpm2_present=true \

@@ -13,9 +13,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 source "$here/common.sh"
 [[ $# -ge 3 ]] || die "usage: $0 RELEASE_DIR testing|stable NEW_DIR [SETTING=VALUE ...]"
 release=$(realpath -e "$1") channel=$2 out=$(realpath -m "$3")
+export PYTHONDONTWRITEBYTECODE=1
 shift 3
 [[ ! -e $out ]] || die 'use a new output directory'
-for tool in cpio genisoimage isoinfo jq mcopy mformat mmd python3 sfdisk xxd; do
+for tool in cpio genisoimage isoinfo jq mcopy mformat mmd python3 sfdisk xxd zstd; do
     command -v "$tool" >/dev/null || die "missing tool $tool"
 done
 
@@ -33,7 +34,7 @@ for setting in "$@"; do
     case ${setting%%=*} in
         start) pattern='ask|auto|check' ;;
         disk) pattern='/dev/disk/by-(id|path)/[A-Za-z0-9][A-Za-z0-9:._+-]*' ;;
-        retry | network) pattern='yes|no' ;;
+        retry | network | testkeys) pattern='yes|no' ;;
         finish) pattern='reboot|poweroff' ;;
         release) pattern="http://([0-9.]+|\[[0-9a-f:]+\])(:[0-9]+)?/[A-Za-z0-9._/+-]+" net=yes ;;
         address) pattern="($ip)/[0-9]{1,3}" ;;
@@ -50,6 +51,10 @@ for name in address gateway; do
 done
 
 mkdir -p "$out"
+work=$(mktemp -d "$out/.work.XXXXXX")
+# Media that were not finished must not lie around.
+trap 'rm -rf -- "$work"; [[ $done ]] || rm -rf -- "$out"' EXIT
+done=''
 stream=$out/ArcaOS_$version.release
 {
     cat "$meta.sig"
@@ -64,9 +69,12 @@ while read -r sha type file; do
 done < <(jq -r '.files[] | select(.component == "os" and (.type | startswith("update-"))) | "\(.sha256) \(.type) \(.filename)"' "$meta")
 [[ -n $boot ]] || die 'the release has no boot image'
 
-work=$(mktemp -d "$out/.work.XXXXXX")
-trap 'rm -rf -- "$work"' EXIT
 gzip -dc "$boot" >"$work/boot.efi"
+if [[ $(python3 "$here/uki-ca-mode.py" "$work/boot.efi") != prod ]]; then
+    [[ $settings == *$'\n'testkeys=yes* ]] ||
+        die 'this release is signed with test keys, which anybody may have: add testkeys=yes only for a test machine'
+    printf '%s\n' 'THIS RELEASE IS SIGNED WITH TEST KEYS. These media do not belong on a machine that matters.'
+fi
 printf '%s\n' "$settings" >"$work/arca-upgrade.cred"
 
 iso=$out/arca-upgrade.iso tree=$work/tree/arca-upgrade efi=$work/tree/arca-upgrade/efi.img
@@ -85,6 +93,7 @@ start=$(isoinfo -R -l -i "$iso" | sed -n 's/^.*\[ *\([0-9]*\) [0-9]*\] *efi\.img
 [[ $start =~ ^[1-9][0-9]*$ ]] || die 'cannot find the EFI image in the ISO'
 printf 'label: dos\nstart=%s, size=%s, type=ef, bootable\n' $((start * 4)) "$sectors" | sfdisk --quiet --no-reread --wipe never "$iso"
 cmp <(tail -c +$((start * 2048 + 1)) "$iso" | head -c $((sectors * 512))) "$efi" || die 'the USB partition misses the EFI image'
+[[ $net ]] || done=yes
 printf '%s\n' "$iso: write it to a USB stick, or give it to the server as a virtual CD."
 [[ $net ]] || exit 0
 
@@ -93,6 +102,7 @@ mkdir -p "$work/initrd/.extra/credentials"
 cp "$work/arca-upgrade.cred" "$work/initrd/.extra/credentials/"
 (cd "$work/initrd" && find .extra | LC_ALL=C sort | cpio --quiet -o -H newc -R 0:0) >"$work/settings.cpio"
 python3 "$here/uki-settings.py" "$work/boot.efi" "$work/settings.cpio" "$out/arca-upgrade.efi"
+done=yes
 printf '%s\n' "$stream: serve it at the address in release=." "$out/arca-upgrade.efi: for a start by UEFI HTTP from its own address."
 if jq -e '.origin | endswith("/required")' "$meta" >/dev/null; then
     printf '%s\n' 'This release is for Secure Boot, and the settings broke the signature of arca-upgrade.efi. Sign it again:' \

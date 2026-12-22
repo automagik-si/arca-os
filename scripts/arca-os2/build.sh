@@ -188,7 +188,8 @@ done
 for tree in initrd-tree mkosi.extra; do
     printf '%s\n' "$encryption" >"$media/$tree/usr/lib/arca-os2/encryption-profile"
     printf '%s\n' "$secure" >"$media/$tree/usr/lib/arca-os2/secure-boot-profile"
-    chmod 0644 "$media/$tree/usr/lib/arca-os2/"{encryption-profile,secure-boot-profile}
+    printf '%s\n' "$ca" >"$media/$tree/usr/lib/arca-os2/ca-mode"
+    chmod 0644 "$media/$tree/usr/lib/arca-os2/"{encryption-profile,secure-boot-profile,ca-mode}
 done
 if [[ $profile == rehearsal* ]]; then
     cp -a "$media/rehearsal-tree/." "$media/mkosi.extra/"

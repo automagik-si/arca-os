@@ -450,6 +450,13 @@ unit gives up after two minutes, and Arca starts either way. A file altered on a
 volume with no room for a copy fails the health check, but stays in use and
 does not reboot a confirmed version.
 
+`/etc/arca/firecracker.json` is a link to the settings of the image. If a machine
+has a file of its own there, an older version may read the same folder and has no
+way to put its files back. So a new version that is still on trial leaves that
+folder alone and works with a folder beside it, until the health check has passed.
+If that file still names the folder in `/usr` of an older image, the helper uses
+the folder on the engine volume instead.
+
 The three files belong to root and are checked against the running version at
 every boot. This does not yet guarantee which kernel runs.
 
@@ -531,6 +538,16 @@ the settings of the boot loader, and a report. The partitions 8 and up hold the 
 They are never written and never unlocked. The whole release is read into memory and
 checked before the first write, and the medium is not needed any more from then on.
 
+The installed version is the way back, so the media prove that it can still start before
+they write anything: they read its boot image and the boot loader in full and compare them
+with their signatures, and check every block of its system. After the last write they read
+that boot image from the disk again. Only then do they say that it starts again if the new
+version fails.
+
+Make a backup of the virtual machines first, as before every change to a server. A version
+that fails is tried three times, which takes about 15 minutes, and the virtual machines
+restart with every try.
+
 1. Download the files of the release for the profile of the machine into one folder, and
    make the media:
 
@@ -542,12 +559,13 @@ checked before the first write, and the medium is not needed any more from then 
    server as a virtual CD.
 2. Choose the medium for the next start only, in the boot menu of the server. With
    `start=check` it says what it found and what it would do, and writes only its report.
+   It repairs nothing.
    The virtual machines are off during this time. Step 3 checks the same things again, so
    leave this one out where every restart counts.
 3. Make the media again with `start=auto`, or without `start` if somebody is at the screen
    to type `UPGRADE`. Start the server from it once more, and remove the medium. The media
    eject their own CD at the end. If the server starts from them again all the same, they
-   change nothing and restart it, until the medium is gone.
+   change nothing and switch it off. Then remove the medium and switch the server on.
 4. The machine restarts into the new version. The old one stays until the update after
    this one. Arca shows the running version. The result stays on the screen for a while,
    and in `arca-upgrade.txt` on the boot partition, which is `/boot` on the running machine.
@@ -560,7 +578,8 @@ checked before the first write, and the medium is not needed any more from then 
 | `disk=/dev/disk/by-id/NAME` | The disk to upgrade. It is needed only when more than one disk holds Arca OS 2. |
 | `network=no` | This machine has no network. Otherwise the new version must reach its gateway, or the machine goes back. |
 | `retry=yes` | Try a version again that did not stay on this machine. |
-| `finish=poweroff` | Switch off at the end, for a server that would start from the medium again. |
+| `finish=poweroff` | Switch off at the end instead of restarting. |
+| `testkeys=yes` | Take a release that is signed with test keys. Anybody may have those, so this is only for a test machine. |
 | `release=http://ADDRESS/FILE` | Fetch the release from there. The medium then holds only what the machine starts. |
 | `address=`, `gateway=`, `card=` | A fixed address such as `192.0.2.4/24`, its gateway, and the hardware address of the network card. Without them the machine asks a DHCP server. |
 
@@ -579,13 +598,26 @@ expected:
 
 - no disk or more than one holds Arca OS 2, or the named one does not,
 - the partitions, their names or their types are not those of Arca OS 2,
-- the installed version is damaged or was never confirmed, so there would be no way back,
+- the installed version or the boot loader is damaged, or the version was never confirmed, so
+  there would be no way back,
+- the boot partition needs a repair that would touch them,
 - the profile is another one: TPM or not, Secure Boot or not,
 - the TPM would not open the data for this release, because another key signed it,
 - the release is damaged, not signed by a key of the image, or older than the installed one,
+- the release is signed with test keys, and nobody asked for that,
 - the boot partition has no room.
 
 A power cut at any point leaves the old version startable. Start the media again to go on.
+
+Such a cut can leave a half file on the boot partition, and an older image never repairs it.
+So the media do, under this rule:
+
+1. They first only look, with `fsck.fat -n`.
+2. If a repair would touch the installed boot image, the boot loader or one of their folders,
+   they stop and change nothing.
+3. Otherwise they repair last, after every other check has passed, and then compare the
+   installed boot image byte for byte with what they read before. Only then do they write.
+
 The media need no boot entry in the firmware and make none.
 
 ## Updates and rehearsal
@@ -597,15 +629,18 @@ python3 scripts/arca-os2/lifecycle-test.py BUILD_DIR NEXT_BUILD_DIR ED25519_PRIV
     OVMF_CODE OVMF_VARS INSTALLED_IMAGE_DIR...
 ```
 
-It needs KVM, QEMU, mtools, about 10 GB of disk, and swtpm for a `tpm2` build.
+It needs KVM with nested virtualization, QEMU, Go, mtools, about 10 GB of disk, and swtpm for
+a `tpm2` build.
 `NEXT_BUILD_DIR` is a build of the same source with a newer version, which is never
 published. `os2/installed-images` lists every image that machines were installed with. The
-test installs each of them in a virtual machine, puts data on it, upgrades it with the
-[rescue media](#rescue-media), and checks that the build starts, takes the next signed
-release, goes back from it, and gives up by itself when its network does not work, always
-with the data intact. It then writes `lifecycle.proof` into `BUILD_DIR`. Without a proof for
+test installs each of them in a virtual machine, puts data and two microVMs on it, upgrades
+it with the [rescue media](#rescue-media), and checks that the build starts, takes the next
+signed release, goes back from it, and gives up by itself when its network does not work,
+always with the data intact, and with Arca running the microVM from its old disk. It then writes `lifecycle.proof` into `BUILD_DIR`. Without a proof for
 every image in the list, nothing is published. Add a line whenever a new image is given out
-to install machines, and keep that image for as long as one of those machines exists.
+to install machines, and keep that image for as long as one of those machines exists. Where no
+machine has the profiles of a build yet, a line such as `none tpm2 no-secure-boot-opt-in`
+says so on purpose. A list that says nothing about them stops the release.
 
 `publish-build.sh BUILD_DIR TREE testing|stable ED25519_PRIVATE_KEY` produces
 the shared update tree with S/MIME `.sjson` and raw 64-byte Ed25519 `.json.sig`

@@ -183,7 +183,7 @@ done
 grep -qxF erofs "$build/initrd-modules.txt" || die 'UKI initrd lacks the erofs module for /usr'
 [[ $(zstd -dc "$initrd" | cpio --quiet -i --to-stdout usr/lib/modules-load.d/arca-os2.conf \
     ./usr/lib/modules-load.d/arca-os2.conf) == erofs ]] || die 'UKI initrd does not load erofs early'
-for name in secure-boot-profile encryption-profile; do
+for name in secure-boot-profile encryption-profile ca-mode; do
     expected=$(cat "$media/initrd-tree/usr/lib/arca-os2/$name") || die "cannot read the requested $name"
     [[ -n $expected ]] || die "empty requested $name"
     actual=$(initrd_file "$name") || die "cannot read $name from the UKI initrd"
@@ -191,6 +191,8 @@ for name in secure-boot-profile encryption-profile; do
     actual=$(dump.erofs --cat --path="/lib/arca-os2/$name" "$usr") || die "cannot read $name from the EROFS /usr"
     [[ $actual == "$expected" ]] || die "EROFS /usr carries a different $name"
 done
+[[ $(PYTHONDONTWRITEBYTECODE=1 python3 "$here/uki-ca-mode.py" "$build/$prefix.efi") == "$(cat "$media/initrd-tree/usr/lib/arca-os2/ca-mode")" ]] ||
+    die 'the boot image does not say which keys it was built with, so nobody could make rescue media from it'
 secure=$(cat "$media/initrd-tree/usr/lib/arca-os2/secure-boot-profile")
 grep -qxF "secure_boot_profile=$secure" "$build/profiles.info" || die '/usr carries a different Secure Boot profile'
 case "$secure" in
