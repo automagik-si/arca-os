@@ -512,6 +512,13 @@ unit gives up after two minutes, and Arca starts either way. A file altered on a
 volume with no room for a copy fails the health check, but stays in use and
 does not reboot a confirmed version.
 
+`/etc/arca/firecracker.json` is a link to the settings of the image. If a machine
+has a file of its own there, an older version may read the same folder and has no
+way to put its files back. So a new version that is still on trial leaves that
+folder alone and works with a folder beside it, until the health check has passed.
+If that file still names the folder in `/usr` of an older image, the helper uses
+the folder on the engine volume instead.
+
 The three files belong to root and are checked against the running version at
 every boot. This does not yet guarantee which kernel runs.
 
@@ -689,7 +696,153 @@ rejected and the previous sets stay in force. Boot assessment requires the
 perimeter table. See
 `mkosi.extra/usr/lib/arca-os2/nftables/ingress-ports.nft.example`.
 
+## Install once, update for ever
+
+A machine is installed once in its life. Everything after that is an update, and an
+update never touches your data: not your virtual machines, not the state of Arca, not
+the network settings.
+
+A machine has two places for the system. One is in use. An update goes to the other
+one, and the machine then starts from there. If the new version does not start, or the
+network does not work any more, the machine goes back to the version before it by
+itself. See [Updates and rehearsal](#updates-and-rehearsal) for how it works inside.
+
+- **Every day:** Arca shows a card when a new version is ready. You approve it, and the
+  machine restarts once.
+- **An image that is too old to update itself:** use the rescue media below, once. After
+  that the machine updates itself like every other one.
+- **A machine that no longer starts:** the rescue media can also bring back a machine
+  whose data and installed version are intact. They refuse a machine that is damaged,
+  and never erase anything.
+
+The USB installer is not an update. It is for a new and empty disk.
+
+### Rescue media
+
+The rescue media are the new release itself, with a small file of settings. They start
+the machine from a USB stick, a virtual CD or the network, write the release to the place
+that is not in use, and restart.
+
+They change only the place that is not in use and the boot partition: the new boot image,
+the settings of the boot loader, and a report. The partitions 8 and up hold the data.
+They are never written and never unlocked. The whole release is read into memory and
+checked before the first write, and the medium is not needed any more from then on.
+
+The installed version is the way back, so the media prove that it can still start before
+they write anything: they read its boot image and the boot loaders in full and compare them
+with their signatures, and check every block of its system. After the last write they read
+these files from the disk again. Only then do they say that it starts again if the new
+version fails.
+
+Make a backup of the virtual machines first, as before every change to a server. A version
+that fails is tried three times, which takes about 15 minutes, and the virtual machines
+restart with every try.
+
+1. Download the files of the release for the profile of the machine into one folder, and
+   make the media:
+
+   ```sh
+   scripts/arca-os2/upgrade-media.sh RELEASE_DIR stable NEW_DIR start=check
+   ```
+
+   This writes `NEW_DIR/arca-upgrade.iso`. Write it to a USB stick, or give it to the
+   server as a virtual CD.
+2. Choose the medium for the next start only, in the boot menu of the server. With
+   `start=check` it says what it found and what it would do, and writes only its report.
+   It repairs nothing. When the boot partition needs a repair, it says so on the screen
+   only, and leaves no report.
+   The virtual machines are off during this time. Step 3 checks the same things again, so
+   leave this one out where every restart counts.
+3. Make the media again with `start=auto`, or without `start` if somebody is at the screen
+   to type `UPGRADE`. Start the server from it once more, and remove the medium. The media
+   eject their own CD at the end. If the server starts from them again all the same, they
+   change nothing and switch it off. Then remove the medium and switch the server on.
+4. The machine restarts into the new version. The old one stays until the update after
+   this one. Arca shows the running version. The result stays on the screen for a while,
+   and in `arca-upgrade.txt` on the boot partition, which is `/boot` on the running machine.
+
+| Setting | Meaning |
+| --- | --- |
+| `start=ask` | Wait until somebody types `UPGRADE`. This is the default. |
+| `start=auto` | Start after ten seconds, for a server without a screen. |
+| `start=check` | Only look, and write the report. |
+| `disk=/dev/disk/by-id/NAME` | The disk to upgrade. It is needed only when more than one disk holds Arca OS 2. |
+| `network=no` | This machine has no network. Otherwise the new version must reach its gateway, or the machine goes back. |
+| `retry=yes` | Try a version again that did not stay on this machine. |
+| `finish=poweroff` | Switch off at the end instead of restarting. |
+| `testkeys=yes` | Take a release that is signed with test keys. Anybody may have those, so this is only for a test machine. |
+| `release=http://ADDRESS/FILE` | Fetch the release from there. The medium then holds only what the machine starts. |
+| `address=`, `gateway=`, `card=` | A fixed address such as `192.0.2.4/24`, its gateway, and the hardware address of the network card. Without them the machine asks a DHCP server. |
+
+A virtual CD of a management card is often slow, and the whole release is about 600 MiB.
+With `release=` the ISO has only about 110 MiB. The script also writes the release file: serve
+it from a web server that the machine reaches. A transfer that breaks off goes on where it
+was, from a CD and from a server. The release is signed, so plain HTTP is enough.
+
+For firmware that starts from an address by itself (UEFI HTTP) there is `arca-upgrade.efi`.
+Serve it too, and type its address into the firmware. Its settings are inside, which breaks
+its signature: a machine with Secure Boot takes it only after it was signed again, and the
+script says how. The ISO keeps the signature.
+
+The media stop with one sentence, before the first write, when something is not exactly as
+expected:
+
+- no disk or more than one holds Arca OS 2, or the named one does not,
+- the partitions, their names or their types are not those of Arca OS 2,
+- the installed version or the boot loader is damaged, or the version was never confirmed, so
+  there would be no way back,
+- the boot partition needs a repair that would cost one of them,
+- the profile is another one: TPM or not, Secure Boot or not,
+- the TPM would not open the data for this release, because another key signed it,
+- the release is damaged, not signed by a key of the image, or older than the installed one,
+- the release is signed with test keys, and nobody asked for that,
+- the boot partition has no room.
+
+A power cut at any point leaves the old version startable. Start the media again to go on.
+
+Such a cut can also leave damage on the boot partition, and an older image never repairs
+it. The media treat it by this rule:
+
+1. They first only look, with `fsck.fat -n`. Marks in the header, such as "not closed", need
+   no repair. Every other damage has to be repaired before a write, because a file with a
+   wrong chain can share its blocks with the new boot image.
+2. For that they copy the boot partition into memory and repair the copy. All boot loaders and
+   the installed boot image must be there with the content that they have on the partition. If
+   something is missing or differs, if damage remains, or if there is no memory for the copy,
+   they stop and change nothing. What `fsck.fat` says is not enough to decide this, since it
+   does not name every file that a repair harms.
+3. The partition itself is repaired last, after every other check has passed. The same content
+   is compared again after that, and once more after the last write.
+
+An installed version checks the boot partition at each start by the same rule, see
+[A damaged boot partition](#a-damaged-boot-partition).
+
+If the media stop because the installed boot image is damaged, and the machine still starts
+from its disk, update it through Arca instead. That writes a new boot image.
+
+The media need no boot entry in the firmware and make none.
+
 ## Updates and rehearsal
+
+Before a build is published, prove that the machines in use can take it:
+
+```sh
+python3 scripts/arca-os2/lifecycle-test.py BUILD_DIR NEXT_BUILD_DIR ED25519_PRIVATE_KEY \
+    OVMF_CODE OVMF_VARS INSTALLED_IMAGE_DIR...
+```
+
+It needs KVM with nested virtualization, QEMU, Go, mtools, about 10 GB of disk, and swtpm for
+a `tpm2` build.
+`NEXT_BUILD_DIR` is a build of the same source with a newer version, which is never
+published. `os2/installed-images` lists every image that machines were installed with. The
+test installs each of them in a virtual machine, puts data and two microVMs on it, upgrades
+it with the [rescue media](#rescue-media), and checks that the build starts, takes the next
+signed release, goes back from it, and gives up by itself when its network does not work,
+always with the data intact, and with Arca running the microVM from its old disk. It then writes `lifecycle.proof` into `BUILD_DIR`. Without a proof for
+every image in the list, nothing is published. Add a line whenever a new image is given out
+to install machines, and keep that image for as long as one of those machines exists. Where no
+machine has the profiles of a build yet, a line such as `none tpm2 no-secure-boot-opt-in`
+says so on purpose. A list that says nothing about them stops the release.
 
 `publish-build.sh BUILD_DIR TREE testing|stable ED25519_PRIVATE_KEY` produces
 the shared update tree with S/MIME `.sjson` and raw 64-byte Ed25519 `.json.sig`
@@ -778,10 +931,35 @@ The name of a boot image says what systemd-boot does with it:
 | `+0` | A rollback set it aside. |
 
 FAT has no atomic rename. A cut in the middle can leave an empty file, or two names
-for one file. `arca-os2-esp-check.service` checks the ESP before it is mounted,
+for one file. `arca-os2-esp-check.service` checks the ESP before it is mounted
+(see [A damaged boot partition](#a-damaged-boot-partition)),
 systemd-boot skips an empty file, and every command of the helper first repairs the
 names it finds or refuses with a sentence that says what to do. This includes slot
 labels that a cut left half changed.
+
+### A damaged boot partition
+
+`arca-os2-esp-check.service` looks at the ESP at each start, before anything opens it. It
+changes nothing when it is intact or has only marks in its header, such as "not closed" after
+a power cut. Otherwise it tries the repair on a copy in `/var/lib/arca-os2`, and looks there
+for the content of every boot loader and every boot image that can be read today. Only if all
+of it is there does it repair the ESP itself. A power cut in a rename leaves two names for one
+boot image. The repair empties one of them, so the check then leaves the name that counts.
+One image may go: a new one that `systemd-sysupdate` was just giving its name. Nothing starts
+it yet, and the update can be sent again. With that the next start solves whatever a power cut
+leaves of an update.
+
+If the repair would lose content, if there is no room for the copy, or after four minutes, it
+leaves the ESP alone, and the machine starts as before. Arca then says what is wrong. Until it
+is solved the machine takes no update, and does not start one that waits, because both can
+delete a boot image whose blocks another one shares. Going back to the version before and
+confirming the one that runs only change names, so they still work.
+
+A power cut alone does not lead there on a disk that keeps what it has stored. It takes a disk
+that loses or changes data, is full, or reads less than about 10 MB a second, which is too slow
+for the four minutes. Restart once if it was only full. Nothing in Arca can solve the rest yet:
+the boot partition has to be written anew at the machine or its remote console, and the disk
+checked.
 
 ### The trial
 
@@ -800,7 +978,14 @@ perimeter, the Firecracker helper and the microVM boot files: right before the r
 fault that is on this list. Otherwise a machine with such a fault could never take the
 version that repairs it. A name keeps its meaning in every later version. If the list is
 not finished in 30 seconds, it ends with `unlisted`, which stands for every fault. A
-record without a list, such as one from rescue media, excuses nothing.
+record without a list excuses nothing.
+
+The rescue media cannot run the checks of the installed version, so their list has only
+`perimeter`, which has no part in the virtual machines, and what they see on partition 10
+before the upgrade: `engine-mount` if it holds no XFS, and `engine-reflink` if that XFS
+cannot share blocks. They cannot look into an encrypted volume. A new version that lacks
+anything else that the virtual machines need goes back, also when the old one lacked it
+already: that has to be solved first.
 
 Every storage pool that the version before opened last must open too, also when the drive
 is not there, because the new version may lack its driver. If the version before, or any
@@ -937,9 +1122,8 @@ reads this feed has the root step but looks for nothing.
 
 Images built before `os-update` existed cannot take a remote update. They have no
 root step that Arca may run, `/usr` is read-only and signed, and their
-`loader.conf` keeps a new version from starting. Such a machine needs one last
-installation from USB with a newer image, which erases it, so do it before the
-machine holds data.
+`loader.conf` keeps a new version from starting. Such a machine needs the
+[rescue media](#rescue-media) once.
 
 Run `scripts/arca-os2/test/validate-os2.sh` locally and in the builder. As
 root it also syntax-checks the perimeter with `nft -c` and exercises it in
