@@ -114,7 +114,7 @@ with tempfile.TemporaryDirectory() as directory, HTTPServer((loopback, 0), Metad
     state = root / "var/lib/arca-os2"
     applied = state / ".cloud-seed-applied"
     esp = state / ".esp-seed-installed"
-    for name in ("apply-seed", "apply-cloud-seed"):
+    for name in ("apply-seed", "apply-cloud-seed", "drives"):
         shutil.copy(lib / name, tmp)
     executable("boot-message", 'boot_message() { echo "$*" >&2; }')
     executable("getent", "exit 0")

@@ -1,7 +1,8 @@
 [Unit]
 Description=Match the microVM boot files on the engine volume to this image
 RequiresMountsFor=/var/lib/arca-engine
-After=systemd-tmpfiles-setup.service
+# The boot partition says whether this version is on trial.
+After=systemd-tmpfiles-setup.service boot.mount
 Before=arca.service
 
 [Service]

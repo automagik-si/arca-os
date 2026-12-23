@@ -26,7 +26,7 @@ for name in usr-x86-64 usr-x86-64-verity usr-x86-64-verity-sig; do
     files=("$build/$prefix.$name".*.raw)
     [[ ${#files[@]} == 1 && -s ${files[0]} ]] || die "missing split partition $name"
     case "$name" in
-        usr-x86-64) limit=$((3 * 1024**3)); usr=${files[0]} ;;
+        usr-x86-64) usr=${files[0]}; continue ;;
         usr-x86-64-verity) limit=$((256 * 1024**2)) ;;
         *) limit=$((1024**2)) ;;
     esac
@@ -38,7 +38,8 @@ bytes=$(awk -F: '
     /^Filesystem blocks:/ {blocks=$2}
     END {if (size>0 && blocks>0) printf "%.0f", size*blocks; else exit 1}
 ' "$build/erofs.txt")
-[[ $bytes -lt $((3 * 1024**3)) ]] || die 'the EROFS filesystem needs headroom in the 3 GiB slot'
+# fit-slots.sh cut the partition to what dm-verity covers, which has to be the whole file system.
+[[ $bytes -eq $(stat -c %s "$usr") && $bytes -le $((3 * 1024**3)) ]] || die 'the EROFS filesystem does not fit every /usr slot in use'
 modules_initrd=$build/$prefix.kernel-modules-initrd
 audit_tmp=$(mktemp -d)
 trap 'rm -r -- "$audit_tmp"' EXIT
@@ -76,16 +77,25 @@ emergency_link=usr/lib/systemd/system/emergency.target.wants/${diagnostics##*/}
 files=(usr/lib/arca-os2/provision usr/lib/arca-os2/security-mode usr/lib/arca-os2/encryption-profile
        usr/lib/arca-os2/secure-boot-mode usr/lib/arca-os2/secure-boot-profile
        usr/lib/arca-os2/mkfs/mkfs.xfs usr/lib/arca-os2/repart.d/30-root.conf
+       usr/lib/arca-os2/drives usr/lib/arca-os2/repart.d/60-arca-pool0.conf
+       usr/lib/systemd/system/dev-mapper-root.device.d/arca-os2.conf
+       usr/lib/systemd/system/dev-mapper-usr.device.d/arca-os2.conf
        usr/lib/modules-load.d/arca-os2.conf usr/lib/systemd/system/sysusr-usr.mount.d/arca-os2.conf
        usr/lib/arca-os2/boot-message usr/lib/arca-os2/emergency-diag "$diagnostics" "$emergency_link"
-       usr/bin/partx)
+       usr/bin/partx usr/lib/arca-os2/os-update usr/lib/systemd/system/arca-os2-upgrade.service
+       usr/lib/systemd/system-generators/arca-os2-upgrade usr/lib/systemd/systemd-{sysupdate,import,networkd}
+       usr/sbin/{sfdisk,fsck.fat,veritysetup} usr/lib/sysupdate.d/{10-usr,20-usr-verity,30-usr-verity-sig,90-uki}.transfer)
 case "$(cat "$media/initrd-tree/usr/lib/arca-os2/encryption-profile")" in
     tpm2) ! grep -qF repart-no-tpm2.d "$build/initrd-contents.txt" || die 'tpm2 image carries unencrypted layouts' ;;
-    no-tpm2-opt-in) files+=("$opt_in") ;;
+    no-tpm2-opt-in) files+=("$opt_in" "${opt_in/30-root/60-arca-pool0}") ;;
     *) die 'unknown encryption profile' ;;
 esac
 for file in "${files[@]}"; do
     grep -qxF -e "$file" -e "./$file" "$build/initrd-contents.txt" || die "$file is absent from the UKI initrd"
+done
+# The provisioning and installer paths need these tools before the switch to /usr.
+for tool in blkid blockdev cmp dd dmsetup grep mount numfmt readlink sed systemd-notify umount wipefs xargs; do
+    grep -Eq "(^|/)usr/s?bin/$tool\$" "$build/initrd-contents.txt" || die "the UKI initrd lacks $tool"
 done
 link_info=$(zstd -dc "$initrd" | cpio --quiet -itv "$emergency_link" "./$emergency_link")
 [[ $link_info == l*" $emergency_link -> ../${diagnostics##*/}" ||
@@ -95,11 +105,25 @@ link_info=$(dump.erofs --path="/${emergency_link#usr/}" "$usr")
 [[ $link_info == *'symlink file'* ]] || die 'EROFS /usr lacks the emergency diagnostics symlink'
 [[ $(dump.erofs --cat --path="/${emergency_link#usr/}" "$usr") == "../${diagnostics##*/}" ]] ||
     die 'EROFS /usr emergency diagnostics symlink has the wrong target'
-for file in usr/lib/arca-os2/{boot-message,emergency-diag,security-profile,apply-update,apply-seed,apply-cloud-seed,boot-ok,nvidia-init} "$diagnostics"; do
+for file in usr/lib/arca-os2/{boot-message,emergency-diag,security-profile,reboot-unblessed,sudoers,apply-seed,apply-cloud-seed,boot-ok,nvidia-init,drives,storage-pools,lvm.conf} \
+    usr/lib/arca-os2/data-drive.d/10-arca-pool1.conf usr/lib/systemd/system/arca-os2-storage-pools.service "$diagnostics"; do
     expected=$(cat "$media/mkosi.extra/$file")
     [[ -n $expected && $(dump.erofs --cat --path="/${file#usr/}" "$usr") == "$expected" ]] ||
         die "EROFS /usr lacks the expected $file"
 done
+helper=$media/mkosi.extra/usr/lib/arca-os2/os-update
+[[ -s $helper ]] || die 'the build has no os-update'
+dump.erofs --cat --path=/lib/arca-os2/os-update "$usr" | cmp -s - "$helper" || die 'EROFS /usr lacks the expected os-update'
+zstd -dc "$initrd" | cpio --quiet -i --to-stdout usr/lib/arca-os2/os-update ./usr/lib/arca-os2/os-update |
+    cmp -s - "$helper" || die 'UKI initrd lacks the expected os-update'
+keys=$media/mkosi.extra/usr/lib/arca-os2/update-keys
+[[ $(find "$keys" -maxdepth 1 -name '*.pub' -size 32c | wc -l) == 2 ]] || die 'the build needs exactly two update keys'
+while read -r key; do
+    dump.erofs --cat --path="/lib/arca-os2/update-keys/$key" "$usr" | cmp -s - "$keys/$key" ||
+        die "EROFS /usr lacks the update key $key"
+    zstd -dc "$initrd" | cpio --quiet -i --to-stdout "usr/lib/arca-os2/update-keys/$key" "./usr/lib/arca-os2/update-keys/$key" |
+        cmp -s - "$keys/$key" || die "UKI initrd lacks the update key $key"
+done < <(find "$keys" -name '*.pub' -printf '%P\n')
 # Older versions have published faults that a hostile image or container can use, the last one CVE-2026-133553.
 crun_minimum=1.32
 dump.erofs --cat --path=/bin/crun "$usr" >"$audit_tmp/crun" && [[ -s $audit_tmp/crun ]] || die 'missing /usr/bin/crun'
@@ -146,11 +170,11 @@ check_no_awk() {
         die "$1 requires an awk alternative on a fresh root"
     fi
 }
-for name in security-profile emergency-diag apply-update apply-seed apply-cloud-seed boot-ok enrollment-console link-standalone nvidia-init; do
+for name in security-profile emergency-diag reboot-unblessed apply-seed apply-cloud-seed boot-ok enrollment-console link-standalone nvidia-init drives storage-pools; do
     script=$(dump.erofs --cat --path="/lib/arca-os2/$name" "$usr") || die "cannot read $name from the EROFS /usr"
     check_no_awk "$name (EROFS)" "$script"
 done
-for name in provision emergency-diag; do
+for name in provision drives emergency-diag; do
     script=$(initrd_file "$name") || die "cannot read $name from the UKI initrd"
     [[ $script == "$(cat "$media/initrd-tree/usr/lib/arca-os2/$name")" ]] || die "UKI initrd carries a different $name"
     check_no_awk "$name (initrd)" "$script"
@@ -167,7 +191,7 @@ done
 grep -qxF erofs "$build/initrd-modules.txt" || die 'UKI initrd lacks the erofs module for /usr'
 [[ $(zstd -dc "$initrd" | cpio --quiet -i --to-stdout usr/lib/modules-load.d/arca-os2.conf \
     ./usr/lib/modules-load.d/arca-os2.conf) == erofs ]] || die 'UKI initrd does not load erofs early'
-for name in secure-boot-profile encryption-profile; do
+for name in secure-boot-profile encryption-profile ca-mode; do
     expected=$(cat "$media/initrd-tree/usr/lib/arca-os2/$name") || die "cannot read the requested $name"
     [[ -n $expected ]] || die "empty requested $name"
     actual=$(initrd_file "$name") || die "cannot read $name from the UKI initrd"
@@ -175,6 +199,8 @@ for name in secure-boot-profile encryption-profile; do
     actual=$(dump.erofs --cat --path="/lib/arca-os2/$name" "$usr") || die "cannot read $name from the EROFS /usr"
     [[ $actual == "$expected" ]] || die "EROFS /usr carries a different $name"
 done
+[[ $(PYTHONDONTWRITEBYTECODE=1 python3 "$here/uki-ca-mode.py" "$build/$prefix.efi") == "$(cat "$media/initrd-tree/usr/lib/arca-os2/ca-mode")" ]] ||
+    die 'the boot image does not say which keys it was built with, so nobody could make rescue media from it'
 secure=$(cat "$media/initrd-tree/usr/lib/arca-os2/secure-boot-profile")
 grep -qxF "secure_boot_profile=$secure" "$build/profiles.info" || die '/usr carries a different Secure Boot profile'
 case "$secure" in
@@ -212,4 +238,6 @@ grep -qxF 'firecracker_archive_sha256=1ac8eec866dd5eea14efecf6323e22b23eea240545
 engine=$media/repart.d/50-arca-engine.conf
 grep -qxF 'Format=xfs' "$engine"
 grep -qxF 'MountPoint=/var/lib/arca-engine:exec,dev,nosuid' "$engine"
+grep -qxF 'SizeMaxBytes=1536G' "$engine"
+grep -qxF 'CopyBlocks=/run/arca-os2/blank' "$media/repart.d/60-arca-pool0.conf"
 grep -qxF 'Options=exec,dev,nosuid' "$media/mkosi.extra/usr/lib/systemd/system/var-lib-arca\x2dengine.mount"

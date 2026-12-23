@@ -27,7 +27,7 @@ printf '%s\n' '#!/bin/sh' 'cat >/dev/null' >"$stub/nft"
 chmod +x "$stub/getent" "$stub/nft"
 sed "s|/usr/lib/arca-os2/nftables/|$lib/nftables/|" "$lib/perimeter" >"$tmp/perimeter"
 chmod +x "$tmp/perimeter"
-cp "$lib/apply-seed" "$tmp/apply-seed"
+cp "$lib/apply-seed" "$lib/drives" "$tmp/"
 sed -e "s|/dev/|$tmp/|g" -e 's/\[ -c /[ -f /g; s/>"\$terminal"/>>"$terminal"/' \
     "$lib/boot-message" >"$tmp/boot-message"
 apply() {
@@ -50,6 +50,7 @@ fresh() {
     cp "$lib/nftables/ingress-ports.nft.example" "$seed/ingress-ports.nft"
     jq '.approvalOrigin = "https://node-a.example.test"' "$lib/node.json" >"$seed/node.json"
     printf 'node-a\n' >"$seed/hostname"
+    printf '# data drive\ndata=SERIAL0001\nerase=SERIAL0001\n' >"$seed/storage.conf"
 }
 
 snapshot() { (cd "$root" && find . -printf '%p %y %m %l\n' | sort); }
@@ -98,7 +99,8 @@ cmp -s "$tmp/extended" "$root/var/lib/arca/tokens/$long_id.hash"
 token_logs_clean
 [[ $(mode etc/systemd/network/10-uplink.network) == 644 ]]
 [[ $(mode etc/systemd/network/20-wg0.netdev) == 640 ]]
-[[ $(mode etc/arca-os/ingress-ports.nft) == 644 ]]
+[[ $(mode etc/arca-os/ingress-ports.nft) == 644 && $(mode etc/arca-os/storage.conf) == 644 ]]
+grep -Fxq 'erase=SERIAL0001' "$root/etc/arca-os/storage.conf"
 [[ $(mode etc/arca/node.json) == 640 && ! -L $root/etc/arca/node.json ]]
 jq -e '.approvalOrigin == "https://node-a.example.test"' "$root/etc/arca/node.json" >/dev/null
 [[ $(mode etc/hostname) == 644 && $(cat "$root/etc/hostname") == node-a ]]
@@ -142,7 +144,7 @@ apply >"$tmp/log"
 
 # Cleanup removes only this run's temporaries, never a matching name it did not create.
 fresh
-rm -r "$seed/network" "$seed/ingress-ports.nft" "$seed/node.json"
+rm -r "$seed/network" "$seed/ingress-ports.nft" "$seed/node.json" "$seed/storage.conf"
 mkdir -p "$root/etc/systemd/network"
 : >"$root/etc/systemd/network/.arca-seed.abcdef"
 apply >/dev/null
@@ -230,6 +232,34 @@ for body in 'Node-A' 'node_a' '-node' 'node-' 'node.example.test' "$long" "$(pri
     fresh
     printf '%s\n' "$body" >"$seed/hostname"
     expect_rejected 'hostname is not a single RFC 1123 host label'
+done
+while IFS='|' read -r body reason; do
+    fresh
+    printf '%b' "$body" >"$seed/storage.conf"
+    expect_rejected "storage.conf: $reason"
+done <<'CASES'
+|data= must name a drive
+erase=SERIAL0001\n|data= must name a drive
+data=/dev/nvme1n1\n|data= must name a drive
+data=nvme1n1\n|data= must name a drive
+data=/dev/disk/by-id/nvme-A_B-part2\n|data= must name a drive
+data=/dev/disk/by-path/pci-0000\n|data= must name a drive
+data=SERIAL0001\r\n|unknown key or malformed line
+data=SERIAL0001\ndata=SERIAL0002\n|repeated key
+data=SERIAL0001\nerase=yes\n|erase= must repeat the serial
+data=SERIAL0001\nerase=SERIAL0002\n|erase= must repeat the serial
+data=SERIAL0001\nsystem=SERIAL0002\n|unknown key or malformed line
+system-pool=no\n|unknown key or malformed line
+system-pool=yes\nsystem-pool=yes\n|repeated key
+system-pool=yes\nerase=SERIAL0001\n|data= must name a drive
+data=SERIAL0001\0\n|not a KEY=VALUE file
+CASES
+for body in 'data=/dev/disk/by-id/nvme-Model_X_SERIAL0001\nerase=SERIAL0001\n' 'system-pool=yes\n' 'data=SERIAL0001\nsystem-pool=yes\n'; do
+    fresh
+    printf '%b' "$body" >"$seed/storage.conf"
+    cp "$seed/storage.conf" "$tmp/storage.conf"
+    apply >/dev/null
+    cmp "$tmp/storage.conf" "$root/etc/arca-os/storage.conf"
 done
 fresh
 head -c 65537 /dev/zero | tr '\0' ' ' >"$seed/node.json"

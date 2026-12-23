@@ -35,11 +35,12 @@ pinned upstream archive SHA-256 before extraction.
 
 ```sh
 scripts/arca-os2/build.sh --ca test --version "$version" \
-    --artifacts "$bundle" --update-ed25519-pub "$update_pub" --out "$output"
+    --artifacts "$bundle" --update-ed25519-pub "$release_pub" \
+    --offline-ed25519-pub "$offline_pub" --out "$output"
 ```
 
-Use the same persistent test CA and Ed25519 public key for every rehearsal
-version. The host kernel build verifies the kernel.org 6.18.65 source hash,
+Use the same persistent test CA and the same two Ed25519 public keys for every
+rehearsal version. "Update keys" below says what the two are for. The host kernel build verifies the kernel.org 6.18.65 source hash,
 merges the shared Arca config with `kernel/os2.config`, and embeds the public
 verity-signing certificate. Use `--kernel-dir` to reuse its audited package,
 config and checksums while building more versions with the same CA. The build
@@ -79,17 +80,60 @@ and the SHA-256 PCR bank is allocated. Enable the bank in UEFI setup if
 intake reports it missing. Hosts that cannot have TPM 2.0 need the explicit
 opt-in profile described below.
 
-The seed disk contains the 1 GiB ESP and the signed A slot. The initrd
+The seed disk contains the 2 GiB ESP and the signed A slot. The initrd
 resolves the ESP's parent using the UEFI boot-loader device UUID. If firmware
-does not expose that variable, the initrd uses the signed UKI's `usrhash=` to
-identify a unique A or B slot and find the ESP on that same disk. It appends
-the 3 GiB B slot and its verity partitions and creates the encrypted root,
-state and engine partitions exclusively on that parent. Provision
-using a target large enough for the 8 GiB root, 64 GiB state, 200 GiB minimum
-engine, and the ESP and two `/usr` slots. Equal repart weight and padding
-weight give the engine half of the remaining space when the disk is large
-enough. Padding remains unallocated. Rehearsal reduces state and the engine
-minimum to 4 GiB each.
+does not expose that variable, or it names a disk without the `/usr` of this image,
+the initrd uses the signed UKI's `usrhash=` to identify a unique A or B slot and find
+the ESP on that same disk. It appends
+the 4 GiB B slot and its verity partitions and creates the encrypted root,
+state, engine and storage pool partitions exclusively on that parent:
+
+| Partition | Size |
+| --- | --- |
+| 1 ESP, 2-4 `/usr` A, 5-7 `/usr` B | about 10.5 GiB |
+| 8 `root` | 8 GiB |
+| 9 `arca-state` | 64 GiB |
+| 10 `arca-engine`, XFS for images, jails and snapshots | at least 200 GiB, see below |
+| 11 `arca-pool0`, see Storage pools | from 2 TB, or on request: all remaining space, at least 8 GiB |
+
+The system drive needs at least 291 GiB. Its size decides the rest of the layout:
+
+| System drive | Engine | Pool |
+| --- | --- | --- |
+| below 2 TB (2,000,000,000,000 bytes), so also 1.92 TB | all remaining space: 811 GiB on 960 GB, 1705 GiB on 1.92 TB | none |
+| below 2 TB with `system-pool=yes` in `storage.conf` | three quarters: 608 GiB on 960 GB, 1279 GiB on 1.92 TB | 202 GiB, 426 GiB |
+| 2 TB or more | three quarters, at most 1536 GiB, which it reaches at about 2.3 TB | the rest: 1958 GiB on 3.84 TB |
+
+**This choice is permanent.** The engine cannot grow into the pool, and a pool cannot be
+added later without reinstalling. The initrd reads `system-pool=yes` from
+`arca-seed/storage.conf` on the ESP, only while it creates the partitions. A
+`storage.conf` that breaks the rules under [Storage pools](#storage-pools) stops
+that boot before anything is written, so correct the file and start again.
+
+To change the share with a pool, set `SizeMinBytes`, `SizeMaxBytes` and `Weight` in
+`repart.d/50-arca-engine.conf` before building. Without a pool the engine always takes
+the whole rest. A disk installed by an earlier image keeps its
+ten partitions and boots unchanged, without a system pool, even with `system-pool=yes`.
+A data drive can still be added to it. Rehearsal reduces
+state and the engine to 4 GiB each and the pool minimum to 1 GiB.
+
+Write the seed disk straight to the drive from rescue Linux, or let it copy
+itself from a USB or virtual USB disk, see [USB installer](#usb-installer).
+
+A machine keeps these sizes for its whole life, since an update never moves a
+partition. A machine is installed once and takes every later release, so the smallest
+sizes in use are a fixed contract: the machines installed first have 3 GiB for each
+`/usr` and a 1 GiB ESP. `fit-slots.sh` holds every build to that. It cuts the `/usr` file
+of a release to what dm-verity covers, so that one release fits every slot, and refuses
+more than 3 GiB of `/usr` or a boot image of more than 480 MiB. New machines get more
+room, for the day when the first ones are gone:
+
+| Partition | Size | Why |
+| --- | --- | --- |
+| ESP | 2 GiB | A boot image is about 95 MiB now. The volume holds four of 480 MiB, so a set-aside or damaged one never stands in the way. |
+| `/usr`, twice | 4 GiB | The compressed tree is about 450 MiB now, and drivers and tools will be added. More than 4 GiB would not help: an update is unpacked on the 8 GiB root volume first and checked there. |
+| verity hashes, twice | 256 MiB | The hash tree of 4 GiB needs 33 MiB. |
+| verity signature, twice | 1 MiB | See below. |
 
 Both production and rehearsal use 1 MiB verity signature slots. This leaves
 room for the 16 KiB signature partition mkosi produces and meets the 4 MiB
@@ -122,34 +166,35 @@ copied too and also stays on the USB disk, so erase that disk afterwards if
 the seed holds secrets.
 
 An empty marker selects the only internal disk, and only if that disk is
-blank: its first and last 16 MiB must read back as zeros. To overwrite a disk
-that holds data, or to choose between several, name it by a stable path. This
-is the only setting the marker accepts:
+blank: its first and last 16 MiB must read back as zeros, where DRBD and RAID
+metadata hide too. To choose between several disks, name one by the serial
+`lsblk -dno SERIAL` prints. To overwrite a disk that holds data, repeat its
+serial as consent:
 
 ```text
-target=/dev/disk/by-id/nvme-EXAMPLE
+target=SERIAL
+erase=SERIAL
 ```
 
-`/dev/disk/by-path/` also works. Kernel names such as `/dev/sda` are refused
-because they can change between boots. The installer stops before its first
-write if
+`target=` also takes a stable link, `/dev/disk/by-id/NAME` or
+`/dev/disk/by-path/NAME`. However the disk is named, only `erase=` with its
+serial lets the installer overwrite data. A disk with data and no usable serial
+must be erased elsewhere first. Kernel names such as `/dev/sda` are refused because
+they can change between boots. The installer stops before its first write if
 
 - the marker holds anything else, or sits on a disk that is not USB
 - another disk already holds Arca OS 2, since all images share one ESP
   identity. The machine then either stops or boots that disk. Erase or unplug
-  it first
-- the target is a partition or the USB disk itself, uses a different logical
-  sector size, or is smaller than the provisioned layout
+  it first. `erase=` does not override this, so a USB disk left in place never
+  installs twice
+- two disks report the serial, or the target is in use, is a partition or the
+  USB disk itself, uses a different logical sector size, or is smaller than the
+  provisioned layout
 - the USB disk is unplugged during the five-second countdown
 
 If the copy fails or loses power part way, boot the USB disk again to start
-over. A target that was named must still be named in the marker. Until the
-last write, the target's first sector holds a copy in progress mark instead of
+over. A target that was given with `erase=` still needs it in the marker. Until the last write, the target's first sector holds a copy in progress mark instead of
 a partition table, so the machine cannot boot from it.
-
-After six minutes the console also shows an emergency mode notice, because the
-root disk does not exist yet. The installer keeps running: wait for the message
-that asks for the USB disk to be unplugged.
 
 ## Encryption profiles
 
@@ -162,12 +207,13 @@ cannot be chosen at boot. Nothing selects the opt-in profile automatically.
 - `no-tpm2-opt-in` still seals every volume with TPM 2.0 when the host has
   a TPM 2.0 device. A TPM without the SHA-256 bank stops provisioning, as in
   the default profile. Only a host without a TPM 2.0 device gets unencrypted
-  root, state and XFS reflink engine volumes, created from
+  root, state, engine and pool volumes, created from
   `repart-no-tpm2.d`, which adds `Encrypt=off` drop-ins to the same layout.
   The initrd maps them with dm-linear under the usual `/dev/mapper` names. A
   disk that mixes encrypted and unencrypted volumes is refused. If a TPM 2.0
   device appears later, unencrypted volumes are refused until the disk is
-  reprovisioned and sealed.
+  reprovisioned and sealed, so leave the TPM off in the firmware of a host
+  installed without one.
 
 The opt-in profile keeps the signed UKI, the signed dm-verity `/usr`, A/B
 rollback, the locked root account and the absence of SSH, shells and package
@@ -225,9 +271,37 @@ The opt-in profile never weakens disk encryption. With TPM 2.0 present,
 volumes still seal to PCR 7 and the signed PCR 11 policy. PCR 7 then
 measures the Secure Boot disabled state, so turning Secure Boot on or
 changing its keys later breaks TPM unlock. Unlock with the recorded
-recovery key and re-enroll, or reprovision. `publish-build.sh` records the
+recovery key and re-enroll, or reprovision. To re-enroll, start the machine with
+its final Secure Boot state from media of the same CA, and run in a root shell:
+
+```sh
+for volume in root arca-state arca-engine; do
+    systemd-cryptenroll --wipe-slot=tpm2 --tpm2-device=auto --tpm2-pcrs=7 \
+        --tpm2-public-key=/run/systemd/tpm2-pcr-public-key.pem --tpm2-public-key-pcrs=11 \
+        "/dev/disk/by-partlabel/$volume"
+done
+```
+
+It asks for the recovery key of each volume. Name the public key: without it,
+`systemd-cryptenroll` can write an entry that opens for every boot image with the
+same Secure Boot key, and no longer only for those with a signed policy.
+
+`publish-build.sh` records the
 profile in `.secure-boot-profile`, treats older trees as `required`, and
 refuses to publish the other profile to the same tree.
+
+A `required` image needs no TPM and combines with `no-tpm2-opt-in`. Before its
+first boot the firmware must be in Setup Mode, so that systemd-boot can enroll
+the PK, KEK, DB and DBX of the build CA from `loader/keys/auto` on the ESP, or
+must already enforce Secure Boot with those keys. The UKI is signed with that
+CA's DB key. Option ROMs of network and storage cards must be covered by DB as
+well. See `doc/reference/arca-secure-boot.md`.
+
+A host installed with `no-secure-boot-opt-in` can turn Secure Boot on later
+without reinstalling: its UKI is already signed and its ESP carries the keys.
+Put the firmware in Setup Mode and choose the enrollment entry in the
+systemd-boot menu. Unencrypted volumes are not bound to PCR 7 and open as
+before. Volumes sealed to a TPM need their recovery keys once.
 
 ### Unlock hooks
 
@@ -333,6 +407,7 @@ root of the seed disk's ESP, which the image mounts at `/boot`:
 | `ingress-ports.nft` | 16 KiB | `/etc/arca-os/ingress-ports.nft`, `0644 root:root` |
 | `node.json` | 64 KiB | `/etc/arca/node.json`, `0640 root:arca`, replacing the image link |
 | `hostname` | 256 bytes | `/etc/hostname`, `0644 root:root` |
+| `storage.conf` | 1 KiB | `/etc/arca-os/storage.conf`, `0644 root:root` |
 | `tokens/<id>.hash` | 4 KiB per file | `/var/lib/arca/tokens/<id>.hash`, `0400 arca:arca` |
 
 Every entry is optional. Each whole network file name matches
@@ -366,15 +441,16 @@ hold a WireGuard private key.
 The ESP is outside the verified image, so the seed is read on one boot only.
 The initrd writes `/run/arca-os2/first-boot` only on the boot that creates
 the data volumes: the partition listing must succeed, the disk must hold
-exactly the four seed partitions, and partitions 5 to 10 must exist after
-`systemd-repart`. A failed listing or any other layout stops the boot without
+exactly the four seed partitions, and partitions 5 to 10, and 11 if the drive
+gets a pool, must exist after `systemd-repart`. A failed listing or any other layout stops the boot without
 opening the window. The helper also exits without reading the ESP once
 `/var/lib/arca-os2/.seed-applied` exists. A first boot with no seed writes
 that marker too. A rejected seed writes no marker, but the window still
 closes at the next reboot, so fix the seed and reflash. A seed placed on the
 ESP after the first boot is never applied.
 
-Example, from rescue Linux with the ESP mounted at `/mnt`:
+Example, from rescue Linux with the ESP mounted at `/mnt`. Match interfaces by
+the permanent MAC address of the network function, never by name:
 
 ```sh
 mkdir -p /mnt/arca-seed/network
@@ -391,6 +467,7 @@ DNS=192.0.2.53
 EOF
 printf 'add element inet arca_perimeter ingress_tcp { 443 }\n' >/mnt/arca-seed/ingress-ports.nft
 printf 'node-a\n' >/mnt/arca-seed/hostname
+printf 'data=SERIAL_OF_THE_DATA_DRIVE\n' >/mnt/arca-seed/storage.conf
 umount /mnt
 ```
 
@@ -428,7 +505,9 @@ with numeric `"version": 1`. The only optional fields are `hostname`
 (an object mapping `<id>.hash` to a complete LF-terminated hash record)
 and `ingressPortsNft` (a string of perimeter declarations). Use only
 non-secret configuration and token hashes. Never include plaintext
-credentials or scripts. The ESP limits, checks, modes and staging rules
+credentials or scripts. The payload has no `storage.conf`, because the partitions exist
+before the network does: to ask for a system pool, write the ESP seed into the
+image. The ESP limits, checks, modes and staging rules
 above apply. The live hostname and perimeter update before Arca starts.
 
 A successful install, a non-cloud machine, a missing attribute or user
@@ -512,8 +591,143 @@ unit gives up after two minutes, and Arca starts either way. A file altered on a
 volume with no room for a copy fails the health check, but stays in use and
 does not reboot a confirmed version.
 
+`/etc/arca/firecracker.json` is a link to the settings of the image. If a machine
+has a file of its own there, an older version may read the same folder and has no
+way to put its files back. So a new version that is still on trial leaves that
+folder alone and works with a folder beside it, until the health check has passed.
+If that file still names the folder in `/usr` of an older image, the helper uses
+the folder on the engine volume instead.
+
 The three files belong to root and are checked against the running version at
 every boot. This does not yet guarantee which kernel runs.
+
+## Storage pools
+
+A node has up to two LVM thin pools, one on the system drive and one on a data
+drive. Each is independent, so losing a drive loses only its pool. A volume
+group never spans drives. Other drives are left alone.
+
+| Drive | Partition | Volume group and thin pool |
+| --- | --- | --- |
+| System drive, from 2 TB or on request | 11 `arca-pool0` | `vg_nvme0/thin0` |
+| Data drive, optional | 1 `arca-pool1` | `vg_nvme1/thin1` |
+
+The names are the same on SATA and SAS drives. `/etc/arca-os/storage.conf`,
+normally written by the commissioning seed, holds the owner's choices:
+
+```text
+data=SERIAL
+erase=SERIAL
+system-pool=yes
+```
+
+| Line | Meaning |
+| --- | --- |
+| `data` | The data drive, by its serial or by a whole-drive `/dev/disk/by-id/` link, never by a kernel name |
+| `erase` | Consent to destroy what is on that drive. Must repeat its serial |
+| `system-pool=yes` | Creates the system pool on a drive below 2 TB. Counts only during installation, see the layout above |
+
+`data` may be left out only when `system-pool=yes` is there and `erase` is not. The
+data drive may be NVMe, SATA or SAS, also behind a RAID controller, but not USB
+or removable. A drive nobody named is never written. To add the drive later,
+write the file and reboot. The host has no shell, so edit the file from rescue
+Linux.
+
+What happens to a named drive that this system has no record of:
+
+| The drive holds | Without `erase` | With `erase` |
+| --- | --- | --- |
+| nothing: no partitions, no signature `wipefs` knows, zeros where they are checked | new pool | new pool |
+| a pool of Arca OS as its only partition | **the pool is kept** and used | erased, new pool |
+| anything else, or a pool that does not open or is damaged | refused, nothing is changed | erased, new pool |
+| anything that is mounted or otherwise in use | refused, nothing is changed | refused, nothing is changed |
+
+**`erase` is valid for one boot.** That boot removes the line from the file, also when it
+was not needed, the drive was missing or refused, or the preparation failed. If the boot
+loses its power before the drive has its new partition, the line is still there and
+counts for one more boot. A remark above it says so. The consent is kept nowhere else:
+take the line out and it is gone. After that the drive is judged as in the table, so data
+written to it later is never erased without a new line. A pool that this system has
+finished is never erased, with or without the line.
+
+Zeros are checked in the first and last 16 MiB and in 64 evenly spaced MiB between them.
+The rest is not read, because that would take hours. A drive with data only in the gaps
+counts as blank, and one with old bytes in a checked place needs `erase`.
+
+`arca-os2-storage-pools.service` prepares and activates the pools on every boot
+before Arca starts, one after the other with a time limit each. It records its
+progress in `/var/lib/arca-os2/storage`. A finished pool is only ever activated, never
+repaired or reformatted. When a creation was cut short, the next boot looks at what the
+partition holds now, whatever the record says:
+
+| The partition of an unfinished pool holds | The next boot |
+| --- | --- |
+| nothing: no signature, zeros in the first and last MiB and in 64 between them | creates the pool |
+| what this system began: a volume group with the tag `arca-unfinished`, without a named volume | finishes the pool |
+| our volume group with its thin pool | keeps the pool as it is and uses it |
+| anything else | refuses it, nothing is changed |
+
+The tag goes away when the pool is recorded as finished, before anything can use it.
+
+The places that are checked are cleared once, right after a new partition is made, because
+a drive without TRIM still shows its old bytes there. A power loss between the two leaves
+a partition that is refused. A refused data drive needs a new `erase` line. The system
+pool has no such line. If nothing in it is needed, clear partition 11 with
+`blkdiscard --zeroout` from rescue Linux; an encrypted one needs a reinstallation instead.
+
+The pools follow the encryption of the system volumes. Sealed pools print their
+recovery keys on the console once, like the other volumes.
+
+### Replacing or reinstalling a drive
+
+If the **system drive** is lost or reinstalled, name the data drive again without
+`erase`, and its pool is kept. An encrypted pool opens by itself only with the same
+TPM, not cleared, the same Secure Boot state and keys, and an image from the same
+signer. On another server, or after any of these changed, the pool is refused and
+stays as it is. Its recovery key, printed when it was created, still opens it from
+rescue Linux. A new system with the other encryption setting refuses it too.
+
+If the **data drive** fails, power off, swap it, name the new serial in
+`storage.conf` and reboot. This also works when the drive died while its pool was
+being created. The new drive follows the table above. While the old
+drive is still attached the change is refused, as are two drives with the same
+serial or the same pool partition.
+
+### Report, fill level and reserve
+
+The service writes `/run/arca-os/storage-pools.json`, `0644 root:root`:
+
+```json
+{"schema":1,"pools":[{"vg":"vg_nvme0","thinPool":"thin0","serial":"S1","sizeBytes":1375731712000,"encrypted":false,"dataPercent":12.5,"metadataPercent":3.07}]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `serial` | Serial of the drive, empty when unknown |
+| `sizeBytes` | Size of the thin pool, without the reserve |
+| `dataPercent`, `metadataPercent` | How full the pool and its metadata were at this boot. `lvs` gives the current values |
+| `error` | Why the pool is not usable. Takes the place of the two percentages |
+
+A node with an unusable pool still boots and starts Arca. A node without pools
+reports an empty list. The reasons also appear on the console.
+
+**A full pool fails writes at once**, so volumes without a healthy replica get I/O
+errors. This holds for full data and for full metadata. Each new pool therefore
+leaves 5% of its volume group free. The reserve is not extra capacity but time to
+delete or move data after a pool has filled up. These commands use it while the
+volumes stay in use:
+
+```sh
+lvextend --poolmetadatasize +1G vg_nvme1/thin1
+lvextend --extents +100%FREE vg_nvme1/thin1
+```
+
+Nothing extends a pool by itself. The host has no shell, so this is a task for Arca, or
+for rescue Linux until Arca does it.
+
+LVM ignores DRBD, RBD, NBD and loop devices through `/etc/lvm/lvm.conf`, so a
+volume group created inside a guest is never activated by the host. Volume
+groups named `vg_nvme0` or `vg_nvme1` belong to the image.
 
 ## Storage and the Layer 1 perimeter
 
@@ -561,40 +775,472 @@ rejected and the previous sets stay in force. Boot assessment requires the
 perimeter table. See
 `mkosi.extra/usr/lib/arca-os2/nftables/ingress-ports.nft.example`.
 
+## Install once, update for ever
+
+A machine is installed once in its life. Everything after that is an update, and an
+update never touches your data: not your virtual machines, not the state of Arca, not
+the network settings.
+
+A machine has two places for the system. One is in use. An update goes to the other
+one, and the machine then starts from there. If the new version does not start, or the
+network does not work any more, the machine goes back to the version before it by
+itself. See [Updates and rehearsal](#updates-and-rehearsal) for how it works inside.
+
+- **Every day:** Arca shows a card when a new version is ready. You approve it, and the
+  machine restarts once.
+- **An image that is too old to update itself:** use the rescue media below, once. After
+  that the machine updates itself like every other one.
+- **A machine that no longer starts:** the rescue media can also bring back a machine
+  whose data and installed version are intact. They refuse a machine that is damaged,
+  and never erase anything.
+
+The USB installer is not an update. It is for a new and empty disk.
+
+### Rescue media
+
+The rescue media are the new release itself, with a small file of settings. They start
+the machine from a USB stick, a virtual CD or the network, write the release to the place
+that is not in use, and restart.
+
+They change only the place that is not in use and the boot partition: the new boot image,
+the settings of the boot loader, and a report. The partitions 8 and up hold the data.
+They are never written and never unlocked. The whole release is read into memory and
+checked before the first write, and the medium is not needed any more from then on.
+
+The installed version is the way back, so the media prove that it can still start before
+they write anything: they read its boot image and the boot loaders in full and compare them
+with their signatures, and check every block of its system. After the last write they read
+these files from the disk again. Only then do they say that it starts again if the new
+version fails.
+
+Make a backup of the virtual machines first, as before every change to a server. A version
+that fails is tried three times, which takes about 15 minutes, and the virtual machines
+restart with every try.
+
+1. Download the files of the release for the profile of the machine into one folder, and
+   make the media:
+
+   ```sh
+   scripts/arca-os2/upgrade-media.sh RELEASE_DIR stable NEW_DIR start=check
+   ```
+
+   This writes `NEW_DIR/arca-upgrade.iso`. Write it to a USB stick, or give it to the
+   server as a virtual CD.
+2. Choose the medium for the next start only, in the boot menu of the server. With
+   `start=check` it says what it found and what it would do, and writes only its report.
+   It repairs nothing. When the boot partition needs a repair, it says so on the screen
+   only, and leaves no report.
+   The virtual machines are off during this time. Step 3 checks the same things again, so
+   leave this one out where every restart counts.
+3. Make the media again with `start=auto`, or without `start` if somebody is at the screen
+   to type `UPGRADE`. Start the server from it once more, and remove the medium. The media
+   eject their own CD at the end. If the server starts from them again all the same, they
+   change nothing and switch it off. Then remove the medium and switch the server on.
+4. The machine restarts into the new version. The old one stays until the update after
+   this one. Arca shows the running version. The result stays on the screen for a while,
+   and in `arca-upgrade.txt` on the boot partition, which is `/boot` on the running machine.
+
+| Setting | Meaning |
+| --- | --- |
+| `start=ask` | Wait until somebody types `UPGRADE`. This is the default. |
+| `start=auto` | Start after ten seconds, for a server without a screen. |
+| `start=check` | Only look, and write the report. |
+| `disk=/dev/disk/by-id/NAME` | The disk to upgrade. It is needed only when more than one disk holds Arca OS 2. |
+| `network=no` | This machine has no network. Otherwise the new version must reach its gateway, or the machine goes back. |
+| `retry=yes` | Try a version again that did not stay on this machine. |
+| `finish=poweroff` | Switch off at the end instead of restarting. |
+| `testkeys=yes` | Take a release that is signed with test keys. Anybody may have those, so this is only for a test machine. |
+| `release=http://ADDRESS/FILE` | Fetch the release from there. The medium then holds only what the machine starts. |
+| `address=`, `gateway=`, `card=` | A fixed address such as `192.0.2.4/24`, its gateway, and the hardware address of the network card. Without them the machine asks a DHCP server. |
+
+A virtual CD of a management card is often slow, and the whole release is about 600 MiB.
+With `release=` the ISO has only about 110 MiB. The script also writes the release file: serve
+it from a web server that the machine reaches. A transfer that breaks off goes on where it
+was, from a CD and from a server. The release is signed, so plain HTTP is enough.
+
+For firmware that starts from an address by itself (UEFI HTTP) there is `arca-upgrade.efi`.
+Serve it too, and type its address into the firmware. Its settings are inside, which breaks
+its signature: a machine with Secure Boot takes it only after it was signed again, and the
+script says how. The ISO keeps the signature.
+
+The media stop with one sentence, before the first write, when something is not exactly as
+expected:
+
+- no disk or more than one holds Arca OS 2, or the named one does not,
+- the partitions, their names or their types are not those of Arca OS 2,
+- the installed version or the boot loader is damaged, or the version was never confirmed, so
+  there would be no way back,
+- the boot partition needs a repair that would cost one of them,
+- the profile is another one: TPM or not, Secure Boot or not,
+- the TPM would not open the data for this release, because another key signed it,
+- the release is damaged, not signed by a key of the image, or older than the installed one,
+- the release is signed with test keys, and nobody asked for that,
+- the boot partition has no room.
+
+A power cut at any point leaves the old version startable. Start the media again to go on.
+
+Such a cut can also leave damage on the boot partition, and an older image never repairs
+it. The media treat it by this rule:
+
+1. They first only look, with `fsck.fat -n`. Marks in the header, such as "not closed", need
+   no repair. Every other damage has to be repaired before a write, because a file with a
+   wrong chain can share its blocks with the new boot image.
+2. For that they copy the boot partition into memory and repair the copy. All boot loaders and
+   the installed boot image must be there with the content that they have on the partition. If
+   something is missing or differs, if damage remains, or if there is no memory for the copy,
+   they stop and change nothing. What `fsck.fat` says is not enough to decide this, since it
+   does not name every file that a repair harms.
+3. The partition itself is repaired last, after every other check has passed. The same content
+   is compared again after that, and once more after the last write.
+
+An installed version checks the boot partition at each start by the same rule, see
+[A damaged boot partition](#a-damaged-boot-partition).
+
+If the media stop because the installed boot image is damaged, and the machine still starts
+from its disk, update it through Arca instead. That writes a new boot image.
+
+The media need no boot entry in the firmware and make none.
+
 ## Updates and rehearsal
+
+Before a build is published, prove that the machines in use can take it:
+
+```sh
+python3 scripts/arca-os2/lifecycle-test.py BUILD_DIR NEXT_BUILD_DIR ED25519_PRIVATE_KEY \
+    OVMF_CODE OVMF_VARS INSTALLED_IMAGE_DIR...
+```
+
+It needs KVM with nested virtualization, QEMU, Go, mtools, about 10 GB of disk, and swtpm for
+a `tpm2` build.
+`NEXT_BUILD_DIR` is a build of the same source with a newer version, which is never
+published. `os2/installed-images` lists every image that machines were installed with. The
+test installs each of them in a virtual machine, puts data and two microVMs on it, upgrades
+it with the [rescue media](#rescue-media), and checks that the build starts, takes the next
+signed release, goes back from it, and gives up by itself when its network does not work,
+always with the data intact, and with Arca running the microVM from its old disk. It then writes `lifecycle.proof` into `BUILD_DIR`. Without a proof for
+every image in the list, nothing is published. Add a line whenever a new image is given out
+to install machines, and keep that image for as long as one of those machines exists. Where no
+machine has the profiles of a build yet, a line such as `none tpm2 no-secure-boot-opt-in`
+says so on purpose. A list that says nothing about them stops the release.
 
 `publish-build.sh BUILD_DIR TREE testing|stable ED25519_PRIVATE_KEY` produces
 the shared update tree with S/MIME `.sjson` and raw 64-byte Ed25519 `.json.sig`
 files. The authenticated bytes are the complete corresponding `.json` file.
-A native updater can verify them using the 32-byte public key embedded in
-the verity-protected image and verify each artifact digest before staging.
+The signed `origin` of an OS 2 release is
+`arca-os2/ENCRYPTION_PROFILE/SECURE_BOOT_PROFILE`, so an image never takes a
+release that was built for another profile. A machine takes only newer versions, so
+`publish-build.sh` and `release-assets.sh` refuse a version that is more than ten
+minutes later than now in UTC: after such a one, no real release would be newer.
 
-The root-owned handoff directory is `/var/lib/arca-os2/update`. After trusted
-metadata and artifact verification, the native updater invokes
-`/usr/lib/arca-os2/apply-update VERSION` through its privileged handoff. The
-transfers write the inactive data, hash and signature partitions first, then
-install a three-try UKI on the ESP. Boot assessment requires a responsive
-Arca socket, a read-only Firecracker helper probe through the Arca user,
-accessible KVM when advertised, and a correctly mounted engine. A failed
-health check reboots an unblessed entry so systemd-boot can try again and fall
-back after three failures. Blessing and the health-triggered reboot require
-the loader's `LoaderBootCountPath` EFI variable. Without it, systemd treats
-the boot as uncounted and Arca still runs the health check.
-The native Arca client, its update window and
-promotion control are cross-repository integration points. The OS 2 image
-provides the staging and boot contract.
+`/usr/lib/arca-os2/os-update` is the root step of an update and the only way
+to write a slot. Its source is `incus-osd/cmd/os2-update`. Arca runs it with
+`sudo`, and it trusts nothing Arca gives it:
+
+| Command | What it does |
+| --- | --- |
+| `status` | Prints the versions, the trial and failure state and the update keys as JSON. |
+| `stage VERSION CHANNEL DIGEST` | Reads a signed release from stdin and writes it to the inactive slot. |
+| `retry VERSION CHANNEL DIGEST` | The same, for a version that failed on this machine. |
+| `reboot VERSION` | Arms the staged version and restarts into it. |
+| `rollback VERSION` | Sets the running version aside and restarts into the previous one. |
+| `check` | On trial, waits until the machine is as reachable as before the restart. |
+| `known FAULT` | On trial, says whether the version before had this fault of `boot-ok` too. |
+| `confirm` | Keeps a healthy version and repairs what a power cut left on the ESP. |
+
+`DIGEST` is the SHA-256 of `update.json`, which holds the digest of every file. It
+is what the owner read on the card, and nothing else is installed.
+
+The stream for `stage` and `retry` is the 64-byte signature, the length of
+`update.json` as four big-endian bytes, `update.json`, and then the `.gz` file of
+each `os` artifact of type `update-efi`, `update-usr`, `update-usr-verity` and
+`update-usr-verity-signature`, in the order of the metadata. The helper opens no
+path that Arca controls. It checks the following, in this order:
+
+1. No other update runs. A kernel lock is held until the writer ends.
+2. The version is newer than the running one, which is already confirmed, and
+   not older than any version confirmed here before. A version that failed here
+   needs `retry`. The only way back is `rollback`.
+3. The signature matches a key in the verity-protected image. Nothing in the
+   metadata is read before this.
+4. The approved digest, the version, the channel, the origin, and one file of
+   each type with a possible size.
+5. The size and SHA-256 of each file, while it is unpacked into
+   `/var/lib/arca-os2/update`, which only root can open. The root volume always
+   keeps 256 MiB free.
+6. The boot image is signed by a certificate that this firmware accepts.
+7. The TPM opens `root`, `arca-state` and `arca-engine` for it: its PCR policy is signed
+   with the key they were sealed for, and the boot image with the same Secure Boot key as
+   the running one. An entry of the TPM that names no policy key asks only for the second.
+   Volumes that the TPM does not open, such as those of a machine without one, ask for
+   nothing.
+
+Check 7 refuses only when it has read both keys and they differ. Where one cannot be
+read, for example because the boot image of the running version is damaged, the helper
+says so in the kernel log and goes on: an update is what repairs such a machine, and a
+version that cannot open the data falls back. The same holds for a `loader.conf` that
+cannot be read. A check of this helper judges every later release on machines that are
+installed once, so one that cannot decide must not refuse. Check 6 is the exception:
+firmware that does not accept a boot image can wait for a person instead of falling back.
+
+Only then does the disk change. The helper finds the running slot by the root
+hash the kernel booted with, removes the boot image of the inactive slot, and
+empties that slot's labels. `systemd-sysupdate` writes the data, hash and
+signature partitions, and installs the boot image on the ESP last. The helper then
+reads the three partitions and the boot image from the disk and compares their SHA-256
+with what it unpacked from the signed files. If one differs or the disk returns an error,
+it removes the boot image again. A boot image therefore always has a complete slot, and a
+power cut at any point leaves the running version bootable. The next attempt
+starts over. The transfers match only the two `/usr` slots, and the helper
+compares the partition table afterwards. A refusal prints
+`{"error": KIND, "message": TEXT}` and exits with 1.
+
+The approval of the owner is checked by Arca, and the helper cannot see it. Whoever
+controls the `arca` account can therefore stage and start any newer signed release,
+confirm it, or return to the previous version in the other slot. That account can
+never install anything unsigned, or go back further than that one version.
+
+The name of a boot image says what systemd-boot does with it:
+
+| Name ends in | State |
+| --- | --- |
+| `+0-0` | Staged. It has no tries, so it does not start, whatever restarts the machine. |
+| `+3-0` | `reboot` armed it: it starts next. |
+| `+2-1`, `+1-2`, `+0-3` | On trial, and the last try. |
+| none | Confirmed. |
+| `+0` | A rollback set it aside. |
+
+FAT has no atomic rename. A cut in the middle can leave an empty file, or two names
+for one file. `arca-os2-esp-check.service` checks the ESP before it is mounted
+(see [A damaged boot partition](#a-damaged-boot-partition)),
+systemd-boot skips an empty file, and every command of the helper first repairs the
+names it finds or refuses with a sentence that says what to do. This includes slot
+labels that a cut left half changed.
+
+### A damaged boot partition
+
+`arca-os2-esp-check.service` looks at the ESP at each start, before anything opens it. It
+changes nothing when it is intact or has only marks in its header, such as "not closed" after
+a power cut. Otherwise it tries the repair on a copy in `/var/lib/arca-os2`, and looks there
+for the content of every boot loader and every boot image that can be read today. Only if all
+of it is there does it repair the ESP itself. A power cut in a rename leaves two names for one
+boot image. The repair empties one of them, so the check then leaves the name that counts.
+One image may go: a new one that `systemd-sysupdate` was just giving its name. Nothing starts
+it yet, and the update can be sent again. With that the next start solves whatever a power cut
+leaves of an update.
+
+If the repair would lose content, if there is no room for the copy, or after four minutes, it
+leaves the ESP alone, and the machine starts as before. Arca then says what is wrong. Until it
+is solved the machine takes no update, and does not start one that waits, because both can
+delete a boot image whose blocks another one shares. Going back to the version before and
+confirming the one that runs only change names, so they still work.
+
+A power cut alone does not lead there on a disk that keeps what it has stored. It takes a disk
+that loses or changes data, is full, or reads less than about 10 MB a second, which is too slow
+for the four minutes. Restart once if it was only full. Nothing in Arca can solve the rest yet:
+the boot partition has to be written anew at the machine or its remote console, and the disk
+checked.
+
+### The trial
+
+Boot assessment requires a responsive Arca socket, a read-only Firecracker
+helper probe through the Arca user, accessible KVM when advertised, and a
+correctly mounted engine. `check` then compares the machine with what `reboot` or
+`rollback` recorded right before the restart:
+
+- every gateway that answered answers again, and the default routes are there,
+- the perimeter lets in everything it let in,
+- if a paired machine was connected over Arca Link, one of them has connected again.
+
+What did not work before is not asked for. The same holds for the engine, KVM, the
+perimeter, the Firecracker helper and the microVM boot files: right before the restart,
+`boot-ok faults` names what is wrong with them, and the next version is not refused for a
+fault that is on this list. Otherwise a machine with such a fault could never take the
+version that repairs it. A name keeps its meaning in every later version. If the list is
+not finished in 30 seconds, it ends with `unlisted`, which stands for every fault. A
+record without a list excuses nothing.
+
+The rescue media cannot run the checks of the installed version, so their list has only
+`perimeter`, which has no part in the virtual machines, and what they see on partition 10
+before the upgrade: `engine-mount` if it holds no XFS, and `engine-reflink` if that XFS
+cannot share blocks. They cannot look into an encrypted volume. A new version that lacks
+anything else that the virtual machines need goes back, also when the old one lacked it
+already: that has to be solved first.
+
+Every storage pool that the version before opened last must open too, also when the drive
+is not there, because the new version may lack its driver. If the version before, or any
+other confirmed one, cannot open the pool either after the fallback, the pool is at fault
+and no longer counts. A dead drive therefore costs one fallback, and the refused version
+must then be approved again.
+
+Arca's socket is an exception to the rule about known faults. It is always asked for, even where Arca did not answer
+before the restart, because it is the only way to the next update. If Arca answered
+before, the machine would lose that way. If it did not, a version that does not change
+that is worth no more than the one before it, and falling back loses nothing.
+
+`check` waits up to three minutes and asks
+no host beyond the gateway and the paired machines. A network fault during the trial
+can therefore cause a fallback that was not needed, which is the safe side.
+
+A version that fails restarts, so systemd-boot can try again and fall back after
+three failures. That also covers a kernel that panics, a start that ends in emergency
+mode in the initrd or later, and a start that does not finish in 15 minutes. A kernel
+that hangs without a panic needs the hardware watchdog of the server. The reason is
+kept in `status`, and the version is offered again only as a retry.
+
+Nothing here needs a boot entry in the firmware. Where the firmware cannot start the
+system disk itself, another boot loader on a USB stick can start
+`EFI/BOOT/BOOTX64.EFI` from the ESP of that disk. It must start that file, which is
+systemd-boot, and never a boot image: only systemd-boot counts the tries. Where the
+firmware hides the variables of systemd-boot from Linux, every start that ends in
+emergency mode restarts after five minutes, since nothing says whether it is a trial.
+
+Rescue media can put a version on trial without this helper. It leaves the record in
+`/arca-os2-trial.json` on the ESP before it installs the boot image:
+`{"version": "...", "digest": "...", "probes": [{"kind": "network"}]}`, with the
+SHA-256 of the signed `update.json`. The probe `network` asks for any gateway that
+answers. A failed `check` adds the `reason`, and the next confirmation or approved
+restart removes the file.
+
+What is stored on the data partitions must stay usable for the version before, until
+the new one is confirmed. Arca holds its migrations back for that. The helper's own
+record, `/var/lib/arca-os2/update-history.json`, only ever gains fields.
+
+### Update keys
+
+An image trusts the keys in `/usr/lib/arca-os2/update-keys`, two in normal use. A
+release signed by either is valid.
+
+- The **release key** signs releases.
+- The **offline key** signs nothing until the release key is lost or stolen.
+
+`build.sh --retire-ed25519-pub OLD.pem` makes a release that withdraws a key. The
+withdrawal counts from the moment that release is confirmed, and it stays when the
+machine later returns to an image that still holds the old key. A machine never drops
+its last key.
+
+The owner makes the real keys once, before the first image, because an image installed
+from USB trusts only the keys that were built into it:
+
+1. Start a computer from a live system without a network, and make both keys there.
+   `openssl` asks for a passphrase; use a different one for each.
+
+   ```sh
+   umask 077
+   for name in release offline; do
+       openssl genpkey -algorithm ed25519 -aes-256-cbc -out "$name.pem"
+       openssl pkey -in "$name.pem" -pubout -out "$name.pub.pem"
+   done
+   ```
+
+2. Copy `offline.pem` to two storage devices, and keep them in two places that one
+   fire or one thief cannot reach together. Keep its passphrase in neither. Nothing
+   else has a copy: no CI, no password manager that syncs, no server.
+3. Test every copy before relying on it: sign a file and check it with the public key.
+
+   ```sh
+   openssl pkeyutl -sign -rawin -inkey offline.pem -in note -out note.sig
+   openssl pkeyutl -verify -rawin -pubin -inkey offline.pub.pem -in note -sigfile note.sig
+   ```
+
+4. Keep `release.pem` where releases are signed, readable only for the person who
+   signs. It never goes into a repository.
+5. Give both public files to every build. `ca.info` in the build output names the
+   SHA-256 of each; compare them with the originals.
+6. Once a year, repeat step 3 for both copies of the offline key.
+
+When the release key is lost or stolen, make a new one, build a release with the new
+key, the same offline key and `--retire-ed25519-pub` for the old one, and sign it with
+the offline key. When the offline key is lost, do the same the other way round, signed
+with the release key. Keep that release the newest of its channel until every machine
+runs it: a machine that skipped it does not know the new key. If both keys are lost,
+no installed machine can be updated remotely again.
+
+A machine that was off during such a change, or that later returned to a version from
+before it, trusts only the old keys and cannot check the newest release. The bridging
+release, which is signed with a key it knows and brings the new one, therefore stays at
+a fixed address: `ORIGIN-CHANNEL-bridge/` holds its `update.json` and signature. Arca
+looks there when it does not know the key of the channel's newest release, and offers
+the bridge first. `release-assets.sh` prints the command that puts it there. Replace it
+only with the next change of a key, and never delete the files of a bridging release.
+
+A machine that missed two such changes can know neither key of the last bridge, and Arca
+then reports the error kind `signature`. Put the older bridging release on a web server
+that the machine reaches: `update.json` and `update.json.sig` in `ORIGIN-CHANNEL/`, and
+all its files in `ORIGIN-VERSION/`. In Arca, approve the step `follow` with that server
+as the source, then stage and restart as usual, and follow the default source again
+after the confirmation.
+
+These keys are not the Secure Boot keys, and those matter as much. The build signs the
+boot image, its PCR policy and `/usr` with the key `DB-1-R1` of the CA. The firmware
+accepts a boot image only with a certificate it holds, and the TPM opens the data
+volumes only for the key they were sealed for, which is the one of the first image.
+
+- **Never lose the private key `DB-1-R1`** (`certs/secureboot-DB-1-R1.key`) of the CA
+  that built the first image. The certificates of the CA are not enough. Keep copies of
+  it like those of the offline key. Without it no installed machine with a TPM can be
+  updated remotely again.
+- **`DB-2-R1` is no replacement yet.** The firmware accepts it, but the TPM of an
+  installed machine does not, and `stage` refuses such a release. First a release signed
+  with `DB-1-R1` has to enrol `DB-2-R1` on every machine, as a second TPM entry of each
+  volume that is bound to the PCR 7 value the new certificate will cause, and to bring
+  a helper that accepts the new signer. No build does this today. The TPM side was only
+  tried with a software TPM.
+
+`loader.conf` sets no `default`. systemd-boot 257 never matches a `default`
+pattern against an entry that has tries left, so with one the old version would
+start again after every update. `stage` also removes that line from an ESP that
+still has it.
+
+Arca finds a release at `SOURCE/ORIGIN-CHANNEL/update.json`, with the signature
+beside it, and its files in `SOURCE/ORIGIN-VERSION/`. The slashes of the origin
+are dashes there, such as `arca-os2-tpm2-required-stable`. The default source is
+this repository's release downloads. `release-assets.sh TREE VERSION
+testing|stable OUT` lays out a published version in this way and prints the
+upload commands. It uploads nothing. An image without the Arca release that
+reads this feed has the root step but looks for nothing.
+
+Images built before `os-update` existed cannot take a remote update. They have no
+root step that Arca may run, `/usr` is read-only and signed, and their
+`loader.conf` keeps a new version from starting. Such a machine needs the
+[rescue media](#rescue-media) once.
 
 Run `scripts/arca-os2/test/validate-os2.sh` locally and in the builder. As
 root it also syntax-checks the perimeter with `nft -c` and exercises it in
 throwaway network namespaces with `perimeter-netns.sh`. For
 the boot rehearsal, build versions A and B with `--rehearsal` and a greater
 version C with `--rehearsal-fail`, all using the test CA. Run
-`scripts/arca-os2/vm-test.sh A B C OVMF_CODE.secboot.fd OVMF_VARS.fd` with
-matching OVMF images, QEMU, swtpm, usable KVM and nested virtualization. The
-script uses a sparse disposable 40 GiB disk by default. It requires the
-first boot and B to unlock the TPM volumes, a Firecracker jailer guest to reach
-init on the engine volume, B to be blessed, and C to fail three times before
-B boots again. The harness reports only test checkpoints from the serial log.
+`scripts/arca-os2/vm-test.sh A B C OVMF_CODE.secboot.fd OVMF_VARS.fd UPDATE_KEY.pem`
+with matching OVMF images, QEMU, swtpm, usable KVM and nested virtualization.
+`UPDATE_KEY.pem` is one of the two test Ed25519 keys the three builds trust. The
+script uses a sparse disposable 40 GiB disk by default and a second NVMe disk. It requires
+both storage pools, and each version to unlock the TPM volumes. Images built with
+`no-tpm2-opt-in` run without a TPM and must report unencrypted volumes instead. It also
+requires a Firecracker jailer guest to reach init on the engine
+volume. The updates run as the `arca` user through `os-update`. A bad signature, a
+wrong digest, an older version, a cut stream and a second update at once must be
+refused without a change to the disk.
+
+C is staged and then B in its place, without a restart in between. A plain restart must
+start A again. B is then approved, confirmed, rolled back to A and staged again. Before B
+starts for the second time, one health check of A is made to fail, and B must be
+confirmed with the same fault. C fails in two rounds of three tries, each in another way,
+and B must run again after each round:
+
+| Round | Try 1 | Try 2 | Try 3 |
+| --- | --- | --- | --- |
+| 1 | The kernel panics. | A file system does not mount, so the start ends in emergency mode. | The network card does not come up. |
+| 2 | Arca does not answer. | The start never finishes. | No paired machine connects. |
+
+At every boot the owner's files and the data partitions must be what they were.
+The harness reports only test checkpoints from the serial log.
+
+Run `python3 scripts/arca-os2/vm-install.py IMAGE_DIR OVMF_CODE_4M.fd OVMF_VARS_4M.fd NEW_VM_DIR`
+with a bare-metal build that uses both opt-in profiles. It writes the image onto a used
+drive of a VM without a TPM, seeds a static address and a used data drive, and checks
+the node from inside and over the wire: first boot, a hard power-off, a boot without
+the data drive and its return. Two SATA disks and a USB stick must come out
+unchanged. `--installer` installs from a USB medium with `arca-installer`
+instead and unplugs it when asked. The image itself is not modified.
 
 For authorized production work later, supply `--ca prod --prod-fingerprints
 FILE` with an independently trusted pin file. The injector runs from a

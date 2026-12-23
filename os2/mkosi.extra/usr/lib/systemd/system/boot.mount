@@ -1,11 +1,14 @@
 [Unit]
 Description=Arca OS EFI System Partition
+Wants=arca-os2-esp-check.service
+After=arca-os2-esp-check.service
 
 [Mount]
 What=/dev/arca-os2-esp
 Where=/boot
 Type=vfat
-Options=umask=0077,nosuid,nodev,noexec
+# With dirsync a renamed boot image gets its new name before the old one goes, so a power cut cannot lose it.
+Options=umask=0077,nosuid,nodev,noexec,dirsync
 
 [Install]
 RequiredBy=local-fs.target

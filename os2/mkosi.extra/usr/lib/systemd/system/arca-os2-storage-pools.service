@@ -1,0 +1,14 @@
+[Unit]
+Description=Prepare and activate the Arca OS storage pools
+After=arca-os2-seed.service systemd-tmpfiles-setup.service systemd-modules-load.service
+Before=arca.service arca-security-profile.service arca-boot-ok.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/arca-os2/storage-pools
+TimeoutStartSec=8min
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

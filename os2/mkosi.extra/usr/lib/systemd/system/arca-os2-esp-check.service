@@ -1,0 +1,16 @@
+[Unit]
+Description=Check the EFI System Partition before it is opened
+DefaultDependencies=no
+Wants=dev-arca\x2dos2\x2desp.device
+# The copy for the trial of a repair is on the root volume.
+After=dev-arca\x2dos2\x2desp.device systemd-remount-fs.service
+Before=boot.mount
+
+[Service]
+Type=oneshot
+# A damaged partition may still start this machine, so nothing here stops the start.
+ExecStart=-/usr/lib/arca-os2/os-update check-boot
+# It gives up by itself after four minutes, enough to read the partition on a slow disk. Then nothing of it is left, so that
+# /boot can be mounted.
+TimeoutStartSec=5min
+PrivateMounts=yes
