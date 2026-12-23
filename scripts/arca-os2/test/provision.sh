@@ -111,10 +111,10 @@ cp -r "\$definitions" "$tmp/definitions"
 last=\$(ls -d "\$definitions"/*.conf | wc -l)
 [ ! -e "$tmp/repart-last" ] || last=\$(cat "$tmp/repart-last")
 for n in \$(seq 5 "\$last"); do echo "$tmp/part\$n \$n" >>"$tmp/layout"; : >"$tmp/part\$n"; done
-# The pool partition keeps the old bytes of a drive without TRIM; a LUKS header may take its first 16 MiB.
+# The pool partition keeps the old bytes of a drive without TRIM.
 if [ "\$last" -ge 11 ]; then
     truncate -s 24M "$tmp/part11"
-    for mib in 2 16 20 23; do printf old | dd of="$tmp/part11" bs=1M seek=\$mib conv=notrunc status=none; done
+    for mib in 2 6 16 20 23; do printf old | dd of="$tmp/part11" bs=1M seek=\$mib conv=notrunc status=none; done
 fi
 EOF
 # Model a failed read even when the fixture runs with privileged filesystem access.
@@ -181,8 +181,15 @@ case "\$1 \$2" in "--getsize64 $tmp/target") cat "$tmp/target-size" ;; "--getsiz
 EOF
 printf '%s\n' '#!/bin/sh' "cat \"$tmp/target-signature\"" >"$stub/wipefs"
 printf '%s\n' '#!/bin/sh' "echo \"modprobe \$*\" >>\"$tmp/mounts\"" >"$stub/modprobe"
-# Only a disk with sealed volumes, which already have their recovery keys, is LUKS.
-printf '%s\n' '#!/bin/sh' "[ -e \"$tmp/sealed\" ] || exit 1" "echo '{\"type\": \"systemd-recovery\"}'" >"$stub/cryptsetup"
+# Only a disk with sealed volumes, which already have their recovery keys, is LUKS, or a pool partition with a data offset.
+cat >"$stub/cryptsetup" <<EOF
+#!/bin/sh
+case "\$*" in
+    "isLuks $tmp/part11") [ -e "$tmp/pool-offset" ] ;;
+    "luksDump $tmp/part11") printf 'Data segments:\\n  0: crypt\\n\\toffset: %s\\n' "\$(cat "$tmp/pool-offset")" ;;
+    *) [ -e "$tmp/sealed" ] || exit 1; echo '{"type": "systemd-recovery"}' ;;
+esac
+EOF
 printf '%s\n' '#!/bin/sh' "[ \"\$1\" = attach ] && echo \"\$2 \$3\" >>\"$tmp/opened\"" >"$stub/systemd-cryptsetup"
 cat >"$stub/dmsetup" <<EOF
 #!/bin/sh
@@ -245,11 +252,23 @@ run 1 2 3 4
 provision
 [[ -e $tmp/run/arca-os2/first-boot && $(cat "$tmp/calls") == repart ]]
 [[ $(cat "$tmp/repart-umask") == 0022 ]]
-# What the drive held before must not look like data in the new pool partition, and its LUKS header must stay.
-[[ $(head -c 16M "$tmp/part11" | tr -d '\0') == old && $(tail -c 8M "$tmp/part11" | tr -d '\0' | wc -c) == 0 ]]
+# What the drive held before must not look like data in the new pool partition.
+[[ $(tr -d '\0' <"$tmp/part11" | wc -c) == 0 ]]
 grep -Fxq 'profile=no-tpm2-opt-in' "$tmp/run/arca-os2/posture"
 grep -Fxq 'tpm2_present=true' "$tmp/run/arca-os2/posture"
-rm "$tmp/lib/encryption-profile"
+# With encryption the LUKS header and the first MiB of the data, which marks an unused pool, must stay. Here the data
+# starts at 5.5 MiB.
+run 1 2 3 4
+echo '5767168 [bytes]' >"$tmp/pool-offset"
+provision
+[[ -e $tmp/run/arca-os2/first-boot && $(head -c 7M "$tmp/part11" | tr -d '\0') == oldold ]]
+[[ $(tail -c 17M "$tmp/part11" | tr -d '\0' | wc -c) == 0 ]]
+run 1 2 3 4
+echo 'unknown' >"$tmp/pool-offset"
+provision
+grep -Fq 'could not clear the storage pool partition' "$tmp/log"
+closed 'unknown data offset'
+rm "$tmp/pool-offset" "$tmp/lib/encryption-profile"
 # A failed listing, an unexpected layout or a failed provisioning keeps the window closed.
 run 1 2 3 4
 touch "$tmp/lsblk-fails"

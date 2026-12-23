@@ -48,7 +48,7 @@ node() {
     for name in storage-pools drives; do
         sed -E -e "s,/dev/(disk|mapper|console|tty0),$dev/\1,g; s,/run/arca-os,$tmp/run/arca-os,g" \
             -e "s|/var/lib/arca-os2|$tmp/state|g; s|/etc/arca-os|$tmp/etc|g; s|=/usr/lib/arca-os2|=$lib|" \
-            -e "s,/usr/lib/systemd/systemd-cryptsetup,systemd-cryptsetup,; s,\[ -b ,[ -e ,g; s,/usr/lib/os-release,$tmp/os-release,; s,/sys/firmware/efi/efivars,$tmp/efivars,; s/header=16777216/header=1048576/" \
+            -e "s,/usr/lib/systemd/systemd-cryptsetup,systemd-cryptsetup,; s,\[ -b ,[ -e ,g; s,/usr/lib/os-release,$tmp/os-release,; s,/sys/firmware/efi/efivars,$tmp/efivars," \
             "$lib/$name" >"$tmp/lib/$name"
     done
     # Every storage-pools process reads this file first, so these are exactly the processes a simulated power loss ends.
@@ -131,8 +131,18 @@ def vg_on(device):
     return [(x or b"-").decode() for x in marker.groups()] if marker else None
 
 def write_vg(device, *marker):
-    with open(os.path.realpath(device), "r+b") as f:
-        f.write(" ".join(["LVM2", *map(str, marker), ""]).encode().ljust(200, b"\0"))
+    label = " ".join(["LVM2", *map(str, marker), ""]).encode().ljust(200, b"\0")
+    if device in world["maps"]:
+        with open(world["maps"][device], "r+b") as f:
+            f.seek(HEADER)
+            f.write(crypt(label))
+    with open(device, "r+b") as f:
+        f.write(label)
+
+# An opened volume is a file of its own, unlike its partition: other bytes, behind a header that ends within a MiB.
+HEADER = int(os.environ["HEADER"])
+def crypt(data):
+    return data.translate(bytes(n ^ 0x5a for n in range(256)))
 
 # What LVM 2.03.31 took from storage-pools in a VM. It refuses other options, some that its help text lists, so try a
 # new one against the real LVM before it goes in here.
@@ -167,17 +177,23 @@ elif tool == "systemd-repart":
         del parts[old]
     subprocess.run(["cp", "--sparse=always", root.parent / "used", drive], check=True)
     part = drive + "p1"
-    # Without TRIM only the MiB that repart copies is new.
-    Path(part).write_bytes(b"\0" * (1 << 20) + (b"old!" if world.get("no-trim") else b"\0" * 4) * (3 << 18))
+    # Without TRIM only the header and the MiB that repart copies are new.
+    luks = "Encrypt=off" not in text
+    mark = b"\0" * (1 << 20)
+    Path(part).write_bytes((b"LUKS".ljust(HEADER, b"\0") + crypt(mark) if luks else mark) + (b"old!" if world.get("no-trim") else b"\0" * 4) * (3 << 18))
     parts[part] = {"drive": drive, "n": 1, "label": "arca-pool1", "uuid": re.search(r"^UUID=(.*)", text, re.M)[1],
-                   "luks": "Encrypt=off" not in text}
+                   "luks": luks}
     save()
     with open(root / "erased", "a") as log:
         log.write(drive + "\n")
     crash("after-repart")
 elif tool == "cryptsetup":
     if args[0] == "isLuks":
-        sys.exit(not parts[args[1]].get("luks"))
+        sys.exit(not parts.get(args[1], {}).get("luks"))
+    if args[:1] == ["luksDump"] and len(args) == 2:
+        print(f"LUKS header information\nKeyslots area:\t16744448 [bytes]\n\nData segments:\n  0: crypt\n\toffset: {HEADER} [bytes]\n"
+              "\tlength: (whole device)\n\nKeyslots:\n  1: luks2\n\tArea offset:32768 [bytes]\n\tArea length:258048 [bytes]")
+        sys.exit()
     print('{"tokens":{"0":{"type":"systemd-tpm2"}}}')
 elif tool == "count-sync":
     world["syncs"] = world.get("syncs", 0) + 1
@@ -187,7 +203,7 @@ elif tool == "systemd-cryptsetup":
     if world.get("sealed") == args[2]:
         sys.exit(1)
     mapper = f"{dev}/mapper/{args[1]}"
-    os.symlink(args[2], mapper)
+    Path(mapper).write_bytes(crypt(Path(args[2]).read_bytes()[HEADER:]))
     world["maps"][mapper] = args[2]
     save()
 elif tool == "systemd-cryptenroll":
@@ -283,9 +299,10 @@ printf '#!/bin/sh\n[ ! -e "$WORLD/count-syncs" ] || exec count-sync\n' >"$stub/s
 printf '#!/bin/sh\necho 1 2 3\n' >"$stub/seq"
 printf '#!/bin/sh\n[ ! -e "$WORLD/late.json" ] || mv "$WORLD/late.json" "$WORLD/world.json"\n' >"$stub/sleep"
 chmod +x "$stub"/*
+export HEADER=1572864
 
 world() { python3 -IS - "$tmp/world.json" "$1" <<'PY'
-import json, sys
+import json, os, sys
 from pathlib import Path
 path = Path(sys.argv[1])
 world = json.loads(path.read_text())
@@ -298,6 +315,10 @@ def label(device, **changes):
         fields = dict(zip(("vg", "id", "volumes", "pv", "tag"), f.read(200).split(b"\0")[0].decode().split()[1:]))
         f.seek(0)
         f.write(" ".join(["LVM2", *(fields | changes).values(), ""]).encode().ljust(200, b"\0"))
+def encrypted(device):
+    "What the initrd leaves of an encrypted pool partition: a header, the encrypted mark and zeros."
+    parts[device]["luks"] = True
+    Path(device).write_bytes(b"LUKS".ljust(int(os.environ["HEADER"]), b"\0") + b"\x5a" * (1 << 20) + b"\0" * (3 << 20))
 def ext4(device):
     import subprocess
     subprocess.run(["mke2fs", "-qF", "-t", "ext4", device], check=True, stderr=-3)
@@ -332,7 +353,8 @@ fresh() {
     printf '{"drives":{},"parts":{},"maps":{},"active":{}}' >"$tmp/world.json"
     world "
 drives.update({'$system': {'serial': 'SYSTEM001'}, '$data': {'serial': 'DATA0001'}, '$spare': {'serial': 'SPARE001'}})
-parts['${system}p11'] = {'drive': '$system', 'n': 11, 'label': 'arca-pool0', 'uuid': '11111111-2222-4333-8444-555555555555', 'luks': '${1:-}' != ''}"
+parts['${system}p11'] = {'drive': '$system', 'n': 11, 'label': 'arca-pool0', 'uuid': '11111111-2222-4333-8444-555555555555'}
+if '${1:-}' == 'luks2-tpm2': encrypted('${system}p11')"
 }
 reboot() {
     rm -f "$dev/mapper/"*
@@ -403,7 +425,7 @@ finished() {
 
 # Power loss at any step ends in a working pool after exactly one erase, and no consent is left.
 interrupted() {
-    fresh
+    fresh "${3:-none-opt-in}"
     [[ -z $2 ]] || cp "$top/used" "$data"
     seed data=DATA0001 $2
     power_loss "$1"
@@ -451,17 +473,18 @@ taken() {
 }
 # A pool that was whole before its record said so is kept with what it holds by then; the system pool likewise.
 whole() {
-    local before
+    local before skip=201
+    [[ ${1:-} != luks2-tpm2 ]] || skip=$((HEADER + 201))
     fresh "$@"
     seed data=DATA0001
     power_loss 'lvcreate vg_nvme1'
     reboot
     printf 'customer volumes' | dd of="${data}p1" bs=1 seek=2000000 conv=notrunc status=none
-    before=$(tail -qc +201 "$data"* | sha256sum)
+    before=$(tail -qc +$skip "$data"* | sha256sum)
     for _ in 1 2; do
         start
         expect "$good0 and $good1"
-        [[ $(tail -qc +201 "$data"* | sha256sum) == "$before" ]]
+        [[ $(tail -qc +$skip "$data"* | sha256sum) == "$before" ]]
         no_creation
         reboot
     done
@@ -469,10 +492,10 @@ whole() {
     power_loss 'lvcreate vg_nvme0'
     reboot
     printf 'customer volumes' | dd of="${system}p11" bs=1 seek=2000000 conv=notrunc status=none
-    before=$(tail -qc +201 "$system"* | sha256sum)
+    before=$(tail -qc +$skip "$system"* | sha256sum)
     start
     expect "$good0"
-    [[ $(tail -qc +201 "$system"* | sha256sum) == "$before" ]]
+    [[ $(tail -qc +$skip "$system"* | sha256sum) == "$before" ]]
     no_creation
 }
 # The system pool has no consent at all: other content is refused at every boot.
@@ -495,7 +518,7 @@ system_inside() {
 # On a drive without TRIM a new partition still shows old bytes. They are cleared once, right after the erase, so that
 # later ones count as data. Only a power loss between the two leaves a partition that needs the consent again.
 leftovers() {
-    fresh
+    fresh "${2:-none-opt-in}"
     cp "$top/used" "$data"
     world 'world["no-trim"] = True'
     seed data=DATA0001 erase=DATA0001
@@ -690,6 +713,7 @@ lose_system() {
     rm -r "$tmp/state/storage"
     truncate -s 0 "${system}p11"
     truncate -s 4M "${system}p11"
+    world 'if parts[system + "p11"].get("luks"): encrypted(system + "p11")'
 }
 kept() {
     local before
@@ -831,6 +855,7 @@ groups() {
         'half lvcreate vg_nvme1' 'late lvcreate vg_nvme1' 'lvcreate vg_nvme1' 'untag vg_nvme1'; do
         aside interrupted "$point" ''
         aside interrupted "$point" erase=DATA0001
+        aside interrupted "${point/nvme1n1p1/arca-pool1}" erase=DATA0001 luks2-tpm2
     done
     # Each record and each change of storage.conf syncs twice: one change comes first, then 4 for pool0 and 7 for
     # pool1, whose new partition is cleared with one more.
@@ -845,6 +870,8 @@ groups() {
     aside whole luks2-tpm2
     aside leftovers ''
     aside leftovers after-repart
+    aside leftovers '' luks2-tpm2
+    aside leftovers after-repart luks2-tpm2
     aside inside <<'CASES'
 |after-repart|holds data this node did not write|ext4(data + "p1")
 |vgcreate vg_nvme1|holds data this node did not write|ext4(data + "p1")
@@ -865,7 +892,8 @@ CASES
 |after-repart|holds data this node did not write|Path(data + "p1").write_bytes(b"\0" * 4096 + b"x" + b"\0" * ((4 << 20) - 4097))
 |after-repart|holds data this node did not write|Path(data + "p1").write_bytes(b"\0" * ((4 << 20) - 1) + b"x")
 |after-repart|holds data this node did not write|vmfs(data + "p1")
-luks2-tpm2|after-repart|holds data this node did not write|Path(data + "p1").write_bytes(b"x".ljust(4 << 20, b"\0"))
+luks2-tpm2|after-repart|holds data this node did not write|middle(data + "p1", int(os.environ["HEADER"]))
+luks2-tpm2|after-repart|holds data this node did not write|middle(data + "p1", 4 << 20)
 luks2-tpm2|vgcreate vg_nvme1|the pool is not encrypted but the system volumes are|parts[data + "p1"]["luks"] = False
 CASES
     aside system_inside <<'CASES'
@@ -1004,6 +1032,12 @@ fresh
 printf 'x' | dd of="$data" bs=1 seek=67104768 conv=notrunc status=none
 seed data=DATA0001
 refused 'is not blank'
+# So does a mark within the last 16 MiB of a drive so large that no other check reads that place.
+fresh
+truncate -s 1G "$data"
+printf 'x' | dd of="$data" bs=1M seek=1015 conv=notrunc status=none
+seed data=DATA0001
+refused 'is not blank; add erase=DATA0001'
 # In the middle, 64 places are read.
 fresh
 world 'middle(data, 40 << 20)'

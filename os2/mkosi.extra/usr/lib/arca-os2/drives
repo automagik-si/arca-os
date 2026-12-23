@@ -82,16 +82,22 @@ drive_idle() {
         ! printf '%s\n' "$users" | grep -Eqvx '[^ ]+ (disk|part) ?'
 }
 
-# The last MiB of a device and 64 evenly spaced ones, behind the 16 MiB that a LUKS header takes.
+# The last MiB of a device and 64 evenly spaced ones. They start behind the mark of an unused pool, the first MiB of the
+# data. A LUKS header moves that data, and how far depends on the drive: cryptsetup aligns it to what the drive prefers.
 points() {
-    header=16777216
-    size=$(blockdev --getsize64 "$1") && [ "$size" -gt "$header" ] || return 1
+    start=0
+    if cryptsetup isLuks "$1"; then
+        start=$(cryptsetup luksDump "$1" | sed -n 's/^[[:space:]]*offset: \([0-9]*\) \[bytes\]$/\1/p') &&
+            whole_match "$start" '[1-9][0-9]*' || return 1
+    fi
+    first=$(((start + 1048575) / 1048576 + 1))
+    size=$(blockdev --getsize64 "$1") && size=$((size / 1048576)) && [ "$size" -gt "$first" ] || return 1
     point=0
     while [ "$point" -lt 64 ]; do
-        echo $((header / 1048576 + point * ((size - header) / 1048576) / 64))
+        echo $((first + point * (size - first) / 64))
         point=$((point + 1))
     done
-    echo $((size / 1048576 - 1))
+    echo $((size - 1))
 }
 points_blank() {
     offsets=$(points "$1") || return 1
