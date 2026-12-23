@@ -914,8 +914,12 @@ expect_failure 'TPM 2.0 resource manager missing' security_mode no-tpm2-opt-in "
 expect_failure 'cannot read TPM version' security_mode no-tpm2-opt-in dev/tpm0
 expect_failure 'unknown TPM version' security_mode no-tpm2-opt-in sys/class/tpm/tpm0/tpm_version_major=3 dev/tpm0
 expect_failure 'firmware advertises ACPI TPM2 table but no TPM 2.0 kernel device bound; refusing plaintext fallback' \
-    security_mode no-tpm2-opt-in acpi/TPM2
-expect_failure 'firmware advertises ACPI TPM2 table' security_mode no-tpm2-opt-in "$tpm1" dev/tpm0 acpi/TPM2
+    security_mode default acpi/TPM2
+expect_failure 'firmware advertises ACPI TPM2 table' security_mode default "$tpm1" dev/tpm0 acpi/TPM2
+# A TPM 2.0 that is switched off can leave its ACPI table behind.
+[[ $(security_mode no-tpm2-opt-in acpi/TPM2 2>"$tmp/tpm2-off") == 'no-tpm2-opt-in false' ]]
+grep -Fxq 'arca-os2-provision: firmware advertises a TPM 2.0 that is off or does not answer; new volumes stay unencrypted under no-tpm2-opt-in' "$tmp/tpm2-off"
+[[ $(security_mode no-tpm2-opt-in "$tpm1" dev/tpm0 acpi/TPM2) == 'no-tpm2-opt-in false' ]]
 expect_failure 'TPM 1.2 chip has a TPM 2.0 resource manager' security_mode no-tpm2-opt-in "$tpm1" dev/tpmrm0
 expect_failure 'TPM 2.0 resource manager missing' security_mode default
 expect_failure 'TPM 2.0 resource manager missing' security_mode no-tpm2-opt-in "$tpm2" sys/class/tpm/tpm0/pcr-sha256/
@@ -1245,6 +1249,35 @@ printf 'changed\n' >>"$stage/bundle/arca"
 stage_sums
 expect_failure 'arca SHA-256 differs from the pinned x86-64 release' stage_arca
 [[ ! -e $stage/tree ]]
+
+# A guest that cannot run apps is refused: each part it lacks, in the order of the checks, and then none.
+cp /bin/true "$stage/bundle/arca"
+for input in arca-fc-helper arca-fc-agent vmlinux; do cp /bin/true "$stage/bundle/$input"; done
+mke2fs -qF -t ext4 "$stage/bundle/empty.ext4" 1M 2>/dev/null
+guest=$stage/guest
+install -D /bin/true "$guest/usr/local/sbin/arca-fc-agent"
+stage_guest() {
+    rm -f "$stage/bundle/workload.ext4"
+    mke2fs -qF -t ext4 -d "$guest" "$stage/bundle/workload.ext4" 4M 2>/dev/null
+    stage_sums
+    stage_arca
+}
+expect_failure 'vmlinux has no EROFS' stage_guest
+printf 'cannot find valid erofs superblock' >>"$stage/bundle/vmlinux"
+for file in usr/bin/ip usr/bin/dbus-daemon usr/lib/x86_64-linux-gnu/libnss_systemd.so.2; do
+    expect_failure "workload.ext4 has no /$file" stage_guest
+    install -D /bin/true "$guest/$file"
+done
+mkdir -p "$guest/etc/sysctl.d"
+printf 'passwd: files\ngroup: files systemd\n' >"$guest/etc/nsswitch.conf"
+expect_failure 'does not look up passwd in systemd' stage_guest
+printf 'passwd: files systemd\ngroup: files\n' >"$guest/etc/nsswitch.conf"
+expect_failure 'does not look up group in systemd' stage_guest
+printf 'passwd: files systemd\ngroup: files systemd\n' >"$guest/etc/nsswitch.conf"
+expect_failure 'port below 1024' stage_guest
+printf 'net.ipv4.ip_unprivileged_port_start = 0\n' >"$guest/etc/sysctl.d/60-arca-workload.conf"
+# The first step after the checks fails here: this checkout has no arca-witness.
+expect_failure 'arca-witness' stage_guest
 
 # crun is built from a pinned, signed upstream source. A throwaway key, source and curl stand in for upstream.
 grep -qxF '"$here/stage-crun.sh" "$media/mkosi.extra" "$work" "$work/crun-source.tar"' "$here/build.sh"

@@ -39,7 +39,7 @@ This repository contains two image tracks built on **Debian 13 (Trixie)** with *
 
 - **UEFI Secure Boot and TPM 2.0 LUKS2 disk encryption are enforced by default.** On first boot, provisioning refuses to partition or start unless Secure Boot is enforcing and a TPM 2.0 device (`/dev/tpmrm0` with SHA-256 PCR bank) is present.
 - **Explicit build-time opt-in profiles.** For hardware without TPM 2.0 or Secure Boot, Arca OS 2 (`scripts/arca-os2/build.sh`) provides explicit opt-in flags:
-  - `--encryption-profile no-tpm2-opt-in` — allows unencrypted data volumes only when no TPM 2.0 device is present.
+  - `--encryption-profile no-tpm2-opt-in` — allows unencrypted data volumes only when no TPM 2.0 device answers.
   - `--secure-boot-profile no-secure-boot-opt-in` — allows booting without Secure Boot enforcement while still signing the UKI and `dm-verity` `/usr`.
 - **Passkey-enrolled Arca console.** Arca OS 2 boots without a shell login or SSH server; the local console issues a first-passkey setup code and approval URL for node administration.
 

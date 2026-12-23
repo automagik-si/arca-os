@@ -204,16 +204,22 @@ cannot be chosen at boot. Nothing selects the opt-in profile automatically.
 
 - `tpm2` refuses to provision or boot without `/dev/tpmrm0` and the SHA-256
   PCR bank, and refuses any unencrypted data volume.
-- `no-tpm2-opt-in` still seals every volume with TPM 2.0 when the host has
-  a TPM 2.0 device. A TPM without the SHA-256 bank stops provisioning, as in
-  the default profile. Only a host without a TPM 2.0 device gets unencrypted
-  root, state, engine and pool volumes, created from
+- `no-tpm2-opt-in` still seals every volume with TPM 2.0 when a TPM 2.0 device
+  answers on the first start. A TPM without the SHA-256 bank stops
+  provisioning, as in the default profile. Only a host where no TPM 2.0 device
+  answers gets unencrypted root, state, engine and pool volumes, created from
   `repart-no-tpm2.d`, which adds `Encrypt=off` drop-ins to the same layout.
   The initrd maps them with dm-linear under the usual `/dev/mapper` names. A
   disk that mixes encrypted and unencrypted volumes is refused. If a TPM 2.0
   device appears later, unencrypted volumes are refused until the disk is
   reprovisioned and sealed, so leave the TPM off in the firmware of a host
-  installed without one.
+  installed without one. Some firmware still announces a TPM 2.0 that is
+  switched off or does not answer. On the first start this profile then prints
+  a warning and creates unencrypted volumes, while `tpm2` refuses. If that TPM
+  answers on a later start, the host refuses to start and its data stays as it
+  is. Without an unlock hook, a host with sealed volumes also refuses to start
+  while its TPM does not answer. So before the first start, either make sure
+  the TPM works or switch it off in the firmware.
 
 The opt-in profile keeps the signed UKI, the signed dm-verity `/usr`, A/B
 rollback, the locked root account and the absence of SSH, shells and package
@@ -540,8 +546,7 @@ images only. It is root's switch for GPU services, and the site still sets
 `gpuServices` in its `node.json`. A helper without GPU services refuses a file
 with that key and then starts no microVM. So `--nvidia-dir` needs an Arca release
 that has GPU services: the build stops if the helper in the bundle does not know
-the key or reads the CDI specification from another path. Arca v0.148.0 does not
-have them.
+the key or reads the CDI specification from another path.
 
 Every image includes `crun`, the OCI runtime for GPU containers, in version 1.32
 or newer. Older ones have published faults that a hostile image or container can
