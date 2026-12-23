@@ -363,7 +363,7 @@ def write_manifest(name, packages):
 
 write_manifest("good.json", NEEDED | {"apt", "dpkg", "gcc-14-base", "libstdc++6", "dmeventd"})
 write_manifest("missing.json", NEEDED - {"systemd-repart"})
-for package in ("lvm2", "thin-provisioning-tools", "wireguard-tools", "drbd-utils"):
+for package in ("lvm2", "thin-provisioning-tools", "wireguard-tools", "drbd-utils", "libtss2-esys-3.0.2-0t64", "libtss2-rc0t64"):
     write_manifest(f"missing-{package}.json", NEEDED - {package})
 for forbidden in ("incus-osd", "lxc-utils", "docker.io", "containerd", "kubelet", "openssh-server",
                   "python3-minimal", "qemu-system-x86", "gcc-14", "clang-19", "crun"):
@@ -371,7 +371,7 @@ for forbidden in ("incus-osd", "lxc-utils", "docker.io", "containerd", "kubelet"
 PY
 python3 "$here/audit.py" "$tmp/good.json"
 expect_failure 'missing required packages: systemd-repart' python3 "$here/audit.py" "$tmp/missing.json"
-for name in lvm2 thin-provisioning-tools wireguard-tools drbd-utils; do
+for name in lvm2 thin-provisioning-tools wireguard-tools drbd-utils libtss2-esys-3.0.2-0t64 libtss2-rc0t64; do
     expect_failure "missing required packages: $name" python3 "$here/audit.py" "$tmp/missing-$name.json"
 done
 for name in incus-osd lxc-utils docker.io containerd kubelet openssh-server python3-minimal qemu-system-x86 gcc-14 clang-19 crun; do

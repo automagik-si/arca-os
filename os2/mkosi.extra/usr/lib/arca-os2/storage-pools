@@ -205,8 +205,9 @@ partition_drive() {
     empty=require
     [ -z "$consent" ] || empty=force
     if encrypted_host; then
+        # Sealed like the system volumes: without the empty option, a pcrlock.json on this system would add a policy.
         set -- --tpm2-device=auto --tpm2-pcrs=7 --tpm2-public-key=/run/systemd/tpm2-pcr-public-key.pem \
-            --tpm2-public-key-pcrs=11
+            --tpm2-public-key-pcrs=11 --tpm2-pcrlock=
     else
         printf '[Partition]\nEncrypt=off\n' >"$definitions/10-$label.conf.d/60-no-tpm2.conf"
         set --

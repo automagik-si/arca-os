@@ -179,6 +179,10 @@ elif tool == "systemd-repart":
     part = drive + "p1"
     # Without TRIM only the header and the MiB that repart copies are new.
     luks = "Encrypt=off" not in text
+    # Any other sealing would let an update or a policy file of this system lock the owner out of the pool.
+    if [a for a in args if a.startswith("--tpm2")] != luks * ["--tpm2-device=auto", "--tpm2-pcrs=7", "--tpm2-public-key=/run/systemd/tpm2-pcr-public-key.pem",
+                                                             "--tpm2-public-key-pcrs=11", "--tpm2-pcrlock="]:
+        sys.exit("the pool would not be sealed like the system volumes")
     mark = b"\0" * (1 << 20)
     Path(part).write_bytes((b"LUKS".ljust(HEADER, b"\0") + crypt(mark) if luks else mark) + (b"old!" if world.get("no-trim") else b"\0" * 4) * (3 << 18))
     parts[part] = {"drive": drive, "n": 1, "label": "arca-pool1", "uuid": re.search(r"^UUID=(.*)", text, re.M)[1],
