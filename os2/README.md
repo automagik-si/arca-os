@@ -687,7 +687,7 @@ to write a slot. Its source is `incus-osd/cmd/os2-update`. Arca runs it with
 | `status` | Prints the versions, the trial and failure state and the update keys as JSON. |
 | `stage VERSION CHANNEL DIGEST` | Reads a signed release from stdin and writes it to the inactive slot. |
 | `retry VERSION CHANNEL DIGEST` | The same, for a version that failed on this machine. |
-| `reboot VERSION` | Arms the staged version and restarts into it. |
+| `reboot VERSION` | Arms the staged version and restarts into it, or restarts without it for a [repair](#a-damaged-boot-partition). |
 | `rollback VERSION` | Sets the running version aside and restarts into the previous one. |
 | `check` | On trial, waits until the machine is as reachable as before the restart. |
 | `known FAULT` | On trial, says whether the version before had this fault of `boot-ok` too. |
@@ -776,15 +776,21 @@ leaves of an update.
 
 If the repair would lose content, if there is no room for the copy, or after four minutes, it
 leaves the ESP alone, and the machine starts as before. Arca then says what is wrong. Until it
-is solved the machine takes no update, and does not start one that waits, because both can
-delete a boot image whose blocks another one shares. Going back to the version before and
-confirming the one that runs only change names, so they still work.
+is solved the machine takes no update, because that removes a boot image whose blocks another
+one may share. What only changes names still works: starting an update that waits, if its boot
+image is intact, going back to the version before, and confirming the one that runs.
+
+If a power cut left a second name for the boot image of an update that waits, `reboot` restarts
+the machine without that update, because only a start can repair this. It answers "restarted
+without the update to repair the boot partition; send the update again". The update did not fail
+then, and it can be sent again.
 
 A power cut alone does not lead there on a disk that keeps what it has stored. It takes a disk
 that loses or changes data, is full, or reads less than about 10 MB a second, which is too slow
-for the four minutes. Restart once if it was only full. Nothing in Arca can solve the rest yet:
-the boot partition has to be written anew at the machine or its remote console, and the disk
-checked.
+for the four minutes. Each start tries again, so if it was only full, the next start solves it:
+start the update that waits, go back, or restart the machine at its console. Nothing in Arca can
+solve the rest yet: the boot partition has to be written anew at the machine or its remote
+console, and the disk checked.
 
 ### The trial
 

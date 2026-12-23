@@ -76,23 +76,34 @@ func (v *fatVolume) folder(path string, first uint32, depth int) {
 		return
 	}
 
-	long := ""
+	// A long name begins with its last part, which has a mark. The parts count down to 1, and the short name follows with the sum
+	// that is in each of them. Anything else is left of another name.
+	long, part, sum := "", 0, byte(0)
 
 	for ; len(content) >= 32 && content[0] != 0; content = content[32:] {
 		record := content[:32]
 
 		if record[0] != 0xe5 && record[11] == 0x0f {
-			long = longName(record) + long // The last part comes first.
+			number := int(record[0] &^ 0x40)
+
+			switch {
+			case record[0]&0x40 != 0:
+				long, part, sum = longName(record), number, record[13]
+			case number == part-1 && record[13] == sum:
+				long, part = longName(record)+long, number
+			default:
+				part = 0
+			}
 
 			continue
 		}
 
 		name := long
-		if name == "" {
+		if part != 1 || sum != shortSum(record[:11]) {
 			name = strings.TrimSuffix(string(bytes.TrimSpace(record[:8]))+"."+string(bytes.TrimSpace(record[8:11])), ".")
 		}
 
-		long = ""
+		part = 0
 		start := uint32(binary.LittleEndian.Uint16(record[20:]))<<16 | uint32(binary.LittleEndian.Uint16(record[26:]))
 		size := int64(binary.LittleEndian.Uint32(record[28:]))
 
@@ -110,6 +121,17 @@ func (v *fatVolume) folder(path string, first uint32, depth int) {
 		default:
 		}
 	}
+}
+
+// shortSum is the sum of a short name that each part of its long name has.
+func shortSum(name []byte) byte {
+	sum := byte(0)
+	for _, letter := range name {
+		sum = sum>>1 | sum<<7
+		sum += letter
+	}
+
+	return sum
 }
 
 func longName(record []byte) string {
