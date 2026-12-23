@@ -740,6 +740,72 @@ else
     printf '%s\n' 'Synthetic CA test needs efitools; run this suite again in the builder'
 fi
 
+# Plain copies of the signing key stay in memory during a build. A build that was killed leaves one, and the next removes it.
+staging=$tmp/staging
+mkdir -p "$staging/ca/files" "$staging/ca/certs"
+for name in update-E1 secureboot-DB-1-R1; do
+    openssl req -new -x509 -newkey rsa:2048 -noenc -subj "/CN=$name" -keyout "$staging/ca/certs/$name.key" \
+        -out "$staging/ca/files/$name.crt" 2>/dev/null
+done
+for pin in update_ca:update-E1 secureboot_db1:secureboot-DB-1-R1; do
+    hash=$(openssl x509 -in "$staging/ca/files/${pin#*:}.crt" -outform DER | sha256sum | cut -d' ' -f1)
+    printf '%s_sha256=%s\n' "${pin%%:*}" "${hash^^}"
+done >"$staging/ca/FINGERPRINTS"
+sed -n '/^work=/,/"\$media\/mkosi.crt"$/p' "$here/build.sh" >"$staging/lines"
+cat >"$staging/build" <<'EOF'
+set -euo pipefail
+umask 077
+source "$here/common.sh"
+source "$staging/lines"
+key=$(realpath -e "$media/mkosi.key")
+[[ $(stat -f -c %T "$key") == tmpfs && $(stat -c %a "$key") == 600 ]]
+cmp "$key" "$bundle/certs/secureboot-DB-1-R1.key"
+if grep -rl -e '-----BEGIN .*PRIVATE KEY' "$work"; then exit 1; fi
+printf '%s\n' "$keydir" "$work" >"$staging/$name"
+eval "${1:-}"
+EOF
+stage_key() { # NAME [COMMANDS at the end of the build]
+    name=$1 ca=${ca:-test} pin=${pin:-} bundle=${bundle:-} ARCA_TEST_CA_DIR=$staging/ca \
+        bash "$staging/build" "${2:-}"
+}
+left_nothing() {
+    local path
+    while read -r path; do [[ ! -e $path ]] || { printf 'left behind: %s\n' "$path" >&2; exit 1; }; done <"$staging/$1"
+}
+export here repo staging
+ca='' pin=''
+stage_key first >"$staging/log" 2>&1 || { cat "$staging/log" >&2; exit 1; }
+left_nothing first
+# shellcheck disable=SC2016
+if (stage_key killed 'kill -KILL $$') >"$staging/log" 2>&1; then exit 1; fi
+[[ -d $(head -n 1 "$staging/killed") ]]
+# While one build runs, another one removes the copy of the killed build and nothing else.
+export -f stage_key
+# shellcheck disable=SC2016
+stage_key running 'stage_key second; [[ -e $key ]]' >"$staging/log" 2>&1 || { cat "$staging/log" >&2; exit 1; }
+head -n 1 "$staging/killed" >"$staging/killed-key"
+for name in killed-key running second; do left_nothing "$name"; done
+if [[ -s $tmp/trusted ]]; then
+    ca=prod pin=$tmp/trusted bundle=$ARCA_PROD_CA_DIR stage_key production >"$staging/log" 2>&1 || { cat "$staging/log" >&2; exit 1; }
+    left_nothing production
+fi
+python3 -c 'import shutil,sys; shutil.rmtree(sys.argv[1])' "$(tail -n 1 "$staging/killed")"
+
+# An update index is still checked and published after the CA has ended, and only with the right CA.
+mkdir -p "$staging/tree"
+for name in ended strange; do
+    openssl req -new -x509 -newkey rsa:2048 -noenc -subj "/CN=$name" -not_before 20200101000000Z -not_after 20200102000000Z \
+        -keyout "$staging/$name.key" -out "$staging/$name.crt" 2>/dev/null
+done
+echo '{}' >"$staging/tree/index.json"
+openssl smime -text -sign -signer "$staging/ended.crt" -inkey "$staging/ended.key" -in "$staging/tree/index.json" \
+    -out "$staging/tree/index.sjson"
+sed -n '/^verify_meta()/,/^}/p' "$here/publish-build.sh" >"$staging/verify"
+# shellcheck disable=SC2016
+verify_index() { chain=$staging/$1.crt tree=$staging/tree work=$staging bash -euc 'source "$1"; verify_meta index' _ "$staging/verify"; }
+verify_index ended
+expect_failure 'certificate verify error' verify_index strange
+
 openssl genpkey -algorithm ED25519 -out "$tmp/signing.key"
 openssl pkey -in "$tmp/signing.key" -pubout -out "$tmp/signing.pub"
 for file in index update; do

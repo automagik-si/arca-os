@@ -52,7 +52,11 @@ for file in "$ca_dir/FINGERPRINTS" "$ca_dir/certs/$sb_key.key" "$ca_dir"/files/*
 	[ -f "$file" ] && [ ! -L "$file" ] || die "missing or non-regular file: $file"
 done
 
-stage=$(mktemp -d)
+# The stage holds a plain copy of the key, so it stays in memory.
+memory=${TMPDIR:-/tmp}
+[ "$(stat -f -c %T -- "$memory")" = tmpfs ] || memory=/dev/shm
+[ "$(stat -f -c %T -- "$memory")" = tmpfs ] || die "$memory is not in memory, and the key must not be copied to a disk"
+stage=$(mktemp -d -- "$memory/arca-ca.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/files" "$stage/certs"
 cp -- "$ca_dir"/files/* "$stage/files/"

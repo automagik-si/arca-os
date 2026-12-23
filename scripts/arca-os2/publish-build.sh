@@ -144,7 +144,7 @@ import_release() {
 
 verify_meta() {
     local meta=$1
-    openssl smime -verify -text -partial_chain -CAfile "$chain" -in "$tree/$meta.sjson" -out "$work/verified.json"
+    openssl smime -verify -text -no_check_time -partial_chain -CAfile "$chain" -in "$tree/$meta.sjson" -out "$work/verified.json"
     [[ $(jq -Sc . "$work/verified.json") == "$(jq -Sc . "$tree/$meta.json")" ]] ||
         die "$meta.sjson contains different metadata"
 }
