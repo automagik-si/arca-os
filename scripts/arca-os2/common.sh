@@ -33,6 +33,23 @@ PY
 # First sector of the ESP, which is always partition 1 of a seed disk.
 esp_start() { sfdisk --dump "$1" | sed -nE 's/^[^:]*[^0-9]1 : start= *([0-9]+),.*type=C12A7328-.*$/\1/p'; }
 
+# Sets keydir to a new folder in memory for plain copies of a signing key. A build holds the lock of its folder, so one
+# without a lock was left by a build that was killed, and goes now.
+make_keydir() {
+    local base=/dev/shm/arca-os2-keys-$UID old lock
+    [[ $(stat -f -c %T /dev/shm) == tmpfs ]] || die '/dev/shm is not in memory, and the signing key must not be copied to a disk'
+    mkdir -m 0700 "$base" 2>/dev/null || [[ -d $base && ! -L $base && -O $base ]] || die "$base is not a folder of this user"
+    exec {lock}<"$base"
+    flock "$lock"
+    for old in "$base"/*; do
+        [[ ! -d $old ]] || ! flock -n "$old" true || rm -rf -- "$old"
+    done
+    keydir=$(mktemp -d "$base/XXXXXXXX")
+    exec {keydir_lock}<"$keydir"
+    flock -n "$keydir_lock"
+    exec {lock}<&-
+}
+
 valid_version() { [[ $1 =~ ^[0-9]{12}$ ]]; }
 
 # A machine takes only newer versions, so one from the future would keep every real release away from it.

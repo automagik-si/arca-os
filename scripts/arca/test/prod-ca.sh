@@ -8,7 +8,8 @@ for tool in openssl python3 cert-to-efi-sig-list cert-to-efi-hash-list sign-efi-
 done
 
 tmp=$(mktemp -d)
-trap 'chmod -R u+w "$tmp"; rm -rf -- "$tmp"' EXIT
+memory=$(mktemp -d /dev/shm/prod-ca-test.XXXXXXXX)
+trap 'chmod -R u+w "$tmp"; rm -rf -- "$tmp" "$memory"' EXIT
 unset ARCA_PROD_CA_FINGERPRINTS
 scratch=$tmp/checkout
 mkdir -p "$scratch/scripts/arca" "$scratch/incus-osd/certs"
@@ -92,6 +93,78 @@ for var in PK KEK DB DBX; do extract_esl "$ca/files/$var.auth" "$tmp/$var.esl"; 
 [ -s PK.esl ] && [ -s KEK.esl ] && [ -s DB.esl ] && [ -s DBX.esl ] || fail "unexpected EFI variable payloads"
 cmp DBX.esl "$revocations"
 pass 'production tree, permissions, SKIs and EFI variables'
+
+mapfile -t issued < <(find "$ca" -name '*.crt' ! -name 'ms-uefi-*' ! -name 'extra-db-*')
+[ "${#issued[@]}" = 12 ] || fail "expected 12 issued certificates, found ${#issued[@]}"
+for cert in "${issued[@]}"; do
+	[ "$(openssl x509 -in "$cert" -noout -enddate -dateopt iso_8601)" = 'notAfter=2049-12-31 23:59:59Z' ] \
+		|| fail "wrong end date: $cert"
+	[ "$(openssl asn1parse -in "$cert" | grep -c UTCTIME)" = 2 ] || fail "a date is not in the two-digit form: $cert"
+done
+update=$ca/certs/update-E1
+openssl x509 -in "$update.crt" -noout -subject -nameopt utf8 | grep -Fq 'CN=Arca + São / Lab - Update Signing E1'
+openssl pkey -in "$update.key" -noout -text 2>/dev/null | grep -Fq 'NIST CURVE: P-384' || fail 'update signing key type'
+cmp <(openssl pkey -in "$update.key" -pubout) <(openssl x509 -in "$update.crt" -noout -pubkey)
+runs openssl verify -trusted "$ca/files/root-E1.crt" -untrusted "$ca/files/update-E1.crt" "$update.crt"
+echo '{}' > index.json
+openssl smime -text -sign -signer "$update.crt" -inkey "$update.key" -certfile "$ca/files/update-E1.crt" -in index.json -out index.sjson
+runs openssl smime -verify -text -partial_chain -CAfile "$ca/files/update-E1.crt" -in index.sjson
+pass 'every certificate ends on 2049-12-31, and the Update CA has its signing certificate'
+
+key=$ca/certs/secureboot-DB-1-R1.key
+mv "$key" plain.key
+for form in '' -traditional; do
+	openssl pkey -in plain.key -aes-256-cbc -passout pass:fixture $form -out "$key"
+	refused 'secureboot-DB-1-R1.key has a passphrase' "$inject" --check --expect-fingerprints "$pin"
+done
+mv plain.key "$key"
+pass 'a DB-1 key with a passphrase stops with a clear sentence'
+
+# The stage holds a plain copy of the key.
+mkdir "$tmp/spy"
+printf '#!/bin/sh\nstat -f -c %%T "$3" > "%s"\necho "$3" >> "%s"\nexec %s "$@"\n' "$tmp/stage" "$tmp/stage" "$(command -v python3)" > "$tmp/spy/python3"
+chmod +x "$tmp/spy/python3"
+for dir in /var/tmp "$memory"; do
+	runs env TMPDIR="$dir" PATH="$tmp/spy:$PATH" "$inject" --check --expect-fingerprints "$pin"
+	[ "$(head -1 "$tmp/stage")" = tmpfs ] || fail "the key was copied to a disk with TMPDIR=$dir"
+	[ ! -e "$(tail -1 "$tmp/stage")" ] || fail 'the check left its copy of the key'
+done
+[[ $(tail -1 "$tmp/stage") == "$memory"/* ]] || fail 'the check does not use the memory of its caller'
+pass 'the check keeps its copy of the key in memory'
+
+# A CA of the past, and two on either side of the day the warning starts.
+dated_ca() {
+	local dir=$1 from=$2 until=$3
+	sed "s/-not_after \"\$end\"/-not_before $from -not_after $until/" "$provision" > "${provision%.sh}-dated.sh"
+	chmod +x "${provision%.sh}-dated.sh"
+	runs "${provision%.sh}-dated.sh" --ca-dir "$dir" --dbx-esl "$revocations"
+	cp "$dir/FINGERPRINTS" "$dir.pin"
+}
+dated_check() { "$inject" --check --ca-dir "$1" --expect-fingerprints "$1.pin"; }
+warning='WARNING: the certificates of the production CA end'
+dated_ca "$tmp/past" 20200101000000Z 20240131235959Z
+runs dated_check "$tmp/past"
+grep -Fq "${warning}ed on 2024-01-31" "$tmp/output" || fail 'no warning after the end'
+dated_ca "$tmp/soon" 20200101000000Z "$(date -u -d '+729 days' +%Y%m%d%H%M%SZ)"
+runs dated_check "$tmp/soon"
+grep -Fq "$warning on $(date -u -d '+729 days' +%Y-%m-%d)" "$tmp/output" || fail 'no warning two years before the end'
+dated_ca "$tmp/later" 20200101000000Z "$(date -u -d '+733 days' +%Y%m%d%H%M%SZ)"
+runs dated_check "$tmp/later"
+! grep -Fq WARNING "$tmp/output" || fail 'a warning more than two years before the end'
+
+# Every other check stays strict after the end.
+refused 'trusted FINGERPRINTS does not match' "$inject" --check --ca-dir "$tmp/past" --expect-fingerprints "$tmp/soon.pin"
+mv "$tmp/past/certs/secureboot-DB-1-R1.key" plain.key
+cp "$tmp/soon/certs/secureboot-DB-1-R1.key" "$tmp/past/certs/"
+refused 'private key does not match its certificate' dated_check "$tmp/past"
+mv plain.key "$tmp/past/certs/secureboot-DB-1-R1.key"
+# The same key and name from another Root CA. No pin holds the Hotfix CA, so only its chain gives it away.
+printf '%s\n' 'subjectKeyIdentifier = hash' 'basicConstraints = critical, CA:true' > strange.conf
+openssl req -new -key "$tmp/past/certs/cas/hotfix-E1.key" -subj '/CN=Arca OS - Hotfix E1/O=Arca OS' -out strange.csr
+openssl x509 -req -in strange.csr -extfile strange.conf -CA "$tmp/soon/files/root-E1.crt" -CAkey "$tmp/soon/certs/cas/root-E1.key" \
+	-set_serial 7 -not_after 20491231235959Z -out "$tmp/past/files/hotfix-E1.crt" 2>/dev/null
+refused 'verify failed' dated_check "$tmp/past"
+pass 'the end date warns and never stops a build, and every other check stays strict after it'
 
 for cert in "$ca/files/secureboot-DB-1-R1.crt" "$ca/files/secureboot-DB-2-R1.crt" "$ms_2011" "$ms_2023" "$extra"; do
 	openssl x509 -in "$cert" -outform DER -out "$tmp/cert.der"

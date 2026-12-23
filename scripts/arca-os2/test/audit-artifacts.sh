@@ -38,7 +38,9 @@ archive modules modules.zst
 # Sign an EFI fixture that carries both archives, then extract its .initrd as the audit does.
 printf '.text\n.globl efi_main\nefi_main:\nret\n.section .initrd,"a"\n.incbin "combined"\n' | as --64 -o stub.o
 ld -mi386pep --subsystem 10 -e efi_main -o unsigned.efi stub.o
-openssl req -new -x509 -newkey rsa:2048 -nodes -subj /CN=fixture -days 1 -keyout key.pem -out cert.pem 2>/dev/null
+# The certificate of the past shows that sbverify, like firmware, does not mind the date.
+openssl req -new -x509 -newkey rsa:2048 -nodes -subj /CN=fixture -not_before 20200101000000Z -not_after 20200102000000Z \
+    -keyout key.pem -out cert.pem 2>/dev/null
 sbsign --key key.pem --cert cert.pem --output signed.efi unsigned.efi >/dev/null
 sbverify --cert cert.pem signed.efi
 objcopy -O binary --only-section=.initrd signed.efi section

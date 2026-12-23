@@ -89,26 +89,29 @@ out=$(realpath -m "$out")
 
 work=$(make_workdir build)
 trap 'remove_workdir "$work"' EXIT
+make_keydir
+trap 'rm -rf -- "$keydir"; remove_workdir "$work"' EXIT
 export TMPDIR=$work/tmp
 mkdir -p "$TMPDIR" "$work/media" "$work/stage"
 cp -a "$repo/os2/." "$work/media/"
 # Git keeps only the exec bit; the checkout umask must not make image files group-writable.
 chmod -R go-w "$work/media"
 media=$work/media
-checkout=$work/ca-checkout
+checkout=$keydir/ca-checkout
 mkdir -p "$checkout/scripts/arca"
 cp "$repo"/scripts/arca/{inject-prod-ca.sh,inject-test-ca.sh,prod-ca.py} "$checkout/scripts/arca/"
 cp "$repo"/{Makefile,mkosi.conf} "$checkout/"
 if [[ $ca == prod ]]; then
-    "$checkout/scripts/arca/inject-prod-ca.sh" --expect-fingerprints "$pin" >"$work/ca-pins"
+    TMPDIR=$keydir bash "$checkout/scripts/arca/inject-prod-ca.sh" --expect-fingerprints "$pin" >"$work/ca-pins"
     certs=$checkout/incus-osd/certs/files
-    install -m0600 "$checkout/mkosi.key" "$media/mkosi.key"
+    install -m0600 "$checkout/mkosi.key" "$keydir/mkosi.key"
 else
     ca_check "$repo" test ''
     bundle=${ARCA_TEST_CA_DIR:-/srv/arca-test-ca}
     certs=$bundle/files
-    install -m0600 "$bundle/certs/secureboot-DB-1-R1.key" "$media/mkosi.key"
+    install -m0600 "$bundle/certs/secureboot-DB-1-R1.key" "$keydir/mkosi.key"
 fi
+ln -s "$keydir/mkosi.key" "$media/mkosi.key"
 install -m0644 "$certs/secureboot-DB-1-R1.crt" "$media/mkosi.crt"
 install -D -m0644 "$certs/update-E1.crt" "$media/mkosi.extra/usr/lib/arca-os2/update-ca.crt"
 efi=$media/mkosi.extra/boot/loader/keys/auto

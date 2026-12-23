@@ -13,6 +13,8 @@ allow_empty_dbx=false
 extra_db=()
 force=false
 owner=433f8160-9ab6-4407-8e38-12d70e1d54e5
+# The last year that X.509 writes with two digits, which every firmware reads.
+end=20491231235959Z
 
 usage() {
 	cat <<'EOF'
@@ -62,6 +64,8 @@ for tool in openssl python3 cert-to-efi-sig-list sign-efi-sig-list; do
 	command -v "$tool" >/dev/null || die "$tool is not on PATH (EFI tools are provided by efitools)"
 done
 
+[[ $(openssl req -help 2>&1) == *-not_after* ]] || die "OpenSSL 3.4 or newer is required (Debian 13 has it)"
+
 [[ $org != *[[:cntrl:]]* ]] || die "organization contains a control character"
 subject_org=${org//\\/\\\\}
 subject_org=${subject_org//\//\\/}
@@ -100,6 +104,7 @@ subjectKeyIdentifier = hash
 authorityKeyIdentifier = keyid:always
 basicConstraints = critical, CA:false
 keyUsage = critical, digitalSignature
+[v3_plain]
 EOF
 
 issue() {
@@ -108,13 +113,13 @@ issue() {
 	local subject="/CN=$subject_org - $label/O=$subject_org"
 	if [ "$name" = "$issuer" ]; then
 		openssl req -new -x509 -config "$config" -extensions "$extensions" -subj "$subject" \
-			"$digest" -key "$key" -days 3650 -set_serial "0x$serial" -out "$out"
+			"$digest" -key "$key" -not_after "$end" -set_serial "0x$serial" -out "$out"
 	else
 		openssl req -new -config "$config" "$digest" -key "$key" -subj "$subject" -out "$stage/request.csr"
 		issuer_key=$keys/cas/$issuer.key
 		openssl x509 -req -in "$stage/request.csr" -extfile "$config" -extensions "$extensions" \
 			"$digest" -CA "$files/$issuer.crt" -CAkey "$issuer_key" \
-			-days 3650 -set_serial "0x$serial" -out "$out"
+			-not_after "$end" -set_serial "0x$serial" -out "$out"
 	fi
 }
 
@@ -146,6 +151,9 @@ make_ca secureboot-E1 'Secure Boot E1'
 make_ca update-E1 'Update E1'
 make_ca hotfix-E1 'Hotfix E1'
 make_ca support-E1 'Support E1'
+# publish-build.sh signs the update index with this one.
+openssl ecparam -name secp384r1 -genkey -noout -out "$keys/update-E1.key"
+issue update-signing 'Update Signing E1' "$keys/update-E1.key" update-E1 v3_plain -sha384 "$keys/update-E1.crt"
 make_uefi_cert PK-R1 'PK R1' "$files"
 make_uefi_cert KEK-R1 'KEK R1' "$files"
 make_uefi_cert KEK-R2 'KEK R2' "$files"
