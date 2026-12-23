@@ -47,6 +47,28 @@ grep -qxE "update_(offline_)?ed25519_sha256=$signer" "$build/ca.info" ||
 crun_source=ArcaOS_$version.crun-source.tar
 [[ -s $build/$crun_source ]] && grep -Eq "^[0-9a-f]{64}  ${crun_source//./\\.}$" "$build/SHA256SUMS" ||
     die "the build has no $crun_source"
+# A machine is installed once, so nothing is published that the machines in use could not take, start and leave again.
+proof=$build/lifecycle.proof
+profiles="$(sed -n 's/^encryption_profile=//p' "$build/ca.info") $(sed -n 's/^secure_boot_profile=//p' "$build/ca.info")"
+list=$repo/os2/installed-images
+[[ -r $list ]] || die 'cannot read os2/installed-images'
+known=() pair='(tpm2|no-tpm2-opt-in) (required|no-secure-boot-opt-in)'
+while read -r line || [[ $line ]]; do
+    [[ $line && $line != \#* ]] || continue
+    [[ $line =~ ^([0-9]{12}\ $pair\ [0-9a-f]{64}|none\ $pair)$ ]] || die "os2/installed-images has a line that is not valid: $line"
+    read -r installed encryption secure sum <<<"$line"
+    [[ "$encryption $secure" != "$profiles" ]] || known+=("$installed${sum:+ $sum}")
+done <"$list"
+((${#known[@]})) || die "os2/installed-images names no image with the profiles $profiles: add the one that machines are installed with"
+if [[ ${known[*]} == none ]]; then
+    printf 'installed=none\n' >"$proof"
+else
+    [[ -s $proof ]] && grep -qxF "sums=$(sha256sum <"$build/SHA256SUMS" | cut -d' ' -f1)" "$proof" ||
+        die 'the build has no lifecycle.proof of its own: run lifecycle-test.py first'
+    for image in "${known[@]}"; do
+        grep -qxF "upgraded=$image" "$proof" || die "nothing proves that a machine installed with ${image%% *} can take this build and keep its data"
+    done
+fi
 mkdir -p "$tree"
 exec 9>"$tree/.publish.lock"
 flock -n 9 || die 'another publisher owns this tree'
@@ -139,6 +161,7 @@ else
     check_published
 fi
 install -m0644 "$build/$crun_source" "$tree/$version/$crun_source"
+install -m0644 "$proof" "$tree/$version/lifecycle.proof"
 jq -e --arg version "$version" --arg channel "$channel" \
     '.updates | any(.version == $version and (.channels | index($channel)) != null)' "$tree/index.json" >/dev/null
 openssl pkey -in "$edkey" -pubout -out "$work/update.pub"

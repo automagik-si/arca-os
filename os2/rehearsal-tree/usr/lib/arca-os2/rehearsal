@@ -21,13 +21,25 @@ a=$(cat "$fixture/A")
 b=$(cat "$fixture/B")
 c=$(cat "$fixture/C")
 disk=$(cat /run/arca-os2/disk)
-for volume in root arca-state arca-engine; do
-    backing=$(cryptsetup status "$volume" | sed -n 's/^ *device: *//p')
-    [ -b "$backing" ]
-    cryptsetup luksDump --dump-json-metadata "$backing" |
-        grep -Eq '"type"[[:space:]]*:[[:space:]]*"systemd-tpm2"'
-done
-say "TPM_UNLOCK $IMAGE_VERSION"
+# A disk made by an older image has no pools. The host side of the test knows which ones there must be.
+pools=$(jq -r 'if any(.pools[]; has("error")) then error("a pool failed") else [.pools[].vg] | join(" ") end' \
+    /run/arca-os/storage-pools.json)
+say "POOLS $IMAGE_VERSION ${pools:-none}"
+volumes='root arca-state arca-engine'
+for vg in $pools; do volumes="$volumes arca-pool${vg#vg_nvme}"; done
+if [ ! -e /dev/tpmrm0 ]; then
+    grep -qx no-tpm2-opt-in /usr/lib/arca-os2/encryption-profile
+    for volume in $volumes; do grep -qx "volume_$volume=none-opt-in" /run/arca-os2/posture; done
+    say "PLAIN_VOLUMES $IMAGE_VERSION"
+else
+    for volume in $volumes; do
+        backing=$(cryptsetup status "$volume" | sed -n 's/^ *device: *//p')
+        [ -b "$backing" ]
+        cryptsetup luksDump --dump-json-metadata "$backing" |
+            grep -Eq '"type"[[:space:]]*:[[:space:]]*"systemd-tpm2"'
+    done
+    say "TPM_UNLOCK $IMAGE_VERSION"
+fi
 
 # The root step exactly as Arca reaches it: as the arca user, through sudo, with the release on stdin.
 os_update() { runuser -u arca -- sudo -n /usr/lib/arca-os2/os-update "$@"; }
@@ -50,8 +62,9 @@ is() { [ "$(os_update status | jq -r ".$1 // \"\"")" = "$2" ]; }
 
 # Partitions with owner data, and what the running slot and its boot image hold.
 data_partitions() {
-    sfdisk --json "$disk" | jq -c '.partitiontable.partitions[] | select(.node | test("p?(1|8|9|10)$")) | del(.node)'
-    for volume in root arca-state arca-engine; do
+    sfdisk --json "$disk" | jq -c '.partitiontable.partitions[] | select(.node | test("p?(1|8|9|10|11)$")) | del(.node)'
+    [ -e /dev/tpmrm0 ] || return 0
+    for volume in $volumes; do
         cryptsetup luksUUID "$(cryptsetup status "$volume" | sed -n 's/^ *device: *//p')"
     done
 }

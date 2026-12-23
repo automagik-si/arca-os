@@ -4,7 +4,7 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 repo=$(cd "$here/../.." && pwd)
-tmp=$(mktemp -d)
+tmp=$(readlink -f "$(mktemp -d)")
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$tmp"' EXIT
 
 expect_failure() {
@@ -51,7 +51,7 @@ from audit import NEEDED
 os2 = repo / "os2"
 
 def config(path, section):
-    parser = ConfigParser(interpolation=None)
+    parser = ConfigParser(interpolation=None, strict=False)
     parser.read(path)
     return parser[section]
 
@@ -66,30 +66,38 @@ slots = [
     ("root", "root", "8G"),
     ("arca-state", "linux-generic", "64G"),
     ("arca-engine", "linux-generic", "200G"),
+    ("arca-pool0", "linux-generic", "8G"),
 ]
 layout = [config(p, "Partition") for p in sorted((os2 / "repart.d").glob("*.conf"))]
 assert [(p["Label"], p["Type"], p["SizeMinBytes"]) for p in layout] == slots
-assert all(p["SizeMinBytes"] == p["SizeMaxBytes"] for p in layout[:-1])
-assert all(p["Weight"] == ("1000" if p["Type"] == "usr-verity-sig" else "0") for p in layout[:-1])
+assert all(p["SizeMinBytes"] == p["SizeMaxBytes"] for p in layout[:-2])
+assert all(p["Weight"] == ("1000" if p["Type"] == "usr-verity-sig" else "0") for p in layout[:-2])
 assert "SizeMinBytes" not in config(os2 / "mkosi.repart/12-usr-verity-sig.conf", "Partition")
 assert all(p["NoAuto"] == "yes" and "Format" not in p for p in layout[4:7])
-assert all(p["Encrypt"] == "tpm2" for p in layout[-3:])
-assert [p["MountPoint"] for p in layout[-3:]] == [
+assert all(p["Encrypt"] == "tpm2" for p in layout[-4:])
+assert [p["MountPoint"] for p in layout[-4:-1]] == [
     "/:noexec,nodev,nosuid", "/var/lib/arca:noexec,nodev,nosuid",
     "/var/lib/arca-engine:exec,dev,nosuid",
 ]
-engine = layout[-1]
-assert engine["Format"] == "xfs" and engine["Weight"] == engine["PaddingWeight"] == "1000"
+engine, pool0 = layout[-2:]
+pool1 = config(os2 / "mkosi.extra/usr/lib/arca-os2/data-drive.d/10-arca-pool1.conf", "Partition")
+assert engine["Format"] == "xfs" and engine["SizeMaxBytes"] == "1536G" and "PaddingWeight" not in engine
+# Without CopyBlocks, repart would put a file system into an encrypted pool partition.
+for pool in (pool0, pool1):
+    assert pool["CopyBlocks"] == "/run/arca-os2/blank" and pool["Encrypt"] == "tpm2"
+    assert not any(key in pool for key in ("Format", "MountPoint", "SizeMaxBytes"))
+assert (pool1["Label"], pool1["Type"]) == ("arca-pool1", "linux-generic")
 assert config(os2 / "rehearsal.d/40-arca-state.conf.d/10-size.conf", "Partition")["SizeMaxBytes"] == "4G"
-assert config(os2 / "rehearsal.d/50-arca-engine.conf.d/10-size.conf", "Partition")["SizeMinBytes"] == "4G"
+assert config(os2 / "rehearsal.d/50-arca-engine.conf.d/10-size.conf", "Partition")["SizeMaxBytes"] == "4G"
+assert config(os2 / "rehearsal.d/60-arca-pool0.conf.d/10-size.conf", "Partition")["SizeMinBytes"] == "1G"
 provision = (os2 / "initrd-tree/usr/lib/arca-os2/provision").read_text()
 assert "--tpm2-pcrs=7" in provision and "--tpm2-public-key-pcrs=11" in provision
 opt_in = sorted((os2 / "no-tpm2.d").glob("*/*.conf"))
 assert [(p.parent.name, dict(config(p, "Partition"))) for p in opt_in] == [
-    (f"{name}.conf.d", {"encrypt": "off"}) for name in ("30-root", "40-arca-state", "50-arca-engine")
+    (f"{name}.conf.d", {"encrypt": "off"}) for name in ("30-root", "40-arca-state", "50-arca-engine", "60-arca-pool0")
 ]
 assert all((os2 / "repart.d" / p.parent.name.removesuffix(".d")).exists() for p in opt_in)
-assert "--definitions=/usr/lib/arca-os2/repart-no-tpm2.d" in provision
+assert "$tpm2 || definitions=/usr/lib/arca-os2/repart-no-tpm2.d" in provision
 assert 'die "$name is not encrypted and this image requires TPM 2.0 encryption"' in provision
 assert provision.index("! $tpm2 || die") < provision.index('dmsetup create "$name"')
 assert provision.index('[ "$profile" = no-tpm2-opt-in ] || die') < provision.index('dmsetup create "$name"')
@@ -114,6 +122,8 @@ assert provision.index("/usr/lib/arca-os2/secure-boot-mode") < provision.index("
 assert "secure_boot_profile=%s\\nsecure_boot_at_initrd=%s" in provision
 assert provision.index("'1 2 3 4')") < provision.index("if $tpm2") < provision.index('[ -b "$(part 10)" ]') \
     < provision.index(": >/run/arca-os2/first-boot")
+assert provision.index("'1 2 3 4')") < provision.index("        install_from_usb\n") < provision.index("if $tpm2")
+assert "arca-pool" not in provision[provision.index("systemd-cryptsetup attach"):], "pools are opened by the host, not the initrd"
 build = (scripts / "build.sh").read_text()
 assert "enroll=manual\nif [[ $secure == required ]]; then\n    enroll=force\nfi" in build
 assert build.index('cp -a "$repo/os2/." "$work/media/"') < build.index('chmod -R go-w "$work/media"')
@@ -132,6 +142,7 @@ units = os2 / "mkosi.extra/usr/lib/systemd/system"
 preset = (units.parent / "system-preset/00-arca.preset").read_text().splitlines()
 assert {"enable arca-link.service", "enable arca-perimeter.service", "enable arca-security-profile.service",
         "enable arca-os2-seed.service", "enable arca-os2-cloud-seed.service",
+        "enable arca-os2-storage-pools.service",
         "disable nftables.service", "disable drbd.service"} <= set(preset)
 assert config(units / "systemd-networkd.service.d/arca-perimeter.conf", "Unit")["Requires"] == "arca-perimeter.service"
 perimeter = config(units / "arca-perimeter.service", "Unit")
@@ -156,6 +167,21 @@ assert {"arca.service", "arca-link.service", "arca-console.service", "shutdown.t
 assert config(units / cloud_name, "Service")["ExecStart"] == "/usr/lib/arca-os2/apply-cloud-seed"
 assert config(units / cloud_name, "Install")["WantedBy"] == "multi-user.target"
 assert (units / "multi-user.target.wants" / cloud_name).readlink() == Path("..") / cloud_name
+
+# A failed pool must delay Arca at most, never keep it from starting.
+pools_name = "arca-os2-storage-pools.service"
+pools = config(units / pools_name, "Unit")
+arca_unit = config(units / "arca.service", "Unit")
+assert pools_name in arca_unit["Wants"].split() and pools_name in arca_unit["After"].split()
+assert pools_name not in arca_unit.get("Requires", "").split()
+# The health check reads the pool report of this boot, never an unfinished one.
+assert {"arca.service", "arca-boot-ok.service"} <= set(pools["Before"].split()) and "OnFailure" not in pools
+assert {"arca-os2-seed.service", "systemd-tmpfiles-setup.service"} <= set(pools["After"].split())
+assert config(units / pools_name, "Service")["TimeoutStartSec"] == "8min"
+# An upgrade of an older image applies no presets, so /usr itself has to enable the unit.
+assert (units / "multi-user.target.wants" / pools_name).readlink() == Path("..") / pools_name
+assert "L /etc/lvm/lvm.conf - - - - /usr/lib/arca-os2/lvm.conf" in tmpfiles
+assert {"dm_thin_pool", "kvm"} <= set((units.parents[1] / "modules-load.d/arca.conf").read_text().split())
 
 rules = (units.parents[1] / "arca-os2/nftables/perimeter.nft").read_text()
 chain = [line.strip() for line in rules[rules.index("chain input {"):rules.index("chain fabric {")].splitlines()]
@@ -184,7 +210,8 @@ for name in ("arca.service", "arca-boot-ok.service"):
     assert "systemd-user-sessions.service" in config(units / name, "Unit")["After"].split()
 health = config(units / "arca-boot-ok.service", "Unit")
 assert {"/boot", "/var/lib/arca-engine"} == set(health["RequiresMountsFor"].split())
-assert config(units / "arca-boot-ok.service", "Service")["ExecStartPost"] == "/usr/lib/arca-os2/os-update confirm"
+after_health = [line for line in (units / "arca-boot-ok.service").read_text().splitlines() if line.startswith("ExecStartPost=")]
+assert after_health == ["ExecStartPost=/usr/lib/arca-os2/os-update confirm", "ExecStartPost=-/usr/lib/arca-os2/fc-images"]
 # A trial has two minutes for Arca and three for the network and Arca Link, and restarts even if a unit never ends.
 assert config(units / "arca-boot-ok.service", "Service")["TimeoutStartSec"] == "8min"
 deadline = config(units / "arca-boot-deadline.timer", "Timer")
@@ -192,7 +219,11 @@ assert deadline["OnBootSec"] == "15min" and deadline["Unit"] == "arca-boot-fail-
 assert (units / "timers.target.wants/arca-boot-deadline.timer").readlink() == Path("../arca-boot-deadline.timer")
 for key in ("Wants", "After"):
     assert config(units / "boot.mount", "Unit")[key] == "arca-os2-esp-check.service"
-assert config(units / "arca-os2-esp-check.service", "Service")["ExecStart"] == "-/usr/sbin/fsck.fat -a /dev/arca-os2-esp"
+assert "dirsync" in config(units / "boot.mount", "Mount")["Options"].split(",")
+# Not fsck.fat -a: a repair can destroy the boot loader, so the helper tries it on a copy first. It never holds up a start.
+esp_check = config(units / "arca-os2-esp-check.service", "Service")
+assert esp_check["ExecStart"] == "-/usr/lib/arca-os2/os-update check-boot"
+assert esp_check["TimeoutStartSec"] == "5min" and esp_check["PrivateMounts"] == "yes" and "RemainAfterExit" not in esp_check
 assert "boot-complete.target" in health["Before"].split()
 assert config(units / "arca-boot-ok.service", "Install")["WantedBy"] == "multi-user.target"
 # An update keeps /etc, so the link ships in /usr for nodes enabled before WantedBy existed.
@@ -212,7 +243,7 @@ assert [line for line in tmpfiles if line.split()[1] == fc["images"]] == [f"d {f
 fc_unit = units / "arca-fc-images.service"
 assert config(fc_unit, "Unit")["RequiresMountsFor"] == engine_mount
 assert config(fc_unit, "Unit")["Before"] == "arca.service"
-assert config(fc_unit, "Unit")["After"] == "systemd-tmpfiles-setup.service"
+assert config(fc_unit, "Unit")["After"] == "systemd-tmpfiles-setup.service boot.mount"
 assert "User" not in config(fc_unit, "Service") and config(fc_unit, "Service")["RemainAfterExit"] == "yes"
 assert "enable arca-fc-images.service" in preset
 # A disk that hangs must not keep Arca and the health check from starting, so the unit ends and nothing requires it.
@@ -332,7 +363,7 @@ def write_manifest(name, packages):
 
 write_manifest("good.json", NEEDED | {"apt", "dpkg", "gcc-14-base", "libstdc++6", "dmeventd"})
 write_manifest("missing.json", NEEDED - {"systemd-repart"})
-for package in ("lvm2", "thin-provisioning-tools", "wireguard-tools", "drbd-utils"):
+for package in ("lvm2", "thin-provisioning-tools", "wireguard-tools", "drbd-utils", "libtss2-esys-3.0.2-0t64", "libtss2-rc0t64"):
     write_manifest(f"missing-{package}.json", NEEDED - {package})
 for forbidden in ("incus-osd", "lxc-utils", "docker.io", "containerd", "kubelet", "openssh-server",
                   "python3-minimal", "qemu-system-x86", "gcc-14", "clang-19", "crun"):
@@ -340,7 +371,7 @@ for forbidden in ("incus-osd", "lxc-utils", "docker.io", "containerd", "kubelet"
 PY
 python3 "$here/audit.py" "$tmp/good.json"
 expect_failure 'missing required packages: systemd-repart' python3 "$here/audit.py" "$tmp/missing.json"
-for name in lvm2 thin-provisioning-tools wireguard-tools drbd-utils; do
+for name in lvm2 thin-provisioning-tools wireguard-tools drbd-utils libtss2-esys-3.0.2-0t64 libtss2-rc0t64; do
     expect_failure "missing required packages: $name" python3 "$here/audit.py" "$tmp/missing-$name.json"
 done
 for name in incus-osd lxc-utils docker.io containerd kubelet openssh-server python3-minimal qemu-system-x86 gcc-14 clang-19 crun; do
@@ -372,7 +403,7 @@ unit_root=$tmp/unit-root
 mkdir -p "$unit_root/usr/lib/systemd" "$unit_root/etc" "$unit_root/usr/local/bin" "$unit_root/usr/lib/arca-os2"
 cp -a /usr/lib/systemd/system "$unit_root/usr/lib/systemd/"
 cp -a "$repo/os2/"{mkosi.extra,rehearsal-tree}/usr/lib/systemd/system/. "$unit_root/usr/lib/systemd/system/"
-for executable in usr/lib/arca-os2/{boot-ok,os-update,reboot-unblessed,emergency-diag,enrollment-console,link-standalone,rehearsal,rehearsal-break,rehearsal-peer,perimeter,security-profile,apply-seed,apply-cloud-seed,nvidia-init,fc-images} \
+for executable in usr/lib/arca-os2/{boot-ok,os-update,reboot-unblessed,emergency-diag,enrollment-console,link-standalone,rehearsal,rehearsal-break,rehearsal-peer,perimeter,security-profile,apply-seed,apply-cloud-seed,nvidia-init,fc-images,storage-pools} \
     usr/local/bin/arca usr/bin/test usr/sbin/fsck.fat; do
     install -D -m0755 /usr/bin/true "$unit_root/$executable"
 done
@@ -382,13 +413,13 @@ systemd-analyze --root="$unit_root" verify --man=no --generators=no --recursive-
     arca-nvidia-init.service arca-fc-images.service \
     arca-boot-deadline.timer arca-os2-esp-check.service arca-os2-rehearsal-break.service arca-os2-rehearsal-peer.service \
     arca-os2-rehearsal.service arca-perimeter.service arca-security-profile.service arca-os2-seed.service \
-    arca-os2-cloud-seed.service boot.mount var-lib-arca.mount 'var-lib-arca\x2dengine.mount'
+    arca-os2-cloud-seed.service arca-os2-storage-pools.service boot.mount var-lib-arca.mount 'var-lib-arca\x2dengine.mount'
 # The seed runs between the ESP mount and the perimeter and network without an ordering cycle.
 mkdir -p "$unit_root/usr/lib/systemd/system/sysinit.target.wants"
 ln -sf ../arca-os2-seed.service ../arca-perimeter.service "$unit_root/usr/lib/systemd/system/sysinit.target.wants/"
 python3 "$here/test/unit-order.py" "$unit_root" multi-user.target --expect arca-os2-seed.service arca-os2-cloud-seed.service boot.mount \
     arca-os2-esp-check.service systemd-sysusers.service arca-perimeter.service network-pre.target systemd-networkd.service \
-    systemd-tmpfiles-setup.service var-lib-arca.mount arca-nvidia-init.service arca-fc-images.service arca.service arca-link.service arca-console.service
+    systemd-tmpfiles-setup.service var-lib-arca.mount arca-nvidia-init.service arca-fc-images.service arca.service arca-link.service arca-console.service arca-os2-storage-pools.service
 python3 "$here/test/unit-order.py" "$unit_root" emergency.target --expect arca-os2-emergency-diag.service
 
 # Check the initrd transaction with the mount and verity units produced by systemd's generators.
@@ -415,12 +446,13 @@ done
 cp -a "$generated/." "$units/"
 for volume in root usr; do
     grep -Fxq 'JobRunningTimeoutSec=6min' "$units/dev-mapper-$volume.device.d/50-device-timeout.conf"
+    grep -Fxq 'After=arca-os2-provision.service' "$units/dev-mapper-$volume.device.d/arca-os2.conf"
 done
 python3 "$here/test/unit-order.py" "$initrd_root" initrd.target veritysetup.target \
     --expect arca-os2-provision.service systemd-modules-load.service systemd-veritysetup@usr.service sysusr-usr.mount sysroot.mount
 python3 "$here/test/unit-order.py" "$initrd_root" emergency.target --expect arca-os2-emergency-diag.service
 
-for file in lib/arca-os2/boot-message lib/arca-os2/emergency-diag lib/systemd/system/arca-os2-emergency-diag.service; do
+for file in lib/arca-os2/boot-message lib/arca-os2/drives lib/arca-os2/emergency-diag lib/systemd/system/arca-os2-emergency-diag.service; do
     cmp "$repo/os2/initrd-tree/usr/$file" "$repo/os2/mkosi.extra/usr/$file"
 done
 diag=$tmp/emergency-diag
@@ -438,6 +470,10 @@ printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$*" >>"$SYSTEMCTL_CALLS"' 'case "$1" i
 printf '%s\n' '#!/bin/sh' \
     "echo 'arca-os2-provision: unexpected ESP partition'" \
     "echo 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal'" \
+    "echo 'arca-os2-provision: installer target SERIAL01: /dev/nvme0n1 already carries LVM2_member; add erase=SERIAL01 to arca-installer to erase it'" \
+    "echo 'arca-os2-provision: invalid storage.conf: repeated key; nothing was written'" \
+    "echo 'arca-boot-ok: the storage pools were not checked'" \
+    "echo 'arca-boot-ok: this version cannot open the storage pool arca-pool1'" \
     "echo 'PrivateKey=synthetic-fixture'" >"$diag/bin/journalctl"
 chmod +x "$diag/bin/"*
 touch "$diag/tty0" "$diag/ttyS0"
@@ -465,6 +501,12 @@ for tree in initrd-tree mkosi.extra; do
         grep -Fxq 'Arca OS 2 emergency diagnostics' "$output"
         grep -Fxq 'arca-os2-provision: unexpected ESP partition' "$output"
         grep -Fxq 'arca-os2-provision: systemd-repart failed (exit 13); check boot journal' "$output"
+        grep -Fxq 'arca-os2-provision: installer target SERIAL01: /dev/nvme0n1 already carries LVM2_member; add erase=SERIAL01 to arca-installer to erase it' "$output"
+        grep -Fxq 'arca-os2-provision: invalid storage.conf: repeated key; nothing was written' "$output"
+        if [[ $tree == mkosi.extra ]]; then
+            grep -Fxq 'arca-boot-ok: the storage pools were not checked' "$output"
+            grep -Fxq 'arca-boot-ok: this version cannot open the storage pool arca-pool1' "$output"
+        fi
         grep -Fq 'LoaderFixture' "$output"
         if grep -Eq 'synthetic-(fixture|efi-content)|awk: not found' "$output"; then
             printf '%s\n' 'emergency diagnostics replayed sensitive input or used awk' >&2
@@ -533,6 +575,7 @@ case "${0##*/} $*" in
         shift 3
         exec env -u CURL_HOME -u XDG_CONFIG_HOME HOME="$FIXTURE_HOME" "$@" ;;
     'systemctl is-active --quiet arca-fc-images.service') ! broken microvm-files ;;
+    'systemctl is-active --quiet arca-os2-storage-pools.service') ! broken pools ;;
     'os-update check') [ -z "${UNREACHABLE:-}" ] ;;
     'os-update known '*) case " ${KNOWN:-} " in *" $2 "*) ;; *) exit 1 ;; esac ;;
     sleep*) ;;
@@ -542,7 +585,7 @@ FIXTURE
 for name in findmnt xfs_info nft modprobe runuser systemctl os-update sleep; do ln -s fixture "$ok/bin/$name"; done
 chmod +x "$ok/bin/fixture"
 sed -e 's|/proc/cpuinfo|"$CPUINFO_FIXTURE"|' -e 's|/run/arca/arca.sock|"$SOCKET_FIXTURE"|' -e 's|/dev/kvm |/dev/null |g' \
-    -e 's|/usr/lib/arca-os2/os-update|os-update|' \
+    -e 's|/usr/lib/arca-os2/os-update|os-update|' -e "s|/run/arca-os2/|$ok/run/|" \
     "$repo/os2/mkosi.extra/usr/lib/arca-os2/boot-ok" >"$ok/boot-ok"
 cp "$repo/os2/mkosi.extra/usr/lib/arca-os2/boot-message" "$ok/"
 cat >"$ok/server.py" <<'SERVER'
@@ -584,6 +627,8 @@ boot_ok() {
     kill "$(cat "$ok/sock.pid")"
     return "$result"
 }
+# This node has no pools, like a disk made by an older image.
+[[ ! -e $ok/run ]]
 boot_ok notfound
 grep -q '^GET / ' "$ok/requests"
 if grep -Eqi '^DELETE|curlrc-fixture' "$ok/requests"; then
@@ -597,9 +642,10 @@ declare -A faults=(
     [engine-mount]='engine is not mounted as XFS' [engine-exec]='engine requires exec,dev' [engine-nosuid]='engine requires nosuid'
     [engine-geometry]='cannot read XFS geometry' [engine-reflink]='engine requires XFS reflink=1'
     [perimeter]='the Layer 1 perimeter is not loaded' [kvm]='KVM is advertised but /dev/null is unavailable to arca'
-    [microvm-files]='the microVM boot files do not match this image' [helper]='Firecracker helper self-test failed'
+    [microvm-files]='the microVM boot files do not match this image' [pools]='the storage pools were not checked' [helper]='Firecracker helper self-test failed'
     [helper-answer]='unexpected Firecracker helper self-test response')
-[[ $(grep -o "fault [a-z-]* '[^']*'" "$ok/boot-ok" | wc -l) == "${#faults[@]}" ]]
+# The two pools have their own cases below. os-update drops a name that is not made of letters and hyphens.
+[[ $(grep -oE "fault [a-z][a-z-]{0,31} '[^']*'" "$ok/boot-ok" | wc -l) == "$((${#faults[@]} + 2))" ]]
 for fault in "${!faults[@]}"; do
     BROKEN=$fault expect_failure "${faults[$fault]}" boot_ok notfound
     BROKEN=$fault KNOWN="${!faults[*]}" boot_ok notfound >"$tmp/known" 2>&1
@@ -612,6 +658,19 @@ done
 [[ $(BROKEN='engine-exec engine-nosuid helper' boot_ok truncated faults | tr '\n' ' ') == 'engine-exec engine-nosuid helper ' ]]
 # Arca's socket is the way to the next update, so it is never excused.
 KNOWN="${!faults[*]} arca socket" expect_failure 'Arca socket did not answer' boot_ok truncated
+# storage-pools.sh covers when a pool is marked; one that merely has an error does not fail the check.
+for pool in pool0 pool1; do
+    [[ $pool == pool0 ]] && name=system-pool || name=data-pool
+    mkdir -p "$ok/run/pools/$pool"
+    touch "$ok/run/pools/$pool/error"
+    boot_ok notfound
+    touch "$ok/run/pools/$pool/regression"
+    expect_failure "this version cannot open the storage pool arca-$pool" boot_ok notfound
+    KNOWN="${!faults[*]}" expect_failure "this version cannot open the storage pool arca-$pool" boot_ok notfound
+    KNOWN=$name boot_ok notfound >/dev/null 2>&1
+    [[ $(boot_ok notfound faults) == "$name" ]]
+    rm "$ok/run/pools/$pool/regression"
+done
 
 mkdir "$tmp/bin"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$BOOT_STATUS"; exit "${BOOT_STATUS_EXIT:-0}"' >"$tmp/bin/bless-boot"
@@ -769,6 +828,9 @@ jq -n --arg sha256 "$(printf part | sha256sum | cut -d' ' -f1)" '{version: "2026
 expect_failure 'publish and sign the version first' "$here/release-assets.sh" "$tmp/release" 202601010001 testing "$tmp/assets"
 "$here/sign-metadata.sh" "$tmp/signing.key" "$tmp/signing.pub" "$release/update.json"
 expect_failure 'not in the stable channel' "$here/release-assets.sh" "$tmp/release" 202601010001 stable "$tmp/assets"
+expect_failure 'nothing proves that installed machines can take this version' \
+    "$here/release-assets.sh" "$tmp/release" 202601010001 testing "$tmp/assets"
+echo proof >"$release/lifecycle.proof"
 expect_failure 'the tree has no ArcaOS_202601010001.crun-source.tar' \
     "$here/release-assets.sh" "$tmp/release" 202601010001 testing "$tmp/assets"
 [[ ! -e $tmp/assets ]]
@@ -974,15 +1036,54 @@ publish_build() {
     echo source >"$publish/build/ArcaOS_202601010001.crun-source.tar"
     (cd "$publish/build" && sha256sum ca.info ArcaOS_*.crun-source.tar >SHA256SUMS)
 }
-publish() { ARCA_TEST_CA_DIR=$publish/ca "$here/publish-build.sh" "$publish/build" "$publish/$1" testing "$tmp/signing.key"; }
+# What lifecycle-test.py writes after it has upgraded every image in use.
+publish_proof() {
+    printf 'sums=%s\n' "$(sha256sum <"$publish/build/SHA256SUMS" | cut -d' ' -f1)"
+    sed -n 's/^\([0-9]*\) tpm2 required \(.*\)$/upgraded=\1 \2/p' "$installed"
+}
+# A copy with a list of its own: nobody installed a machine with the image for tpm2 without Secure Boot.
+mkdir -p "$publish/repo/scripts" "$publish/repo/os2"
+cp -a "$here" "$publish/repo/scripts/arca-os2"
+installed=$publish/repo/os2/installed-images
+list_images() { { cat "$repo/os2/installed-images"; echo 'none tpm2 no-secure-boot-opt-in'; } >"$installed"; }
+list_images
+publisher=$publish/repo/scripts/arca-os2/publish-build.sh
+publish() { ARCA_TEST_CA_DIR=$publish/ca "$publisher" "$publish/build" "$publish/$1" testing "$tmp/signing.key"; }
 printf 'required\n' >"$publish/tree-required/.secure-boot-profile"
 printf '{}\n' >"$publish/tree-legacy/index.json"
 printf 'no-secure-boot-opt-in\n' >"$publish/tree-opt-in/.secure-boot-profile"
+publish_build required
+expect_failure 'the build has no lifecycle.proof of its own' publish tree-opt-in
+publish_proof >"$publish/build/lifecycle.proof"
+grep -q '^upgraded=' "$publish/build/lifecycle.proof"
+expect_failure 'this tree serves no-secure-boot-opt-in' publish tree-opt-in
+sed -i '$d' "$publish/build/lifecycle.proof"
+expect_failure 'nothing proves that a machine installed with' publish tree-opt-in
+# A list that says nothing must not read as nothing to prove.
+publish_proof >"$publish/build/lifecycle.proof"
+rm "$installed"
+expect_failure 'cannot read os2/installed-images' publish tree-opt-in
+: >"$installed"
+expect_failure 'names no image with the profiles tpm2 required' publish tree-opt-in
+grep -v ' tpm2 required ' "$repo/os2/installed-images" >"$installed"
+expect_failure 'names no image with the profiles tpm2 required' publish tree-opt-in
+for line in '202612132210 tmp2 required @' '202612132210 tpm2 requird @' '202612132210 tpm2 required' '2026 tpm2 required @' 'none tpm2 maybe' \
+    '202612132210 tpm2 required @ @' 'none tpm2 required @'; do
+    { cat "$repo/os2/installed-images"; printf '%s\n' "${line//@/$(printf '%064d' 1)}"; } >"$installed"
+    expect_failure 'os2/installed-images has a line that is not valid' publish tree-opt-in
+done
+printf '%s' "$(cat "$repo/os2/installed-images")" >"$installed"
+sed -i '$d' "$publish/build/lifecycle.proof"
+expect_failure 'nothing proves that a machine installed with' publish tree-opt-in
+list_images
+# Said on purpose, a profile without machines needs no proof.
 publish_build no-secure-boot-opt-in
+rm "$publish/build/lifecycle.proof"
 expect_failure 'this tree serves required Secure Boot images; publish no-secure-boot-opt-in builds' publish tree-required
 expect_failure 'this tree serves required Secure Boot images; publish no-secure-boot-opt-in builds' publish tree-legacy
 [[ $(cat "$publish/tree-legacy/.secure-boot-profile") == required ]]
 publish_build required
+publish_proof >"$publish/build/lifecycle.proof"
 expect_failure 'this tree serves no-secure-boot-opt-in Secure Boot images; publish required builds' publish tree-opt-in
 # A version is published only with the source of its crun, listed in the build's checksums.
 (cd "$publish/build" && sha256sum ca.info >SHA256SUMS)
@@ -1022,7 +1123,8 @@ publish_build required
 sed -i '/ed25519/d' "$publish/build/ca.info"
 printf 'update_ed25519_sha256=%s\nupdate_offline_ed25519_sha256=%s\n' "$(pin release)" "$(pin offline)" >>"$publish/build/ca.info"
 (cd "$publish/build" && sha256sum ca.info ArcaOS_*.crun-source.tar >SHA256SUMS)
-publish_as() { ARCA_TEST_CA_DIR=$publish/ca "$here/publish-build.sh" "$publish/build" "$publish/tree-opt-in" testing "$keys/$1.key"; }
+publish_proof >"$publish/build/lifecycle.proof"
+publish_as() { ARCA_TEST_CA_DIR=$publish/ca "$publisher" "$publish/build" "$publish/tree-opt-in" testing "$keys/$1.key"; }
 expect_failure 'Ed25519 signer does not match the image update trust' publish_as other
 for name in release offline; do expect_failure 'publish required builds to a separate tree' publish_as "$name"; done
 security_profile mixed no-tpm2-opt-in tpm profile=no-tpm2-opt-in tpm2_present=true \
@@ -1446,6 +1548,8 @@ expect_failure 'usage' "$lib/perimeter" validate
 "$here/test/enrollment-console.sh"
 "$here/test/provision.sh"
 "$here/test/fc-images.sh"
+"$here/test/storage-pools.sh"
+"$here/test/upgrade-media.sh"
 
 # nvidia-init does nothing without an NVIDIA display controller and stops at the first failing step.
 nv=$tmp/nvidia-init

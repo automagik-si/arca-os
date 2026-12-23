@@ -10,6 +10,8 @@ OnFailure=arca-boot-fail-reboot.service
 Type=oneshot
 ExecStart=/usr/lib/arca-os2/boot-ok
 ExecStartPost=/usr/lib/arca-os2/os-update confirm
+# The trial is over, so the microVM boot files take their usual place. If this fails, the next start does it.
+ExecStartPost=-/usr/lib/arca-os2/fc-images
 RemainAfterExit=yes
 # Two minutes for Arca, three for the network and Arca Link of a version on trial, and what the commands take.
 TimeoutStartSec=8min

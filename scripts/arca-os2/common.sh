@@ -30,6 +30,9 @@ shutil.rmtree(path)
 PY
 }
 
+# First sector of the ESP, which is always partition 1 of a seed disk.
+esp_start() { sfdisk --dump "$1" | sed -nE 's/^[^:]*[^0-9]1 : start= *([0-9]+),.*type=C12A7328-.*$/\1/p'; }
+
 # Sets keydir to a new folder in memory for plain copies of a signing key. A build holds the lock of its folder, so one
 # without a lock was left by a build that was killed, and goes now.
 make_keydir() {

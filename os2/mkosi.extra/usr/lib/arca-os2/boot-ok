@@ -47,6 +47,10 @@ if grep -Eq '^(flags|Features)[[:space:]]*:.*[[:space:]](vmx|svm)([[:space:]]|$)
 fi
 
 systemctl is-active --quiet arca-fc-images.service || fault microvm-files 'the microVM boot files do not match this image'
+systemctl is-active --quiet arca-os2-storage-pools.service || fault pools 'the storage pools were not checked'
+# storage-pools marks a pool that another version opened and this one cannot.
+[ ! -e /run/arca-os2/pools/pool0/regression ] || fault system-pool 'this version cannot open the storage pool arca-pool0'
+[ ! -e /run/arca-os2/pools/pool1/regression ] || fault data-pool 'this version cannot open the storage pool arca-pool1'
 
 # The helper's read-only list verb checks its root-owned settings and jail store.
 if answer=$(runuser -u arca -- sudo -n /usr/local/sbin/arca-fc-helper list os2-health); then

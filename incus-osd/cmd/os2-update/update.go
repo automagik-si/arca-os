@@ -80,6 +80,10 @@ func (m *machine) stage(want request, in io.Reader) error {
 	}
 
 	err = m.opens(s, image)
+	if err == nil && m.ready != nil {
+		err = m.ready(image)
+	}
+
 	if err != nil {
 		return err
 	}
@@ -221,6 +225,10 @@ func (s *state) accepts(want request, h *history) error {
 
 // settled refuses every update while the other slot is still needed.
 func (s *state) settled() error {
+	if s.trouble != "" {
+		return fail(kindState, "%s", s.trouble)
+	}
+
 	// Until the running version is confirmed, the other slot is what the machine falls back to.
 	current := s.entry(s.version)
 	if current == nil && s.previous() != "" {
@@ -269,6 +277,10 @@ func (m *machine) write(s *state, h *history) error {
 
 	// systemd-sysupdate writes the three partitions, then the boot image with no tries, so nothing starts it yet.
 	writer := command(m.sysupdate, "update", version)
+	if m.definitions != "" {
+		writer.Args = append(writer.Args, "--definitions="+m.definitions)
+	}
+
 	writer.Stdout = os.Stderr
 	writer.Stderr = os.Stderr
 	writer.ExtraFiles = []*os.File{m.held}
@@ -472,6 +484,20 @@ func (m *machine) label(disk string, p partition, name string) error {
 	return nil
 }
 
+// writing says whether a cut left this boot image under the name of its writer too.
+func (m *machine) writing(image string) bool {
+	names, _ := filepath.Glob(filepath.Join(m.esp, ".#sysupdate*"))
+
+	return slices.ContainsFunc(names, func(name string) bool { return m.shared(name, image) })
+}
+
+// shared says whether two names have the same blocks.
+func (m *machine) shared(one string, other string) bool {
+	place := m.place(one)
+
+	return place > 0 && place == m.place(other)
+}
+
 // restart gives the staged version its three tries. Until then no restart can start it.
 func (m *machine) restart(version string) error {
 	s, err := m.read()
@@ -484,9 +510,26 @@ func (m *machine) restart(version string) error {
 		return fail(kindState, "version %s is not staged", version)
 	}
 
-	image, err := digestOf(filepath.Join(m.esp, s.spare().file))
+	staged := filepath.Join(m.esp, s.spare().file)
+
+	image, err := digestOf(staged)
 	if err != nil {
 		return err
+	}
+
+	// On a damaged boot partition nothing may be removed, because another boot image can have the same blocks.
+	if s.trouble != "" && image != h.Staged.Image {
+		return fail(kindState, "%s", s.trouble)
+	}
+
+	// A repair keeps one of these two names, and then not the armed one. Only a start can repair it, because /boot is in use.
+	if m.writing(staged) {
+		err = m.reboot()
+		if err != nil {
+			return err
+		}
+
+		return fail(kindState, "restarted without the update to repair the boot partition; send the update again")
 	}
 
 	if image != h.Staged.Image {
@@ -548,7 +591,7 @@ func (m *machine) try(s *state, h *history, next attempt) error {
 		}
 	}
 
-	err = command(m.systemctl, "--no-block", "reboot").Run()
+	err = m.reboot()
 	if err == nil {
 		return nil
 	}
@@ -560,7 +603,16 @@ func (m *machine) try(s *state, h *history, next attempt) error {
 
 	_ = m.rename(armed, target)
 
-	return fail(kindInternal, "the machine did not accept the restart: %v", err)
+	return err
+}
+
+func (m *machine) reboot() error {
+	err := command(m.systemctl, "--no-block", "reboot").Run()
+	if err != nil {
+		return fail(kindInternal, "the machine did not accept the restart: %v", err)
+	}
+
+	return nil
 }
 
 // confirm keeps the running version. It does so itself, because systemd-bless-boot does nothing when a power cut left an
@@ -615,9 +667,8 @@ func (m *machine) settle(s *state, version string, name string) error {
 		}
 
 		path := filepath.Join(m.esp, file.Name())
-		shared := m.place(path)
 
-		if shared > 0 && shared == m.place(filepath.Join(m.esp, keep.file)) {
+		if m.shared(path, filepath.Join(m.esp, keep.file)) {
 			return fail(kindState, "the boot partition is damaged: restart the machine, which repairs it, and try again")
 		}
 

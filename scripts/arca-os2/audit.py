@@ -19,6 +19,8 @@ NEEDED = {
     "dmidecode", "pciutils", "thin-provisioning-tools", "intel-microcode",
     "amd64-microcode", "firmware-linux", "firmware-bnx2", "firmware-bnx2x", "firmware-intel-misc",
     "firmware-qlogic", "firmware-realtek", "firmware-misc-nonfree",
+    # systemd loads these only when it talks to a TPM, so no package asks for them. Encrypted storage pools need them.
+    "libtss2-esys-3.0.2-0t64", "libtss2-rc0t64", "libtss2-tcti-device0t64",
 }
 
 
