@@ -346,6 +346,38 @@ func TestMediaUpgradesAndKeepsTheRest(t *testing.T) {
 	require.False(t, f.media.again)
 }
 
+// A machine with a storage pool has an eleventh partition, and may have a second drive that is one pool.
+func TestMediaKeepTheStoragePools(t *testing.T) {
+	t.Parallel()
+
+	f := newMediaFixture(t)
+	add := command("sfdisk", "--quiet", "--no-reread", "--append", f.image())
+	add.Stdin = strings.NewReader("size=1MiB, type=linux, name=arca-pool0\n")
+	require.NoError(t, add.Run())
+	f.overwrite(11, []byte("LVM2 pool0"))
+
+	data := filepath.Join(f.dir, "dev/vdb")
+	require.NoError(t, os.MkdirAll(filepath.Join(f.dir, "sys/block/vdb"), 0o700))
+	f.put(filepath.Join(f.dir, "sys/block/vdb/size"), "8192\n")
+	f.putBytes(data, make([]byte, 4*mib))
+
+	add = command("sfdisk", "--quiet", "--no-reread", data)
+	add.Stdin = strings.NewReader("label: gpt\nsize=1MiB, type=linux, name=arca-pool1\n")
+	require.NoError(t, add.Run())
+
+	before := f.digests()
+	require.Len(t, before, 11)
+	pool, err := os.ReadFile(data)
+	require.NoError(t, err)
+
+	require.NoError(t, f.upgrade(), f.screen)
+	f.keeps(before, 5, 7)
+
+	after, err := os.ReadFile(data)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(pool, after), "the data drive changed")
+}
+
 // The media cannot run the health checks of the installed version. A new version that loses what the virtual machines need has
 // to go back, unless the disk shows that it was lost before.
 func TestMediaExcuseOnlyWhatTheyKnow(t *testing.T) {

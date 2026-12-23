@@ -8,6 +8,8 @@ export LC_ALL=C
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=boot-message
 . "${0%/*}/boot-message"
+# shellcheck source-path=SCRIPTDIR source=drives
+. "${0%/*}/drives"
 
 # The overrides exist for the test suite; the service sets none of them.
 root=${ARCA_SEED_ROOT:-}
@@ -143,6 +145,10 @@ for entry in "$seed"/* "$seed"/.*; do
                 fail 'node.json is not a single JSON object'
             getent group arca >/dev/null || fail 'the arca group does not exist'
             ;;
+        storage.conf)
+            check_file "$entry" 1024
+            check_drive_config "$entry" data || fail "storage.conf: $problem"
+            ;;
         hostname)
             check_file "$entry" 256
             [ "$(tr -d '\000' <"$entry" | wc -c)" -eq "$size" ] &&
@@ -164,6 +170,7 @@ for file in "$seed/network"/*; do
     vacant "$network_dir/${file##*/}"
 done
 [ ! -e "$seed/ingress-ports.nft" ] || vacant "$root/etc/arca-os/ingress-ports.nft"
+[ ! -e "$seed/storage.conf" ] || vacant "$root/etc/arca-os/storage.conf"
 [ ! -e "$seed/node.json" ] || vacant "$root/etc/arca/node.json"
 [ ! -e "$seed/hostname" ] || vacant "$root/etc/hostname"
 
@@ -204,6 +211,10 @@ done
 if [ -e "$seed/ingress-ports.nft" ]; then
     stage "$seed/ingress-ports.nft" "$root/etc/arca-os/ingress-ports.nft" 0644 root:root
     set -- "$@" "$staged" "$root/etc/arca-os/ingress-ports.nft"
+fi
+if [ -e "$seed/storage.conf" ]; then
+    stage "$seed/storage.conf" "$root/etc/arca-os/storage.conf" 0644 root:root
+    set -- "$@" "$staged" "$root/etc/arca-os/storage.conf"
 fi
 if [ -e "$seed/node.json" ]; then
     stage "$seed/node.json" "$root/etc/arca/node.json" 0640 root:arca

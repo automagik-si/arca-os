@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # bootctl installs a stock /efi/loader/loader.conf; the ESP must carry only the image's own.
+# The kernel package's /boot files would land there too. Nothing uses them, and a boot manager that
+# looks for kernels, such as rEFInd, starts that bare kernel instead of the signed image.
 set -euo pipefail
 
 die() { printf 'Arca OS 2 loader: %s\n' "$*" >&2; exit 1; }
@@ -8,3 +10,4 @@ conf=$BUILDROOT/boot/loader/loader.conf
 grep -qxF 'editor no' "$conf" || die 'the image loader.conf is missing or incomplete'
 grep -qE '^secure-boot-enroll (force|manual)$' "$conf" || die 'loader.conf sets no Secure Boot enrollment mode'
 rm -f -- "$BUILDROOT/efi/loader/loader.conf"
+rm -f -- "$BUILDROOT"/boot/{vmlinuz,System.map,config}-*
