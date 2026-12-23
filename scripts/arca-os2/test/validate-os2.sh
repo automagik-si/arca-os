@@ -174,6 +174,9 @@ pools = config(units / pools_name, "Unit")
 arca_unit = config(units / "arca.service", "Unit")
 assert pools_name in arca_unit["Wants"].split() and pools_name in arca_unit["After"].split()
 assert pools_name not in arca_unit.get("Requires", "").split()
+# Without D-Bus Arca cannot tell a stop of the host from an update of itself, and shuts no guest down.
+assert {"dbus.service", "network.target"} <= set(arca_unit["After"].split())
+assert config(units / "arca.service", "Service")["TimeoutStopSec"] == "2min"
 # The health check reads the pool report of this boot, never an unfinished one.
 assert {"arca.service", "arca-boot-ok.service"} <= set(pools["Before"].split()) and "OnFailure" not in pools
 assert {"arca-os2-seed.service", "systemd-tmpfiles-setup.service"} <= set(pools["After"].split())
