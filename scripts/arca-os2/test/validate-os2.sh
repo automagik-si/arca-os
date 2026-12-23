@@ -1246,6 +1246,35 @@ stage_sums
 expect_failure 'arca SHA-256 differs from the pinned x86-64 release' stage_arca
 [[ ! -e $stage/tree ]]
 
+# A guest that cannot run apps is refused: each part it lacks, in the order of the checks, and then none.
+cp /bin/true "$stage/bundle/arca"
+for input in arca-fc-helper arca-fc-agent vmlinux; do cp /bin/true "$stage/bundle/$input"; done
+mke2fs -qF -t ext4 "$stage/bundle/empty.ext4" 1M 2>/dev/null
+guest=$stage/guest
+install -D /bin/true "$guest/usr/local/sbin/arca-fc-agent"
+stage_guest() {
+    rm -f "$stage/bundle/workload.ext4"
+    mke2fs -qF -t ext4 -d "$guest" "$stage/bundle/workload.ext4" 4M 2>/dev/null
+    stage_sums
+    stage_arca
+}
+expect_failure 'vmlinux has no EROFS' stage_guest
+printf 'cannot find valid erofs superblock' >>"$stage/bundle/vmlinux"
+for file in usr/bin/ip usr/bin/dbus-daemon usr/lib/x86_64-linux-gnu/libnss_systemd.so.2; do
+    expect_failure "workload.ext4 has no /$file" stage_guest
+    install -D /bin/true "$guest/$file"
+done
+mkdir -p "$guest/etc/sysctl.d"
+printf 'passwd: files\ngroup: files systemd\n' >"$guest/etc/nsswitch.conf"
+expect_failure 'does not look up passwd in systemd' stage_guest
+printf 'passwd: files systemd\ngroup: files\n' >"$guest/etc/nsswitch.conf"
+expect_failure 'does not look up group in systemd' stage_guest
+printf 'passwd: files systemd\ngroup: files systemd\n' >"$guest/etc/nsswitch.conf"
+expect_failure 'port below 1024' stage_guest
+printf 'net.ipv4.ip_unprivileged_port_start = 0\n' >"$guest/etc/sysctl.d/60-arca-workload.conf"
+# The first step after the checks fails here: this checkout has no arca-witness.
+expect_failure 'arca-witness' stage_guest
+
 # crun is built from a pinned, signed upstream source. A throwaway key, source and curl stand in for upstream.
 grep -qxF '"$here/stage-crun.sh" "$media/mkosi.extra" "$work" "$work/crun-source.tar"' "$here/build.sh"
 grep -qxF 'install -m0644 "$work/crun-source.tar" "$work/stage/ArcaOS_$version.crun-source.tar"' "$here/build.sh"

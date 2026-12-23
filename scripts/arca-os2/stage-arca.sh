@@ -41,6 +41,18 @@ done
 # Check the packaged guest agent's bytes without mounting the workload image.
 debugfs -R "dump /usr/local/sbin/arca-fc-agent $work/guest-agent" "$src/workload.ext4" >/dev/null 2>&1
 cmp "$src/arca-fc-agent" "$work/guest-agent" || die 'workload.ext4 does not contain the pinned guest agent'
+# What every app start needs from the guest. A guest without it boots, takes the agent's bytes and then runs no app.
+grep -aqF 'cannot find valid erofs superblock' "$src/vmlinux" || die 'vmlinux has no EROFS, so it cannot mount an app image'
+guest() { debugfs -R "$1" "$src/workload.ext4" 2>/dev/null; }
+for file in /usr/bin/ip /usr/bin/dbus-daemon /usr/lib/x86_64-linux-gnu/libnss_systemd.so.2; do
+    guest "stat $file" | grep -F 'Type: regular' >/dev/null || die "workload.ext4 has no $file, which the guest agent needs"
+done
+for database in passwd group; do
+    guest 'cat /etc/nsswitch.conf' | grep -E "^$database:.*[[:space:]]systemd([[:space:]]|\$)" >/dev/null ||
+        die "workload.ext4 does not look up $database in systemd, where an app's account is"
+done
+guest 'cat /etc/sysctl.d/60-arca-workload.conf' | grep -F 'net.ipv4.ip_unprivileged_port_start = 0' >/dev/null ||
+    die 'workload.ext4 does not let an app listen on a port below 1024'
 
 install -D -m0755 "$src/arca" "$tree/usr/local/bin/arca"
 install -m0755 "$here/arca-witness" "$tree/usr/local/bin/arca-witness"

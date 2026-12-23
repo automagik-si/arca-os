@@ -540,8 +540,7 @@ images only. It is root's switch for GPU services, and the site still sets
 `gpuServices` in its `node.json`. A helper without GPU services refuses a file
 with that key and then starts no microVM. So `--nvidia-dir` needs an Arca release
 that has GPU services: the build stops if the helper in the bundle does not know
-the key or reads the CDI specification from another path. Arca v0.148.0 does not
-have them.
+the key or reads the CDI specification from another path.
 
 Every image includes `crun`, the OCI runtime for GPU containers, in version 1.32
 or newer. Older ones have published faults that a hostile image or container can
