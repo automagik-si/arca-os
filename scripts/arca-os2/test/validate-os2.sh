@@ -914,8 +914,12 @@ expect_failure 'TPM 2.0 resource manager missing' security_mode no-tpm2-opt-in "
 expect_failure 'cannot read TPM version' security_mode no-tpm2-opt-in dev/tpm0
 expect_failure 'unknown TPM version' security_mode no-tpm2-opt-in sys/class/tpm/tpm0/tpm_version_major=3 dev/tpm0
 expect_failure 'firmware advertises ACPI TPM2 table but no TPM 2.0 kernel device bound; refusing plaintext fallback' \
-    security_mode no-tpm2-opt-in acpi/TPM2
-expect_failure 'firmware advertises ACPI TPM2 table' security_mode no-tpm2-opt-in "$tpm1" dev/tpm0 acpi/TPM2
+    security_mode default acpi/TPM2
+expect_failure 'firmware advertises ACPI TPM2 table' security_mode default "$tpm1" dev/tpm0 acpi/TPM2
+# A TPM 2.0 that is switched off can leave its ACPI table behind.
+[[ $(security_mode no-tpm2-opt-in acpi/TPM2 2>"$tmp/tpm2-off") == 'no-tpm2-opt-in false' ]]
+grep -Fxq 'arca-os2-provision: firmware advertises a TPM 2.0 that is off or does not answer; new volumes stay unencrypted under no-tpm2-opt-in' "$tmp/tpm2-off"
+[[ $(security_mode no-tpm2-opt-in "$tpm1" dev/tpm0 acpi/TPM2) == 'no-tpm2-opt-in false' ]]
 expect_failure 'TPM 1.2 chip has a TPM 2.0 resource manager' security_mode no-tpm2-opt-in "$tpm1" dev/tpmrm0
 expect_failure 'TPM 2.0 resource manager missing' security_mode default
 expect_failure 'TPM 2.0 resource manager missing' security_mode no-tpm2-opt-in "$tpm2" sys/class/tpm/tpm0/pcr-sha256/

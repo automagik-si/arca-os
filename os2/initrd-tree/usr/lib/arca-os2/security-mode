@@ -79,8 +79,12 @@ if [ -n "$chip" ]; then
     exit 0
 fi
 
+# Some firmware keeps this table for a TPM 2.0 that is switched off, so a no-tpm2-opt-in image only warns. A volume that
+# was sealed before still needs its TPM: provision never maps an encrypted volume without unlocking it.
 if [ -e "$acpi_tables/TPM2" ] || [ -L "$acpi_tables/TPM2" ]; then
-    die 'firmware advertises ACPI TPM2 table but no TPM 2.0 kernel device bound; refusing plaintext fallback'
+    [ "$profile" = no-tpm2-opt-in ] ||
+        die 'firmware advertises ACPI TPM2 table but no TPM 2.0 kernel device bound; refusing plaintext fallback'
+    boot_message 'arca-os2-provision: firmware advertises a TPM 2.0 that is off or does not answer; new volumes stay unencrypted under no-tpm2-opt-in'
 fi
 if [ "$profile" = tpm2 ]; then
     ! "$tpm1" || die 'only TPM 1.2 found; TPM 2.0 required'
