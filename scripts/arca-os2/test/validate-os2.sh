@@ -1548,6 +1548,7 @@ expect_failure 'usage' "$lib/perimeter" validate
 "$here/test/enrollment-console.sh"
 "$here/test/provision.sh"
 "$here/test/fc-images.sh"
+"$here/test/installer.sh"
 "$here/test/storage-pools.sh"
 "$here/test/upgrade-media.sh"
 

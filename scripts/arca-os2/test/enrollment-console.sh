@@ -10,7 +10,11 @@ trap 'rm -rf "$tmp"' EXIT
 export ARCA_NODE_CONFIG="$tmp/node.json" ARCA_CONSOLE_NODE_CONFIG="$tmp/node.json"
 export ARCA_CONSOLE_SECURITY_PROFILE="$tmp/security.json" ARCA_CONSOLE_ARCA="$tmp/arca"
 export ARCA_CONSOLE_RUNUSER="$tmp/runuser" ARCA_CONSOLE_QRENCODE="$tmp/qrencode"
-export ARCA_CONSOLE_PAIR_TRIES=2 ARCA_CONSOLE_PAIR_DELAY=0
+export ARCA_CONSOLE_PAIR_TRIES=2 ARCA_CONSOLE_PAIR_DELAY=0 ARCA_CONSOLE_RELAY_TRIES=3
+ticket() { printf 'endpoint%s' "$(printf '%s' "$1" | base32 -w0 | tr -d = | tr A-Z a-z)"; }
+RELAYED=$(ticket 'id https://relay.example.test/')
+LOCAL=$(ticket 'id 192.0.2.10')
+export RELAYED LOCAL
 export CALLS="$tmp/calls"
 cat >"$tmp/runuser" <<'SH'
 #!/bin/sh
@@ -27,7 +31,9 @@ case "$*" in
         n=$(grep -c '^pair$' "$CALLS")
         echo 'CLI-generated QR on stderr' >&2
         [ "$n" -gt "${FAIL_FIRST:-0}" ] || exit 1
-        printf '{"link":"arca://pair?v=1&c=%s&t=example","endpointId":"endpoint","name":"Example node"}\n' "$n"
+        ticket=$RELAYED
+        [ "$n" -gt "${LOCAL_FIRST:-0}" ] || ticket=$LOCAL
+        printf '{"link":"arca://pair?v=1&c=%s&t=%s","endpointId":"endpoint","name":"Example node"}\n' "$n" "$ticket"
         ;;
     "setup-code --config $ARCA_CONSOLE_NODE_CONFIG")
         echo setup >>"$CALLS"
@@ -58,8 +64,8 @@ line() { grep -Fxq -- "$1" "$tmp/out"; }
 pair() {
     line 'Node: Example node'
     line 'Endpoint ID: endpoint'
-    line "Pairing link: arca://pair?v=1&c=$1&t=example"
-    line "QR: arca://pair?v=1&c=$1&t=example"
+    line "Pairing link: arca://pair?v=1&c=$1&t=${2:-$RELAYED}"
+    line "QR: arca://pair?v=1&c=$1&t=${2:-$RELAYED}"
 }
 menu="Press 'p' for a node link pairing code, or 's' / Enter for a passkey setup code."
 prompt='Press Enter to request the first-passkey setup code.'
@@ -95,6 +101,17 @@ FAIL_FIRST=3 console $'p\ns\n'
 [[ $(cat "$CALLS") == $'pair\npair\npair\nsetup' ]]
 [[ $(grep -Fxc "Node link pairing unavailable. Press 'p' to try again." "$tmp/out") == 2 ]]
 line 'Setup code: 123456'
+
+# A link made before the network is up is never shown; without any relay it comes with a warning.
+warning="No relay reached yet, so this link may fail from other networks. Press 'p' for a new one."
+LOCAL_FIRST=2 console ''
+[[ $(cat "$CALLS") == $'pair\npair\npair' && $(grep -c '^Pairing link:' "$tmp/out") == 1 ]]
+pair 3
+if grep -Fq "$warning" "$tmp/out"; then exit 1; fi
+LOCAL_FIRST=9 console ''
+[[ $(cat "$CALLS") == $'pair\npair\npair' && $(grep -c '^Pairing link:' "$tmp/out") == 1 ]]
+pair 3 "$LOCAL"
+line "$warning"
 
 cp "$lib/node.json" "$ARCA_NODE_CONFIG"
 condition 1
