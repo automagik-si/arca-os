@@ -1,13 +1,14 @@
-# Arca OS build scripts
+# Arca OS build scripts (legacy IncusOS track)
 
-Arca OS is [IncusOS](https://github.com/lxc/incus-os) with two additions:
+> For the current Arca OS 2 build and release workflow (Debian 13 + mkosi + Firecracker, without Incus), see [`os2/README.md`](../../os2/README.md).
+
+These scripts build the legacy [IncusOS](https://github.com/lxc/incus-os)-based track of Arca OS with two additions:
 
 - a kernel with Android binder built in (`CONFIG_ANDROID_BINDER_IPC=y`, `CONFIG_ANDROID_BINDERFS=y`), so Android
   containers can run on the host;
 - `arca`, a native IncusOS application that talks to the local Incus socket.
 
-Everything else is upstream. The fork is a thin patch stack on branch `arca`, rebased onto each upstream tag. Arca-owned
-files live under `scripts/arca/`, `kernel/` and `mkosi.images/arca/`, so upstream files change as little as possible.
+Everything else in this track is upstream. The fork keeps Arca-owned files under `scripts/arca/`, `kernel/` and `mkosi.images/arca/` on branch `main`, so upstream files change as little as possible.
 
 ## The builder
 
@@ -35,7 +36,7 @@ start the builder when the host has less than 20 GiB of `MemAvailable`.
 |---|---|
 | mkosi | `v27.1`, through pipx, at `/usr/local/bin/mkosi` |
 | Go | newest `1.27.x` from go.dev, sha256-checked, at `/usr/local/go` (`GO_VERSION=go1.27.N` pins it) |
-| Rust | rustup, toolchain `1.97.1` with `x86_64-unknown-linux-musl`, shared under `/usr/local/rustup` |
+| Rust | rustup, toolchain `1.100.1` with `x86_64-unknown-linux-musl`, shared under `/usr/local/rustup` |
 | rclone | `v1.76.0`, official linux-amd64 archive with pinned sha256, at `/usr/local/bin/rclone` |
 | Debian packages | upstream's image-build list, Zabbly's kernel-build list, and `efitools`, `equivs`, `reprepro`, `musl-tools`, `shellcheck` and friends |
 
@@ -363,13 +364,5 @@ prove the node picks it up on its own.
 | Automatic publishing, canary and promotion | `scripts/arca/{autopublish,canary,release-tree,publish-update,publish-build}.sh`, `scripts/arca/units/`, `doc/reference/arca-publishing.md` |
 | Binder kernel from Zabbly's tree | `kernel/`, `mkosi.sandbox/etc/apt/preferences.d/arca-kernel.pref` |
 | `arca` as an IncusOS application | `incus-osd/internal/applications/app_arca*.go`, `mkosi.images/arca/`, `scripts/arca/{build-arca.sh,arca.version,arca.commit}` |
-| Name, update URL, notice, patch-stack guard | `NOTICE`, `scripts/arca/PATCHES.md`, `scripts/arca/check-patch-stack.sh` |
+| Patch-stack guard | `scripts/arca/check-patch-stack.sh`, `scripts/arca/patch-allowlist.txt` |
 | Always-on power profile ([POWER.md](POWER.md)) | `mkosi.images/base/mkosi.extra/usr/libexec/arca-power`, `mkosi.images/base/mkosi.extra/usr/lib/{systemd,udev}/**/arca-power*`, `scripts/arca/test/power.sh` |
-| Signing keys | `scripts/arca/keys/` |
-| Update server | `scripts/arca/r2/` |
-| Kernel apt repository | `kernel/publish-apt.sh`, `.github/workflows/arca-kernel.yml` |
-| CI runner | `scripts/arca/runner/` |
-| Upstream sync, build and publish | `scripts/arca/ci/`, `.github/workflows/arca-{sync,build}.yml` |
-| Installation | `scripts/arca/install/` |
-
-Rows other than the first describe files that later changes add.

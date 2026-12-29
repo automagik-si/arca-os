@@ -9,13 +9,13 @@
 #   MKOSI_REF       mkosi git tag            (default v27.1)
 #   GO_SERIES       Go release series        (default 1.27; newest patch release is used)
 #   GO_VERSION      exact Go version, e.g. go1.27.2 (default: newest of GO_SERIES)
-#   RUST_TOOLCHAIN  rustup toolchain         (default 1.97.1)
+#   RUST_TOOLCHAIN  rustup toolchain         (default 1.100.1)
 set -euo pipefail
 
 MKOSI_REF="${MKOSI_REF:-v27.1}"
 GO_SERIES="${GO_SERIES:-1.27}"
 GO_VERSION="${GO_VERSION:-}"
-RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.97.1}"
+RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.100.1}"
 RUST_TARGET="x86_64-unknown-linux-musl"
 
 export RUSTUP_HOME=/usr/local/rustup
