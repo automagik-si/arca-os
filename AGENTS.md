@@ -1,20 +1,20 @@
-# Legal
+# Agents
 
- - All contributions to this repository must be compatible with the Apache 2.0 license.
- - Specifically (but not limited to), contributions cannot include code licensed under the terms of the GPL, AGPL or LGPL licenses.
- - Only human beings are allowed to sign the Developer Certificate of Ownership (DCO / Signed-off-by).
- - Only human beings can ever be credited within commit messages.
+## Legal & commits
 
-# Formatting
+- All contributions must be compatible with the Apache 2.0 license (no GPL, AGPL, or LGPL code).
+- Only human beings may be credited in commit messages or sign the Developer Certificate of Origin (`Signed-off-by`). Never add AI tool names in `Author`, `Assisted-by`, `Co-Authored-By`, or `Signed-off-by` trailers (`.github/workflows/commits.yml` checks for AI-provider names in those trailers; `.claude/settings.json` disables generated attribution).
+- Keep commit messages short, conventional (`feat(os2): ...`, `fix(os2): ...`, `docs: ...`), and focused on what changed and why.
 
- - Code comments should be no longer than one line, unless they are required to cover complex unintuitive logic.
- - Commit messages should similarly be kept as short and to the point as possible, no need to summarize the whole issue.
- - We don't use the define and test one line `if` syntax, instead splitting defintion and testing across two lines.
+## Code style
 
-# Testing / validation
+- Keep code comments concise (one line unless covering complex non-obvious logic).
+- In Go (`incus-osd/`), split variable definition and `if` checks across two lines instead of inline `if x := ...; ...`.
+- Run `shellcheck` on any modified shell scripts.
 
- - The commit structure described in `CONTRIBUTING.md` should generally be followed.
- - All branches are expected to pass `make static-analysis` and `go test -v ./...`.
- - Excessive unit tests are generally discouraged.
- - When possible, existing system tests should be extended to cover new features.
- - A full local system test run isn't required prior to contribution, all tests get run in our CI.
+## Validation
+
+- **Arca OS 2 (`os2/`, `scripts/arca-os2/`):** run `scripts/arca-os2/test/validate-os2.sh` and `shellcheck` on touched scripts.
+- **Go code (`incus-osd/`):** run `make static-analysis` and `(cd incus-osd && go test -v ./...)`.
+- **Legacy IncusOS patch stack (`scripts/arca/`):** check upstream diff boundaries with `scripts/arca/check-patch-stack.sh <base-ref>`.
+- Extend existing system/validation tests where appropriate rather than adding redundant unit tests.

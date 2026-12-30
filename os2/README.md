@@ -301,7 +301,7 @@ first boot the firmware must be in Setup Mode, so that systemd-boot can enroll
 the PK, KEK, DB and DBX of the build CA from `loader/keys/auto` on the ESP, or
 must already enforce Secure Boot with those keys. The UKI is signed with that
 CA's DB key. Option ROMs of network and storage cards must be covered by DB as
-well. See `doc/reference/arca-secure-boot.md`.
+well. See [doc/reference/arca-secure-boot.md](../doc/reference/arca-secure-boot.md).
 
 A host installed with `no-secure-boot-opt-in` can turn Secure Boot on later
 without reinstalling: its UKI is already signed and its ESP carries the keys.
@@ -928,7 +928,7 @@ to install machines, and keep that image for as long as one of those machines ex
 machine has the profiles of a build yet, a line such as `none tpm2 no-secure-boot-opt-in`
 says so on purpose. A list that says nothing about them stops the release.
 
-`publish-build.sh BUILD_DIR TREE testing|stable ED25519_PRIVATE_KEY` produces
+`publish-build.sh BUILD_DIR TREE testing|stable ED25519_PRIVATE_KEY [--with-image]` produces
 the shared update tree with S/MIME `.sjson` and raw 64-byte Ed25519 `.json.sig`
 files. The authenticated bytes are the complete corresponding `.json` file.
 The signed `origin` of an OS 2 release is
