@@ -25,4 +25,4 @@ Do not publish details of open security vulnerabilities in public issues or pull
 
 ## Developer Certificate of Origin
 
-Human contributors submitting under [DCO 1.1](https://developercertificate.org/) may sign off commits with `git commit -s` (`Signed-off-by: Real Name <email>`). Only human beings may sign off under DCO.
+Human contributors submitting pull requests certify their changes under [DCO 1.1](https://developercertificate.org/) by signing off commits with `git commit -s` (`Signed-off-by: Real Name <email>`), which `.github/workflows/commits.yml` checks when GitHub Actions is enabled. Only human beings may sign off under DCO; never generate AI sign-offs.

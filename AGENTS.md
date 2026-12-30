@@ -3,7 +3,7 @@
 ## Legal & commits
 
 - All contributions must be compatible with the Apache 2.0 license (no GPL, AGPL, or LGPL code).
-- Only human beings may be credited in commit messages or sign the Developer Certificate of Origin (`Signed-off-by`). Never add AI credit or `Co-Authored-By` trailers (`.github/workflows/commits.yml` rejects them; see `.claude/settings.json`).
+- Only human beings may be credited in commit messages or sign the Developer Certificate of Origin (`Signed-off-by`). Never add AI tool names in `Author`, `Assisted-by`, `Co-Authored-By`, or `Signed-off-by` trailers (`.github/workflows/commits.yml` checks for AI-provider names in those trailers; `.claude/settings.json` disables generated attribution).
 - Keep commit messages short, conventional (`feat(os2): ...`, `fix(os2): ...`, `docs: ...`), and focused on what changed and why.
 
 ## Code style

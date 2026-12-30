@@ -2,13 +2,14 @@
 
 > For the current Arca OS 2 build and release workflow (Debian 13 + mkosi + Firecracker, without Incus), see [`os2/README.md`](../../os2/README.md).
 
-These scripts build the legacy [IncusOS](https://github.com/lxc/incus-os)-based track of Arca OS with two additions:
+These scripts build the legacy [IncusOS](https://github.com/lxc/incus-os)-based track of Arca OS. Its principal additions over upstream IncusOS include:
 
 - a kernel with Android binder built in (`CONFIG_ANDROID_BINDER_IPC=y`, `CONFIG_ANDROID_BINDERFS=y`), so Android
   containers can run on the host;
-- `arca`, a native IncusOS application that talks to the local Incus socket.
+- `arca`, a native IncusOS application that talks to the local Incus socket;
+- Wi-Fi support, the NVIDIA driver sysext, an always-on power profile, and smooth automatic update checks.
 
-Everything else in this track is upstream. The fork keeps Arca-owned files under `scripts/arca/`, `kernel/` and `mkosi.images/arca/` on branch `main`, so upstream files change as little as possible.
+The fork keeps Arca-owned files under `scripts/arca/`, `kernel/`, `mkosi.images/arca/`, `os2/`, and `scripts/arca-os2/` on branch `main`, and limits upstream diffs via `scripts/arca/check-patch-stack.sh`.
 
 ## The builder
 
