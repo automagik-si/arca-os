@@ -58,3 +58,7 @@ incus-osd/cmd/image-publisher/arca_sums.go
 incus-osd/cmd/image-publisher/arca_sums_test.go
 incus-osd/internal/secureboot/secureboot.go
 incus-osd/internal/update/trust.go
+# Fork repository documentation replacing upstream IncusOS contribution/support boilerplate.
+.github/SUPPORT.md
+AGENTS.md
+CONTRIBUTING.md

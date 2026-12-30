@@ -16,7 +16,7 @@ Contributions to this project are made under the Apache 2.0 license. The author 
 
 Contributors remain fully responsible for every change they submit and must be able to explain and verify it.
 
-- Do not list AI tools as author, co-author, or in `Assisted-by` or `Signed-off-by` trailers (enforced by `.github/workflows/commits.yml`).
+- Do not list AI tools as author, co-author, or in `Assisted-by` or `Signed-off-by` trailers (`.github/workflows/commits.yml` checks for AI-provider names in those trailers when GitHub Actions is enabled).
 - Keep commits and pull requests concise and focused.
 
 ## Security

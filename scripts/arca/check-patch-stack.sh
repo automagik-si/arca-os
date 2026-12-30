@@ -34,7 +34,6 @@ usage() {
 owned() {
 	case "$1" in
 	scripts/arca/* | scripts/arca-os2/* | os2/* | kernel/* | mkosi.images/arca/* | incus-osd/internal/arca/* | NOTICE) return 0 ;;
-	.github/SUPPORT.md | AGENTS.md | CONTRIBUTING.md) return 0 ;;
 	doc/reference/arca-*.md) return 0 ;;
 	incus-osd/api/images/update_file_component_arca_test.go) return 0 ;;
 	incus-osd/api/system_network_arca_wifi.go | incus-osd/internal/tui/arca_overlay.go | incus-osd/internal/tui/arca_overlay_test.go) return 0 ;;
